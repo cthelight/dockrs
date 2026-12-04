@@ -5,7 +5,7 @@ const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update
 const ACTION_TITLES = {
   start: "up -d (create + start)",
   stop: "stop containers",
-  restart: "restart containers",
+  restart: "restart containers (starts the stack if it is stopped)",
   update: "pull, then up -d --build (recreate changed)",
   down: "stop & remove containers (volumes kept)",
 };
@@ -118,7 +118,9 @@ function actionBtn(s, act) {
   const key = s.name + "|" + act;
   let disabled = false;
   if (act === "start") disabled = s.state === "running";
-  if (act === "stop" || act === "restart") disabled = s.running === 0;
+  if (act === "stop") disabled = s.running === 0;
+  // Restart is never disabled: the server falls back to `up -d` when there
+  // is nothing running, so it also starts a stopped stack.
   if (act === "down") disabled = s.containers === 0;
   const cls = act === "start" ? "btn primary" : act === "down" ? "btn danger" : "btn";
   const spin = busy.has(key) ? '<span class="spin"></span>' : "";
