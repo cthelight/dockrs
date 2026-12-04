@@ -14,8 +14,21 @@ use serde::Serialize;
 
 /// Largest file the editor will load or save.
 pub const MAX_EDIT_BYTES: u64 = 1024 * 1024;
-/// Bytes sniffed when deciding text vs. binary.
+/// Bytes sniffed when deciding text vs. binary for listing.
 const SNIFF_BYTES: usize = 8192;
+/// Files up to this size get the full UTF-8 + NUL check before being
+/// overwritten; beyond it, work is bounded by falling back to the sniff.
+/// A file without a NUL byte in its first 8 MiB is text for any practical
+/// purpose, and unbounded reads would let one huge file stall the server.
+const TEXT_CHECK_LIMIT: u64 = 8 * 1024 * 1024;
+/// Save temp files older than this are considered orphaned (a crashed
+/// server mid-save) and swept; live saves finish in milliseconds.
+const ORPHAN_TMP_AGE_SECS: u64 = 60;
+/// Cap on the target-name suffix of a save temp file, so the temp name
+/// stays within NAME_MAX (255) even for deeply nested targets.
+const TMP_NAME_TAIL: usize = 48;
+/// Prefix of save temp files; also the sweep pattern for orphans.
+const TMP_PREFIX: &str = ".dockrs-tmp-";
 /// Guards against pathological trees.
 const MAX_LIST_DEPTH: usize = 6;
 const MAX_LIST_ENTRIES: usize = 500;
@@ -175,18 +188,29 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
-/// Stricter check used before overwriting: the whole file (up to the edit
-/// limit) must be valid UTF-8 without NUL bytes.
+/// Stricter check used before overwriting: the whole file (up to
+/// [`TEXT_CHECK_LIMIT`]) must be valid UTF-8 without NUL bytes. The 8 KiB
+/// [`sniff_text`] heuristic alone would miss binary content past the
+/// sniff window.
 fn looks_text(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if meta.len() > MAX_EDIT_BYTES {
+    if meta.len() > TEXT_CHECK_LIMIT {
         return sniff_text(path);
     }
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(f) = fs::File::open(path) else {
         return false;
     };
+    // Cap the read so a file that grew past the limit (racing with another
+    // writer) can't pull an unbounded amount into memory.
+    let mut bytes = Vec::new();
+    if f.take(TEXT_CHECK_LIMIT + 1).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    if bytes.len() as u64 > TEXT_CHECK_LIMIT {
+        return sniff_text(path);
+    }
     String::from_utf8(bytes).map(|s| !s.contains('\0')).unwrap_or(false)
 }
 
@@ -240,6 +264,36 @@ pub fn read_file(stack_dir: &Path, rel_path_str: &str) -> Result<FileRead> {
     }
 }
 
+/// Best-effort removal of save temp files orphaned by a crashed or
+/// interrupted save (see [`TMP_PREFIX`]). Only files older than
+/// [`ORPHAN_TMP_AGE_SECS`] are removed — a live save finishes in
+/// milliseconds, so anything younger may belong to a concurrent save.
+fn sweep_orphan_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(ORPHAN_TMP_AGE_SECS)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t < cutoff)
+            .unwrap_or(false);
+        if !stale {
+            continue;
+        }
+        let is_tmp = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(TMP_PREFIX);
+        if is_tmp {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Saves `content` to `rel_path` atomically (temp file + rename), preserving
 /// the original file's permissions. Refuses to clobber binary files.
 ///
@@ -283,16 +337,18 @@ pub fn write_file(
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("`{rel_path_str}` has no parent directory"))?;
+    // Best-effort cleanup of temps left behind by interrupted saves.
+    sweep_orphan_temps(dir);
+    // Bounded temp name: pid + nanosecond nonce is unique per save; the
+    // truncated target tail is only a debugging aid, and capping it keeps
+    // the name within NAME_MAX (255) even for deeply nested targets —
+    // unbounded, `fs::write` would fail with ENAMETOOLONG.
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".dockrs-tmp-{}-{}.{}",
-        std::process::id(),
-        nonce,
-        rel_path_str.replace('/', "-")
-    ));
+    let tail: String = rel_path_str.replace('/', "-").chars().take(TMP_NAME_TAIL).collect();
+    let tmp = dir.join(format!("{TMP_PREFIX}{}-{}.{}", std::process::id(), nonce, tail));
     fs::write(&tmp, content).with_context(|| format!("failed to write `{rel_path_str}`"))?;
     if let Ok(m) = fs::metadata(&path) {
         let _ = fs::set_permissions(&tmp, m.permissions());
@@ -387,9 +443,80 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with(".dockrs-tmp"))
+            .filter(|n| n.starts_with(TMP_PREFIX))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_handles_long_target_names() {
+        let dir = tmpdir("longname");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        // A ~250-char component: the old unbounded temp name (prefix + pid
+        // + nanos + full relative path) would exceed NAME_MAX and fail with
+        // ENAMETOOLONG; the bounded tail keeps the temp name short. The
+        // target must already exist (write_file overwrites), so seed it.
+        let rel = format!("sub/{}.yml", "n".repeat(250));
+        fs::write(dir.join(&rel), "old: 1\n").unwrap();
+        write_file(&dir, &rel, "ok: 1\n", None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(&rel)).unwrap(), "ok: 1\n");
+        let leftovers: Vec<_> = fs::read_dir(dir.join("sub"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(TMP_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_only_orphan_temps() {
+        let dir = tmpdir("sweep");
+        fs::write(dir.join("f.yml"), "v: 1\n").unwrap();
+        // An orphan from a "crash" a while ago, and a young temp that a
+        // concurrent save might still own.
+        let orphan = dir.join(format!("{TMP_PREFIX}1-1.old"));
+        let fresh = dir.join(format!("{TMP_PREFIX}2-2.new"));
+        fs::write(&orphan, "x").unwrap();
+        fs::write(&fresh, "x").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&orphan).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
+        )
+        .unwrap();
+        drop(file);
+
+        write_file(&dir, "f.yml", "v: 2\n", None).unwrap();
+        assert!(!orphan.exists(), "old orphan should be swept");
+        assert!(fresh.exists(), "young temp belongs to a live save");
+        fs::remove_file(&fresh).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_refuses_binary_past_the_sniff_window() {
+        let dir = tmpdir("deepbin");
+        // 9 KiB of text with a NUL past the 8 KiB sniff window: the listing
+        // heuristic calls it text, but the overwrite check must not.
+        let mut bytes = vec![b'a'; 9 * 1024];
+        bytes[9 * 1024 - 1] = 0;
+        fs::write(dir.join("b.bin"), &bytes).unwrap();
+        assert!(sniff_text(&dir.join("b.bin")), "listing heuristic passes");
+        let e = write_file(&dir, "b.bin", "text", None).unwrap_err();
+        assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_allows_overwriting_large_text_files() {
+        let dir = tmpdir("bigtext");
+        // Larger than the editor's load limit but well under the full-check
+        // cap: plain text, so overwriting stays allowed.
+        fs::write(dir.join("big.yml"), "key: value\n".repeat(200 * 1024)).unwrap();
+        write_file(&dir, "big.yml", "small\n", None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("big.yml")).unwrap(), "small\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
