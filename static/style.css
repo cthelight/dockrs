@@ -780,8 +780,12 @@ body.detail-mode main {
 
 .svc-none { color: var(--text-faint); font-size: 12.5px; font-style: italic; }
 
-/* Logs (flex 1.2) above files (flex 1); each pane scrolls internally. */
+/* Logs above files, divided by a draggable handle; each pane scrolls
+   internally. --split is the fraction of the height the logs pane gets
+   (default ≈ the old 1.2:1); app.js stores the dragged value on #panes
+   and persists it. */
 .panes {
+  --split: 0.545;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -796,8 +800,43 @@ body.detail-mode main {
   overflow: hidden;
 }
 
-.logs-pane { flex: 1.2 1 0; }
-.files-pane { flex: 1 1 0; border-top: 1px solid var(--border); }
+.logs-pane { flex: calc(var(--split) * 100) 1 0; }
+.files-pane { flex: calc((1 - var(--split)) * 100) 1 0; }
+
+/* Drag handle between the panes. Hidden on narrow screens, where the
+   panes stack with a fixed minimum height instead. */
+.panes-resizer {
+  flex: none;
+  height: 7px;
+  cursor: row-resize;
+  position: relative;
+  touch-action: none; /* pointermove drives the drag on touch devices too */
+}
+
+.panes-resizer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 1px;
+  background: var(--border);
+  transition: background 0.12s, height 0.12s, top 0.12s;
+}
+
+.panes-resizer:hover::before,
+.panes-resizer:focus-visible::before,
+.panes-resizer.dragging::before {
+  top: 2px;
+  height: 2px;
+  background: var(--accent);
+}
+
+.panes-resizer:focus-visible { outline: none; }
+
+/* While dragging: keep the resize cursor when the pointer outruns the
+   thin handle, and don't let the drag select text underneath. */
+body.panes-dragging { cursor: row-resize; user-select: none; }
 
 /* Placeholder when the stack isn't (yet) loaded — centered like .empty. */
 .detail-note {
@@ -1250,6 +1289,7 @@ body.detail-mode main {
   .stack-item { width: auto; flex-shrink: 0; }
   .panes { flex: none; }
   .pane { min-height: 340px; }
+  .panes-resizer { display: none; }
 }
 
 /* ---------- reduced motion ---------- */
@@ -1259,6 +1299,6 @@ body.detail-mode main {
   .live.on .live-dot,
   .sdot-running,
   .sk { animation: none; }
-  .card, .btn, #search, .toolbar-input { transition: none; }
+  .card, .btn, #search, .toolbar-input, .panes-resizer::before { transition: none; }
   .card:hover { transform: none; }
 }

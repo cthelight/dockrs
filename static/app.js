@@ -1192,6 +1192,84 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+/* ---------- pane splitter (logs / files) ---------- */
+
+const SPLIT_KEY = "dockrs-pane-split";
+const SPLIT_DEFAULT = 1.2 / 2.2; // matches the CSS default --split (1.2:1)
+// Keep both panes usable even at the drag limits.
+const SPLIT_MIN = 0.12;
+const SPLIT_MAX = 0.88;
+
+let splitFrac = SPLIT_DEFAULT;
+
+function setPaneSplit(frac, persist) {
+  splitFrac = Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, frac));
+  $("panes").style.setProperty("--split", splitFrac);
+  const handle = $("panes-resizer");
+  handle.setAttribute("aria-valuenow", Math.round(splitFrac * 100));
+  handle.setAttribute("aria-valuetext", `${Math.round(splitFrac * 100)}% logs`);
+  if (persist) {
+    try { localStorage.setItem(SPLIT_KEY, splitFrac); } catch {}
+  }
+}
+
+(function initPaneSplit() {
+  const panes = $("panes");
+  const handle = $("panes-resizer");
+
+  let saved = NaN;
+  try { saved = parseFloat(localStorage.getItem(SPLIT_KEY)); } catch {}
+  setPaneSplit(saved >= SPLIT_MIN && saved <= SPLIT_MAX ? saved : SPLIT_DEFAULT, false);
+
+  let dragging = false;
+
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    dragging = true;
+    // Capture so the drag survives the pointer leaving the thin handle.
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("dragging");
+    document.body.classList.add("panes-dragging");
+    e.preventDefault();
+  });
+
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const rect = panes.getBoundingClientRect();
+    setPaneSplit((e.clientY - rect.top) / rect.height, false);
+  });
+
+  function endDrag() {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("dragging");
+    document.body.classList.remove("panes-dragging");
+    setPaneSplit(splitFrac, true); // persist the final position
+  }
+  handle.addEventListener("pointerup", endDrag);
+  handle.addEventListener("pointercancel", endDrag);
+
+  // Double-click snaps back to the default split.
+  handle.addEventListener("dblclick", () => {
+    try { localStorage.removeItem(SPLIT_KEY); } catch {}
+    setPaneSplit(SPLIT_DEFAULT, false);
+  });
+
+  // Keyboard: arrows nudge the split (Shift for bigger steps),
+  // Home/End snap to the limits.
+  handle.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 0.1 : 0.02;
+    let next = null;
+    if (e.key === "ArrowUp") next = splitFrac + step;
+    else if (e.key === "ArrowDown") next = splitFrac - step;
+    else if (e.key === "Home") next = SPLIT_MIN;
+    else if (e.key === "End") next = SPLIT_MAX;
+    if (next === null) return;
+    e.preventDefault();
+    setPaneSplit(next, true);
+  });
+})();
+
 /* ---------- wiring ---------- */
 
 $("refresh").addEventListener("click", refresh);

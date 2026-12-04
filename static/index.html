@@ -109,7 +109,7 @@
 
         <div id="detail-services" class="svc-strip" aria-label="Services"></div>
 
-        <div class="panes">
+        <div class="panes" id="panes">
           <!-- Live logs -->
           <div class="pane logs-pane">
             <div class="logs-head">
@@ -140,6 +140,12 @@
               </button>
             </div>
           </div>
+
+          <!-- Drag handle between the two panes (app.js resizes them) -->
+          <div class="panes-resizer" id="panes-resizer" role="separator" tabindex="0"
+               aria-orientation="horizontal" aria-label="Size of the logs pane"
+               aria-valuemin="12" aria-valuemax="88"
+               title="Drag to resize · double-click to reset"></div>
 
           <!-- Stack files: list + read-only editor (Edit to unlock) -->
           <div class="pane files-pane">

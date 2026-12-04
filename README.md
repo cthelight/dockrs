@@ -73,8 +73,9 @@ the compose file itself, so the mtime covers every way the list can change.
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
   side holds the action buttons, a service strip, **live logs**, and the
-  **file browser/editor** as inline panes. `Esc` (or the "all stacks"
-  link) goes back to the overview
+  **file browser/editor** as inline panes. The logs/files split is
+  draggable (double-click the handle to reset it). `Esc` (or the "all
+  stacks" link) goes back to the overview
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
