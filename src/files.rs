@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
 /// Largest file the editor will load or save.
@@ -109,10 +109,18 @@ pub struct FileEntry {
 pub enum FileRead {
     /// `mtime_ms` is the file's modification time, so the client can send it
     /// back on save for optimistic locking.
-    Text { content: String, size: u64, mtime_ms: u64 },
+    Text {
+        content: String,
+        size: u64,
+        mtime_ms: u64,
+    },
     /// Exists but does not look like text (NUL bytes / invalid UTF-8).
-    Binary { size: u64 },
-    TooLarge { size: u64 },
+    Binary {
+        size: u64,
+    },
+    TooLarge {
+        size: u64,
+    },
 }
 
 /// Lists all files under `stack_dir` (recursively, sorted by path). Hidden
@@ -205,13 +213,18 @@ fn looks_text(path: &Path) -> bool {
     // Cap the read so a file that grew past the limit (racing with another
     // writer) can't pull an unbounded amount into memory.
     let mut bytes = Vec::new();
-    if f.take(TEXT_CHECK_LIMIT + 1).read_to_end(&mut bytes).is_err() {
+    if f.take(TEXT_CHECK_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return false;
     }
     if bytes.len() as u64 > TEXT_CHECK_LIMIT {
         return sniff_text(path);
     }
-    String::from_utf8(bytes).map(|s| !s.contains('\0')).unwrap_or(false)
+    String::from_utf8(bytes)
+        .map(|s| !s.contains('\0'))
+        .unwrap_or(false)
 }
 
 /// Resolves `rel_path` inside `stack_dir`, rejecting traversal and symlink
@@ -229,14 +242,16 @@ fn safe_join(stack_dir: &Path, rel_path_str: &str) -> Result<PathBuf> {
             return Err(BadRequest(format!("invalid path `{rel_path_str}`")).into());
         }
     }
-    let root = stack_dir.canonicalize().with_context(|| {
-        format!("stack directory {}", stack_dir.display())
-    })?;
+    let root = stack_dir
+        .canonicalize()
+        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
     // canonicalize resolves symlinks, so the prefix check below also
     // rejects symlinks pointing outside the stack directory.
     let canon = match stack_dir.join(p).canonicalize() {
         Ok(c) => c,
-        Err(_) => return Err(FileNotFound(format!("`{rel_path_str}` not found in this stack")).into()),
+        Err(_) => {
+            return Err(FileNotFound(format!("`{rel_path_str}` not found in this stack")).into());
+        }
     };
     if !canon.starts_with(&root) {
         return Err(BadRequest(format!("`{rel_path_str}` escapes the stack directory")).into());
@@ -272,7 +287,9 @@ fn sweep_orphan_temps(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let Some(cutoff) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(ORPHAN_TMP_AGE_SECS)) else {
+    let Some(cutoff) = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(ORPHAN_TMP_AGE_SECS))
+    else {
         return;
     };
     for entry in entries.flatten() {
@@ -284,10 +301,7 @@ fn sweep_orphan_temps(dir: &Path) {
         if !stale {
             continue;
         }
-        let is_tmp = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(TMP_PREFIX);
+        let is_tmp = entry.file_name().to_string_lossy().starts_with(TMP_PREFIX);
         if is_tmp {
             let _ = fs::remove_file(entry.path());
         }
@@ -347,8 +361,17 @@ pub fn write_file(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tail: String = rel_path_str.replace('/', "-").chars().take(TMP_NAME_TAIL).collect();
-    let tmp = dir.join(format!("{TMP_PREFIX}{}-{}.{}", std::process::id(), nonce, tail));
+    let tail: String = rel_path_str
+        .replace('/', "-")
+        .chars()
+        .take(TMP_NAME_TAIL)
+        .collect();
+    let tmp = dir.join(format!(
+        "{TMP_PREFIX}{}-{}.{}",
+        std::process::id(),
+        nonce,
+        tail
+    ));
     fs::write(&tmp, content).with_context(|| format!("failed to write `{rel_path_str}`"))?;
     if let Ok(m) = fs::metadata(&path) {
         let _ = fs::set_permissions(&tmp, m.permissions());
@@ -366,7 +389,8 @@ mod tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("dockrs-files-test-{tag}-{}", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("dockrs-files-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
@@ -389,7 +413,13 @@ mod tests {
         // `.env`/`.env.local` are listed; `.hidden`/`.gitignore` are not.
         assert_eq!(
             paths,
-            [".env", ".env.local", "blob.bin", "compose.yml", "conf/app.conf"]
+            [
+                ".env",
+                ".env.local",
+                "blob.bin",
+                "compose.yml",
+                "conf/app.conf"
+            ]
         );
         assert!(!files[2].is_text);
         assert!(files[1].is_text && files[3].is_text && files[4].is_text);
@@ -406,7 +436,10 @@ mod tests {
             FileRead::Text { content, .. } => assert_eq!(content, "key: value\n"),
             other => panic!("expected text, got {other:?}"),
         }
-        assert!(matches!(read_file(&dir, "bad.bin").unwrap(), FileRead::Binary { .. }));
+        assert!(matches!(
+            read_file(&dir, "bad.bin").unwrap(),
+            FileRead::Binary { .. }
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -568,9 +601,24 @@ mod tests {
         let e = read_file(&dir, "nope.txt").unwrap_err();
         assert!(e.downcast_ref::<FileNotFound>().is_some(), "got: {e}");
         // malformed / escaping paths → BadRequest
-        assert!(safe_join(&dir, "../evil").unwrap_err().downcast_ref::<BadRequest>().is_some());
-        assert!(safe_join(&dir, "/etc/passwd").unwrap_err().downcast_ref::<BadRequest>().is_some());
-        assert!(write_file(&dir, "f.txt", "a\0b", None).unwrap_err().downcast_ref::<BadRequest>().is_some());
+        assert!(
+            safe_join(&dir, "../evil")
+                .unwrap_err()
+                .downcast_ref::<BadRequest>()
+                .is_some()
+        );
+        assert!(
+            safe_join(&dir, "/etc/passwd")
+                .unwrap_err()
+                .downcast_ref::<BadRequest>()
+                .is_some()
+        );
+        assert!(
+            write_file(&dir, "f.txt", "a\0b", None)
+                .unwrap_err()
+                .downcast_ref::<BadRequest>()
+                .is_some()
+        );
         // binary target → Conflict
         let e = write_file(&dir, "b.bin", "text", None).unwrap_err();
         assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");

@@ -15,7 +15,9 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     // Local-only by default: the app has no auth, so exposing it should be
@@ -31,9 +33,8 @@ async fn main() -> anyhow::Result<()> {
         },
         Err(_) => 8080,
     };
-    let stacks_dir = PathBuf::from(
-        std::env::var("DOCKRS_STACKS_DIR").unwrap_or_else(|_| "stacks".to_string()),
-    );
+    let stacks_dir =
+        PathBuf::from(std::env::var("DOCKRS_STACKS_DIR").unwrap_or_else(|_| "stacks".to_string()));
 
     if !host.starts_with("127.") && host != "::1" && host != "localhost" {
         tracing::warn!(

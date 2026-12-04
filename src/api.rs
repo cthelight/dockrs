@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
+use axum::Router;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Json;
-use axum::Router;
 use serde::Serialize;
 use serde_json::json;
 
@@ -47,14 +47,16 @@ fn static_etag(content: &str) -> &'static str {
 /// Serves an embedded static asset with conditional-GET support: browsers send
 /// `If-None-Match` on reload, and a matching ETag (or `*`) gets a 304 with no
 /// body, so unchanged assets cost almost nothing on repeated loads.
-async fn serve_asset(headers: &HeaderMap, content: &'static str, mime: &str, etag: &str) -> Response {
+async fn serve_asset(
+    headers: &HeaderMap,
+    content: &'static str,
+    mime: &str,
+    etag: &str,
+) -> Response {
     let unchanged = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .any(|c| c.trim() == etag || c.trim() == "*")
-        });
+        .is_some_and(|v| v.split(',').any(|c| c.trim() == etag || c.trim() == "*"));
     if unchanged {
         return StatusCode::NOT_MODIFIED.into_response();
     }
@@ -102,16 +104,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/highlight.js",
             get(move |headers: HeaderMap| async move {
-                serve_asset(&headers, HIGHLIGHT_JS, "text/javascript; charset=utf-8", etag_highlight).await
+                serve_asset(
+                    &headers,
+                    HIGHLIGHT_JS,
+                    "text/javascript; charset=utf-8",
+                    etag_highlight,
+                )
+                .await
             }),
         )
         .route("/api/health", get(health))
         .route("/api/stacks", get(list_stacks))
         .route("/api/stacks/{name}/files", get(list_files))
-        .route(
-            "/api/stacks/{name}/file",
-            get(get_file).put(put_file),
-        )
+        .route("/api/stacks/{name}/file", get(get_file).put(put_file))
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
@@ -159,7 +164,10 @@ pub fn spawn_compose_reprobe(state: Arc<AppState>) {
 /// blocks classic CSRF without cookies or tokens (the app has no auth by
 /// design). The bundled client sets the header on every request.
 async fn require_dockrs_header(req: Request, next: Next) -> Response {
-    let mutating = matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
+    let mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    );
     if mutating && !req.headers().contains_key("x-dockrs") {
         return (
             StatusCode::FORBIDDEN,
@@ -249,7 +257,9 @@ impl AppState {
     }
 
     fn find_stack(&self, name: &str) -> Option<stacks::Stack> {
-        stacks::discover(&self.stacks_dir).into_iter().find(|s| s.name == name)
+        stacks::discover(&self.stacks_dir)
+            .into_iter()
+            .find(|s| s.name == name)
     }
 
     fn insert_job(&self, job: Job) {
@@ -287,7 +297,11 @@ impl AppState {
     }
 
     fn get_job(&self, id: u64) -> Option<Job> {
-        self.jobs.lock().expect("jobs mutex poisoned").get(&id).cloned()
+        self.jobs
+            .lock()
+            .expect("jobs mutex poisoned")
+            .get(&id)
+            .cloned()
     }
 
     /// Snapshot of the cached `compose config --services` lists for the
@@ -302,7 +316,10 @@ impl AppState {
         &self,
         found: &[stacks::Stack],
     ) -> Vec<(stacks::Stack, stacks::Fingerprint, Option<Vec<String>>)> {
-        let cache = self.defined_cache.lock().expect("defined_cache mutex poisoned");
+        let cache = self
+            .defined_cache
+            .lock()
+            .expect("defined_cache mutex poisoned");
         found
             .iter()
             .map(|s| {
@@ -323,7 +340,10 @@ impl AppState {
         fresh: Vec<(String, stacks::Fingerprint, Vec<String>)>,
         seen: &std::collections::BTreeSet<String>,
     ) {
-        let mut cache = self.defined_cache.lock().expect("defined_cache mutex poisoned");
+        let mut cache = self
+            .defined_cache
+            .lock()
+            .expect("defined_cache mutex poisoned");
         for (name, fp, defined) in fresh {
             cache.insert(name, (fp, defined));
         }
@@ -350,7 +370,11 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
 
 pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let Some(cmd) = state.compose() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(Vec::<stacks::StackStatus>::new())).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Vec::<stacks::StackStatus>::new()),
+        )
+            .into_response();
     };
     let found = stacks::discover(&state.stacks_dir);
 
@@ -395,16 +419,16 @@ pub async fn stack_action(
 ) -> Response {
     let action = match stacks::Action::parse(&action_name) {
         Some(a) => a,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ActionResponse {
-                    ok: false,
-                    output: format!("unknown action `{action_name}` (expected: start, stop, restart, update, down)"),
-                }),
-            )
-                .into_response()
-        }
+        None => return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                ok: false,
+                output: format!(
+                    "unknown action `{action_name}` (expected: start, stop, restart, update, down)"
+                ),
+            }),
+        )
+            .into_response(),
     };
 
     let Some(compose) = state.compose() else {
@@ -415,7 +439,7 @@ pub async fn stack_action(
                 output: "docker compose not found on this host".to_string(),
             }),
         )
-            .into_response()
+            .into_response();
     };
 
     let Some(stack) = state.find_stack(&name) else {
@@ -426,7 +450,7 @@ pub async fn stack_action(
                 output: format!("stack `{name}` not found"),
             }),
         )
-            .into_response()
+            .into_response();
     };
 
     let id = state.next_job_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -502,14 +526,17 @@ pub async fn stack_logs_live(
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
                 e.to_string(),
             )
-                .into_response()
+                .into_response();
         }
     };
 
     let body = axum::body::Body::from_stream(stacks::sse_logs(child));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
-    headers.insert(header::CACHE_CONTROL, "no-cache, no-transform".parse().unwrap());
+    headers.insert(
+        header::CACHE_CONTROL,
+        "no-cache, no-transform".parse().unwrap(),
+    );
     headers.insert(header::CONNECTION, "keep-alive".parse().unwrap());
     (headers, body).into_response()
 }
@@ -545,10 +572,7 @@ fn files_error(e: anyhow::Error) -> Response {
 }
 
 /// GET /api/stacks/{name}/files — list files in the stack directory.
-pub async fn list_files(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Response {
+pub async fn list_files(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     let Some(stack) = state.find_stack(&name) else {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     };
@@ -576,7 +600,11 @@ pub async fn get_file(
         return json_err(StatusCode::BAD_REQUEST, "missing `path` parameter".into());
     };
     match files::read_file(&stack.dir, rel) {
-        Ok(FileRead::Text { content, size, mtime_ms }) => (
+        Ok(FileRead::Text {
+            content,
+            size,
+            mtime_ms,
+        }) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
@@ -663,7 +691,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;
@@ -853,7 +881,12 @@ esac
         final_job
     }
 
-    fn request(method: Method, uri: &str, body: &str, extra_headers: &[(&str, &str)]) -> Request<Body> {
+    fn request(
+        method: Method,
+        uri: &str,
+        body: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Request<Body> {
         let mut builder = Request::builder().method(method).uri(uri);
         for (k, v) in extra_headers {
             builder = builder.header(*k, *v);
@@ -893,22 +926,34 @@ esac
             .to_string();
         assert!(etag.starts_with("\"dockrs-"), "unexpected etag: {etag}");
         assert_eq!(
-            headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-cache")
         );
 
         // A matching ETag (or `*`) turns the reload into a bodiless 304.
         for inm in [etag.clone(), "*".to_string()] {
-            let (status, _, body) =
-                h.send(request(Method::GET, "/", "", &[("if-none-match", inm.as_str())]))
-                    .await;
+            let (status, _, body) = h
+                .send(request(
+                    Method::GET,
+                    "/",
+                    "",
+                    &[("if-none-match", inm.as_str())],
+                ))
+                .await;
             assert_eq!(status, StatusCode::NOT_MODIFIED);
             assert!(body.is_empty());
         }
 
         // A stale ETag still gets the full asset.
         let (status, _, body) = h
-            .send(request(Method::GET, "/app.js", "", &[("if-none-match", "\"dockrs-stale\"")]))
+            .send(request(
+                Method::GET,
+                "/app.js",
+                "",
+                &[("if-none-match", "\"dockrs-stale\"")],
+            ))
             .await;
         assert_eq!(status, StatusCode::OK);
         assert!(!body.is_empty());
@@ -918,18 +963,26 @@ esac
     async fn mutations_require_the_csrf_header() {
         let h = Harness::new();
         // Without the custom header: rejected before a job is even created.
-        let (status, _, body) =
-            h.send(request(Method::POST, "/api/stacks/faketest/start", "", &[])).await;
+        let (status, _, body) = h
+            .send(request(Method::POST, "/api/stacks/faketest/start", "", &[]))
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], false);
 
-        let (status, _, _) = h.send(put_json("/api/stacks/faketest/file", "{}", &[])).await;
+        let (status, _, _) = h
+            .send(put_json("/api/stacks/faketest/file", "{}", &[]))
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         // With it: accepted as a job.
         let (status, _, _) = h
-            .send(request(Method::POST, "/api/stacks/faketest/start", "", CSRF))
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::ACCEPTED);
 
@@ -942,7 +995,12 @@ esac
     async fn stack_action_runs_as_a_polled_job() {
         let h = Harness::new();
         let (status, _, body) = h
-            .send(request(Method::POST, "/api/stacks/faketest/start", "", CSRF))
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let job: Value = serde_json::from_slice(&body).unwrap();
@@ -962,15 +1020,23 @@ esac
         assert!(
             invocations
                 .iter()
-                .any(|i| i.contains("--project-name faketest") && i.contains("up -d --remove-orphans")),
+                .any(|i| i.contains("--project-name faketest")
+                    && i.contains("up -d --remove-orphans")),
             "expected an `up -d --remove-orphans` invocation, got {invocations:?}"
         );
 
         // Unknown jobs and actions are rejected.
-        let (status, _, _) = h.send(request(Method::GET, "/api/jobs/999999", "", &[])).await;
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/jobs/999999", "", &[]))
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, body) = h
-            .send(request(Method::POST, "/api/stacks/faketest/bogus", "", CSRF))
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/bogus",
+                "",
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body).unwrap();
@@ -1043,7 +1109,10 @@ esac
         assert_eq!(s["running"], 1);
         assert_eq!(s["containers"], 2);
         let services = s["services"].as_array().unwrap();
-        let names: Vec<&str> = services.iter().map(|x| x["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = services
+            .iter()
+            .map(|x| x["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["web", "db"]);
         assert_eq!(services[0]["defined"], true);
         assert_eq!(services[0]["running"], 1);
@@ -1057,12 +1126,18 @@ esac
         assert_eq!(status, StatusCode::OK);
         let invocations = h.invocations();
         assert_eq!(
-            invocations.iter().filter(|i| i.ends_with("config --services")).count(),
+            invocations
+                .iter()
+                .filter(|i| i.ends_with("config --services"))
+                .count(),
             1,
             "config should run once, then be cached: {invocations:?}"
         );
         assert_eq!(
-            invocations.iter().filter(|i| i.ends_with("ps --all --format json")).count(),
+            invocations
+                .iter()
+                .filter(|i| i.ends_with("ps --all --format json"))
+                .count(),
             2,
             "ps should run on every poll: {invocations:?}"
         );
@@ -1076,7 +1151,12 @@ esac
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = h
-            .send(request(Method::GET, "/api/stacks/nope/file?path=compose.yml", "", &[]))
+            .send(request(
+                Method::GET,
+                "/api/stacks/nope/file?path=compose.yml",
+                "",
+                &[],
+            ))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = h
@@ -1098,13 +1178,20 @@ esac
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let files = v["files"].as_array().unwrap();
-        assert!(files
-            .iter()
-            .any(|f| f["path"] == "compose.yml" && f["is_text"] == true));
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "compose.yml" && f["is_text"] == true)
+        );
 
         // Reading returns the content plus the mtime baseline.
         let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks/faketest/file?path=compose.yml", "", &[]))
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/file?path=compose.yml",
+                "",
+                &[],
+            ))
             .await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
@@ -1117,7 +1204,10 @@ esac
         // the client's baseline stale.
         let external = "services:\n  web:\n    image: nginx\n";
         std::fs::write(&compose_path, external).unwrap();
-        let f = std::fs::OpenOptions::new().write(true).open(&compose_path).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&compose_path)
+            .unwrap();
         f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
             .unwrap();
         drop(f);
@@ -1126,7 +1216,11 @@ esac
         // untouched.
         let stale = json!({"path": "compose.yml", "content": "client edit\n", "mtime_ms": mtime});
         let (status, _, body) = h
-            .send(put_json("/api/stacks/faketest/file", &stale.to_string(), CSRF))
+            .send(put_json(
+                "/api/stacks/faketest/file",
+                &stale.to_string(),
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
         let v: Value = serde_json::from_slice(&body).unwrap();
@@ -1135,7 +1229,12 @@ esac
 
         // Reload → fresh mtime; saving with it succeeds and lands on disk.
         let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks/faketest/file?path=compose.yml", "", &[]))
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/file?path=compose.yml",
+                "",
+                &[],
+            ))
             .await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
@@ -1144,17 +1243,28 @@ esac
 
         let fresh = json!({"path": "compose.yml", "content": "saved: true\n", "mtime_ms": mtime2});
         let (status, _, body) = h
-            .send(put_json("/api/stacks/faketest/file", &fresh.to_string(), CSRF))
+            .send(put_json(
+                "/api/stacks/faketest/file",
+                &fresh.to_string(),
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], true);
-        assert_eq!(std::fs::read_to_string(&compose_path).unwrap(), "saved: true\n");
+        assert_eq!(
+            std::fs::read_to_string(&compose_path).unwrap(),
+            "saved: true\n"
+        );
 
         // A traversal attempt is a 400, not a 500.
         let evil = json!({"path": "../evil", "content": "x"});
         let (status, _, _) = h
-            .send(put_json("/api/stacks/faketest/file", &evil.to_string(), CSRF))
+            .send(put_json(
+                "/api/stacks/faketest/file",
+                &evil.to_string(),
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
@@ -1169,7 +1279,11 @@ esac
             "content": "a".repeat(4 * 1024 * 1024 + 1024),
         });
         let (status, _, _) = h
-            .send(put_json("/api/stacks/faketest/file", &big.to_string(), CSRF))
+            .send(put_json(
+                "/api/stacks/faketest/file",
+                &big.to_string(),
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }

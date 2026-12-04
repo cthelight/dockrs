@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use futures_util::Stream;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
-use tokio::time::{sleep_until, Instant};
+use tokio::time::{Instant, sleep_until};
 
 use crate::ansi;
 
@@ -47,7 +47,9 @@ fn normalize_project_name(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     // Compose requires the first character to be alphanumeric.
-    let start = kept.find(|c: char| c.is_ascii_alphanumeric()).unwrap_or(kept.len());
+    let start = kept
+        .find(|c: char| c.is_ascii_alphanumeric())
+        .unwrap_or(kept.len());
     let name = &kept[start..];
     if name.is_empty() {
         return "stack".to_string(); // nothing usable left
@@ -95,11 +97,7 @@ pub fn discover(stacks_dir: &Path) -> Vec<Stack> {
             path.extension().and_then(|e| e.to_str()),
             Some("yml" | "yaml")
         ) {
-            let rel = path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
+            let rel = path.file_name().unwrap().to_string_lossy().to_string();
             // `file_stem` strips only the final extension, so a dotted
             // stem like `api.v2` survives; normalization then drops the
             // dot exactly as compose does for a directory of that name
@@ -149,13 +147,7 @@ impl ComposeCmd {
             if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5)).await
                 && out.ok
             {
-                let version = out
-                    .output
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let version = out.output.lines().next().unwrap_or("").trim().to_string();
                 return Ok(Self {
                     bin: bin.to_string(),
                     prefix,
@@ -184,7 +176,12 @@ impl ComposeCmd {
         }
     }
 
-    async fn run(&self, stack: &Stack, args: &[String], timeout: Duration) -> Result<CommandOutput> {
+    async fn run(
+        &self,
+        stack: &Stack,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput> {
         let mut full = self.prefix.clone();
         full.push("--project-name".into());
         full.push(stack.name.clone());
@@ -264,10 +261,17 @@ impl Action {
     }
 
     pub async fn run(self, cmd: &ComposeCmd, stack: &Stack) -> Result<CommandOutput> {
-        let up_args = ["up".to_string(), "-d".to_string(), "--remove-orphans".to_string()];
+        let up_args = [
+            "up".to_string(),
+            "-d".to_string(),
+            "--remove-orphans".to_string(),
+        ];
         match self {
             Self::Start => cmd.run(stack, &up_args, Duration::from_secs(180)).await,
-            Self::Stop => cmd.run(stack, &["stop".to_string()], Duration::from_secs(180)).await,
+            Self::Stop => {
+                cmd.run(stack, &["stop".to_string()], Duration::from_secs(180))
+                    .await
+            }
             Self::Restart => {
                 // `docker compose restart` exits 0 having done nothing when
                 // the project has zero containers (never started), so the
@@ -314,7 +318,9 @@ impl Action {
             Self::Update => {
                 // Best-effort pull (build-only services have nothing to pull),
                 // then rebuild buildable services and recreate what changed.
-                let pull = cmd.run(stack, &["pull".to_string()], Duration::from_secs(600)).await;
+                let pull = cmd
+                    .run(stack, &["pull".to_string()], Duration::from_secs(600))
+                    .await;
                 let up = cmd
                     .run(
                         stack,
@@ -334,19 +340,17 @@ impl Action {
                 Ok(CommandOutput {
                     ok: up.ok,
                     code: up.code,
-                    output: format!(
-                        "pull:\n{pull_txt}\n\n--- up -d --build ---\n{}",
-                        up.output
-                    ),
+                    output: format!("pull:\n{pull_txt}\n\n--- up -d --build ---\n{}", up.output),
                 })
             }
-            Self::Down => cmd
-                .run(
+            Self::Down => {
+                cmd.run(
                     stack,
                     &["down".to_string(), "--remove-orphans".to_string()],
                     Duration::from_secs(180),
                 )
-                .await,
+                .await
+            }
         }
     }
 }
@@ -402,21 +406,29 @@ fn parse_ps(output: &str) -> Vec<ParsedContainer> {
         Ok(v) if v.is_array() => objects = v.as_array().unwrap().clone(),
         Ok(v) if v.is_object() => objects.push(v),
         Ok(_) => {}
-        Err(_) => objects.extend(text.lines().filter_map(|l| serde_json::from_str(l.trim()).ok())),
+        Err(_) => objects.extend(
+            text.lines()
+                .filter_map(|l| serde_json::from_str(l.trim()).ok()),
+        ),
     }
 
-    objects.into_iter().filter_map(|o| {
-        let service = field(&o, "Service", "service")?.to_string();
-        let mut state = nonempty(field(&o, "State", "state"))
-            .or_else(|| nonempty(field(&o, "Status", "status")))
-            .unwrap_or("unknown")
-            .to_string();
-        let health = nonempty(field(&o, "Health", "health")).unwrap_or("none").to_string();
-        if state == "running" && health != "none" && health != "healthy" {
-            state = health; // "starting" or "unhealthy"
-        }
-        Some(ParsedContainer { service, state })
-    }).collect()
+    objects
+        .into_iter()
+        .filter_map(|o| {
+            let service = field(&o, "Service", "service")?.to_string();
+            let mut state = nonempty(field(&o, "State", "state"))
+                .or_else(|| nonempty(field(&o, "Status", "status")))
+                .unwrap_or("unknown")
+                .to_string();
+            let health = nonempty(field(&o, "Health", "health"))
+                .unwrap_or("none")
+                .to_string();
+            if state == "running" && health != "none" && health != "healthy" {
+                state = health; // "starting" or "unhealthy"
+            }
+            Some(ParsedContainer { service, state })
+        })
+        .collect()
 }
 
 fn field<'a>(o: &'a serde_json::Value, a: &str, b: &str) -> Option<&'a str> {
@@ -592,7 +604,9 @@ const MAX_PENDING: usize = 1024 * 1024;
 /// respawning it), and `: ping` comments while idle so a dead client is
 /// noticed and the process is killed (the child is dropped when the stream
 /// ends).
-pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<Vec<u8>, Infallible>> + Send {
+pub fn sse_logs(
+    mut child: tokio::process::Child,
+) -> impl Stream<Item = Result<Vec<u8>, Infallible>> + Send {
     const PING_EVERY: Duration = Duration::from_secs(15);
 
     let stdout = child.stdout.take().expect("stdout is piped");
@@ -610,7 +624,12 @@ pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<V
     }
 
     futures_util::stream::unfold(
-        (Some(child), Some(stdout), Vec::new(), Instant::now() + PING_EVERY),
+        (
+            Some(child),
+            Some(stdout),
+            Vec::new(),
+            Instant::now() + PING_EVERY,
+        ),
         |(mut child_opt, mut stdout_opt, mut pending, mut next_ping)| {
             async move {
                 let stdout = match stdout_opt.as_mut() {
@@ -739,7 +758,8 @@ mod tests {
 
     #[test]
     fn compose_fingerprint_tracks_file_changes() {
-        let dir = std::env::temp_dir().join(format!("dockrs-fingerprint-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("dockrs-fingerprint-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stack = Stack {
@@ -752,23 +772,40 @@ mod tests {
 
         let fp = compose_fingerprint(&stack);
         // Sorted by path, mtime recorded for both files.
-        assert_eq!(fp.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["compose.override.yml", "compose.yml"]);
+        assert_eq!(
+            fp.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
+            ["compose.override.yml", "compose.yml"]
+        );
         assert!(fp.iter().all(|(_, m)| *m > 0));
 
         // Pinning one file's mtime changes the fingerprint (deterministic,
         // unlike rewriting, which can land in the same millisecond).
-        let file = std::fs::OpenOptions::new().write(true).open(dir.join("compose.yml")).unwrap();
-        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("compose.yml"))
             .unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
+        )
+        .unwrap();
         drop(file);
         let fp2 = compose_fingerprint(&stack);
         assert_ne!(fp2, fp);
-        assert_eq!(fp2.iter().find(|(f, _)| f == "compose.yml").unwrap().1, 1_000_000);
+        assert_eq!(
+            fp2.iter().find(|(f, _)| f == "compose.yml").unwrap().1,
+            1_000_000
+        );
 
         // A missing file fingerprints as mtime 0, distinct from a real file.
         std::fs::remove_file(dir.join("compose.override.yml")).unwrap();
         let fp3 = compose_fingerprint(&stack);
-        assert_eq!(fp3.iter().find(|(f, _)| f == "compose.override.yml").unwrap().1, 0);
+        assert_eq!(
+            fp3.iter()
+                .find(|(f, _)| f == "compose.override.yml")
+                .unwrap()
+                .1,
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
