@@ -37,8 +37,10 @@ pub enum FileRead {
     TooLarge { size: u64 },
 }
 
-/// Lists all files under `stack_dir` (recursively, hidden entries skipped),
-/// sorted by path. Binary files are flagged, not omitted.
+/// Lists all files under `stack_dir` (recursively, sorted by path). Hidden
+/// entries are skipped except `.env` / `.env.*` files, which compose reads
+/// for interpolation and users need to edit. Binary files are flagged, not
+/// omitted.
 pub fn list_files(stack_dir: &Path) -> Result<Vec<FileEntry>> {
     let root = stack_dir
         .canonicalize()
@@ -60,7 +62,10 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> Resu
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        // Skip hidden entries, except dotenv files (compose reads `.env` for
+        // interpolation and the editor offers an `env` highlighting mode).
+        let is_dotenv = name == ".env" || name.starts_with(".env.");
+        if name.starts_with('.') && !is_dotenv {
             continue;
         }
         let path = entry.path();
@@ -226,16 +231,23 @@ mod tests {
     fn lists_files_with_text_flags() {
         let dir = tmpdir("list");
         fs::write(dir.join("compose.yml"), "services:\n").unwrap();
+        fs::write(dir.join(".env"), "FOO=1\n").unwrap();
+        fs::write(dir.join(".env.local"), "FOO=2\n").unwrap();
         fs::create_dir_all(dir.join("conf")).unwrap();
         fs::write(dir.join("conf/app.conf"), "a = 1\n").unwrap();
         fs::write(dir.join("blob.bin"), [0u8, 1, 2, 0, 3]).unwrap();
         fs::write(dir.join(".hidden"), "x").unwrap();
+        fs::write(dir.join(".gitignore"), "x").unwrap();
 
         let files = list_files(&dir).unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["blob.bin", "compose.yml", "conf/app.conf"]);
-        assert!(!files[0].is_text);
-        assert!(files[1].is_text && files[2].is_text);
+        // `.env`/`.env.local` are listed; `.hidden`/`.gitignore` are not.
+        assert_eq!(
+            paths,
+            [".env", ".env.local", "blob.bin", "compose.yml", "conf/app.conf"]
+        );
+        assert!(!files[2].is_text);
+        assert!(files[1].is_text && files[3].is_text && files[4].is_text);
         let _ = fs::remove_dir_all(&dir);
     }
 
