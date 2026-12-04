@@ -67,12 +67,19 @@ the compose file itself, so the mtime covers every way the list can change.
 
 ## UI
 
+- **Overview** — a card grid, one card per stack, with a per-stack state
+  pill and per-service status; **Down** asks for confirmation before
+  removing containers
+- **Detail page** — click a card (or its **Logs** / **Files** button) to
+  open it: a sidebar lists all stacks (status dot + name), while the right
+  side holds the action buttons, a service strip, **live logs**, and the
+  **file browser/editor** as inline panes. `Esc` (or the "all stacks"
+  link) goes back to the overview
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
-- **Stack filter** — type in the header box (or press `/`) to filter cards
-  by name; `r` refreshes, `Esc` closes dialogs / clears the filter
-- Cards show a per-stack state pill and per-service status; **Down** asks
-  for confirmation before removing containers
+- **Stack filter** — type in the header box (or press `/`) to filter the
+  cards and the detail sidebar by name; `r` refreshes, `Esc` closes
+  dialogs / clears the filter / leaves the detail page
 - The log viewer supports **line filtering**, a wrap toggle, a
   jump-to-latest button with a count of new lines while you're scrolled up,
   and copy-to-clipboard
@@ -103,10 +110,11 @@ event when the underlying process exits (e.g. a stopped stack).
 
 ## File editor
 
-The **Files** button opens a browser for everything in the stack's directory:
+The **files** pane on a stack's detail page is a browser for everything in
+the stack's directory:
 
-- selecting a stack defaults to a **read-only, syntax-highlighted render of
-  its compose file** — hit **Edit** to start editing (Tab indents,
+- it defaults to a **read-only, syntax-highlighted render of the stack's
+  compose file** — hit **Edit** to start editing (Tab indents,
   Ctrl/Cmd+S saves, unsaved changes are guarded)
 - compose/YAML files and `.env*` files are syntax highlighted (keys, strings,
   numbers, comments, `${VAR}` interpolation, block scalars, anchors) by a

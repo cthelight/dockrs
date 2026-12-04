@@ -39,6 +39,10 @@ let logsEs = null;
 let logLines = [];      // received log lines, capped (source for filter/re-render)
 let logFollow = true;   // auto-scroll to the newest line
 let logPendingNew = 0;  // lines received while not following
+// idle | waiting | streaming | ended — see startLogStream / renderDetail.
+// "waiting" means the hash names a stack that isn't in the poll data yet;
+// the stream starts once it appears (and never spins against a 404).
+let logsPhase = "idle";
 
 const $ = (id) => document.getElementById(id);
 
@@ -59,6 +63,117 @@ async function api(path, opts) {
   return { status: res.status, data };
 }
 
+/* ---------- routing (hash-based; the server keeps serving static files) ---------- */
+
+// "#/" is the overview grid, "#/stack/<name>" the stack's detail page.
+const route = { view: "overview", stack: null };
+
+function parseHash() {
+  const m = location.hash.match(/^#\/stack\/(.+)$/);
+  if (!m) return { view: "overview", stack: null };
+  try {
+    return { view: "detail", stack: decodeURIComponent(m[1]) };
+  } catch {
+    return { view: "detail", stack: m[1] }; // malformed percent-encoding
+  }
+}
+
+function stackHref(name) {
+  return `#/stack/${encodeURIComponent(name)}`;
+}
+
+function navigateStack(name) {
+  location.hash = stackHref(name);
+}
+
+function applyRoute() {
+  const next = parseHash();
+  const prevView = route.view;
+  const prevStack = route.stack;
+  route.view = next.view;
+  route.stack = next.stack;
+  document.body.classList.toggle("detail-mode", route.view === "detail");
+  $("overview-view").classList.toggle("hidden", route.view !== "overview");
+  $("detail-view").classList.toggle("hidden", route.view !== "detail");
+  if (route.view === "detail") {
+    document.title = `${route.stack} — dockrs`;
+    if (prevView !== "detail" || prevStack !== route.stack) enterDetail(route.stack);
+  } else {
+    document.title = "dockrs — compose stack manager";
+    if (prevView === "detail") leaveDetail();
+  }
+  render();
+}
+
+window.addEventListener("hashchange", applyRoute);
+
+/* Entering the detail page (re)targets every pane at the new stack. */
+function enterDetail(name) {
+  filesStack = name;
+  logsStack = name;
+  logsService = null;
+  logFilterText = "";
+  $("logs-filter").value = "";
+  const sel = $("logs-service");
+  sel.innerHTML = '<option value="">all services</option>';
+  sel.dataset.names = "";
+  stopLogStream();
+  // Fresh log view for the new stack — never mix two stacks' output.
+  logLines = [];
+  logQueue = [];
+  logPendingNew = 0;
+  $("logs-body").textContent = "";
+  updateLogsCount();
+  updateJumpBtn();
+  resetEditor();
+  if (stacks.some((s) => s.name === name)) {
+    loadFileList();
+    startLogStream(); // sets logsPhase = "streaming"
+  } else {
+    // Not in the poll data (yet): wait instead of hammering the logs/files
+    // endpoints with requests that would just fail and reconnect.
+    logsPhase = "waiting";
+    filesPending = true;
+    showNotice("Waiting for the server…");
+  }
+}
+
+function leaveDetail() {
+  stopLogStream();
+  logsStack = null;
+  logsPhase = "idle";
+  filesStack = null;
+  filesPending = false;
+  resetEditor();
+}
+
+function resetEditor() {
+  currentFile = null;
+  fileLoadSeq++;
+  setEditing(false);
+  setDirty(false);
+  $("files-title").textContent = "";
+  $("files-meta").textContent = "";
+  $("files-list").innerHTML = "";
+  $("editor-hl").innerHTML = "";
+  $("editor-gutter").innerHTML = "";
+  $("editor-ta").value = "";
+}
+
+/* Unsaved-editor guard for anything that navigates away from the detail
+   page (sidebar, back links, Esc). */
+function confirmLeaveDetail() {
+  if (editing && dirty) return confirm("Discard unsaved changes?");
+  return true;
+}
+
+window.addEventListener("beforeunload", (e) => {
+  if (editing && dirty) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
 let refreshing = false;
 async function refresh() {
   // Overlapping polls (slow response past the interval, or a visibility
@@ -74,10 +189,10 @@ async function refresh() {
     lastUpdated = new Date();
     apiFailed = false;
   } catch (e) {
+    // Keep the last known stacks: a transient server hiccup shouldn't blank
+    // the grid or the detail page — the banner says it all.
     composeAvailable = false;
     composeVersion = null;
-    stacks = [];
-    lastUpdated = null;
     apiFailed = true;
   } finally {
     refreshing = false;
@@ -91,9 +206,18 @@ function ago(date) {
   if (s < 5) return "just now";
   if (s < 60) return `${s}s ago`;
   return `${Math.floor(s / 60)}m ago`;
+}function render() {
+  if (route.view === "detail") renderDetail();
+  else renderOverview();
+  $("search-wrap").classList.toggle("hidden", stacks.length === 0);
+  updateBanner();
+  updateChip();
+  updateMeta();
 }
 
-function render() {
+function renderOverview() {
+  // First paint: shimmering placeholders until the first refresh lands.
+  if (!loadedOnce) return renderSkeletons();
   const grid = $("grid");
   const q = searchQuery.trim().toLowerCase();
   const visible = q ? stacks.filter((s) => s.name.toLowerCase().includes(q)) : stacks;
@@ -103,10 +227,6 @@ function render() {
   const noMatch = stacks.length > 0 && visible.length === 0;
   $("no-match").classList.toggle("hidden", !noMatch);
   if (noMatch) $("no-match-q").textContent = searchQuery.trim();
-  $("search-wrap").classList.toggle("hidden", stacks.length === 0);
-  updateBanner();
-  updateChip();
-  updateMeta();
 }
 
 /* Shimmering placeholder cards shown until the first refresh lands. */
@@ -179,7 +299,7 @@ function renderCard(s) {
 
   el.innerHTML = `
     <div class="card-head">
-      <div class="stack-name" title="${esc(s.name)}">${esc(s.name)}</div>
+      <a class="stack-name" href="${stackHref(s.name)}" title="${esc(s.name)}">${esc(s.name)}</a>
       <span class="pill pill-${st.cls}">${st.label}</span>
     </div>
     <ul class="services">${services}</ul>
@@ -196,13 +316,23 @@ function renderCard(s) {
   el.querySelectorAll("[data-act]").forEach((b) =>
     b.addEventListener("click", () => onAction(s.name, b.dataset.act))
   );
+  // The whole card opens the detail page — except clicks on its buttons or
+  // the name link (which navigate themselves), and while text is selected
+  // (copying a service name shouldn't trigger navigation).
+  el.addEventListener("click", (e) => {
+    if (e.target.closest("button, a")) return;
+    const sel = window.getSelection ? String(window.getSelection()) : "";
+    if (sel) return;
+    navigateStack(s.name);
+  });
   return el;
 }
 
 function actionBtn(s, act) {
   const icon = ACT_ICONS[act] || "";
   if (act === "logs" || act === "files") {
-    const title = act === "logs" ? "Live logs" : "Browse & edit stack files";
+    // Both panes live on the detail page now; the card buttons open it.
+    const title = act === "logs" ? "Open the detail page (live logs)" : "Open the detail page (files)";
     return `<button class="btn" data-act="${act}" title="${title}">${icon}${ACTION_LABELS[act]}</button>`;
   }
   const key = s.name + "|" + act;
@@ -224,7 +354,9 @@ const SVC_STATE_CLASS = {
   paused: "st-warn", restarting: "st-warn", starting: "st-warn", removing: "st-warn", created: "st-warn",
 };
 
-function renderService(sv) {
+/* Inner markup shared by the card's service rows and the detail page's
+   service chips (same info, different shell). */
+function serviceInner(sv) {
   const states = sv.states.length ? sv.states : ["idle"];
   // A single state reads better as a word; mixed states fall back to one
   // dot per container.
@@ -239,16 +371,144 @@ function renderService(sv) {
       .join("")}</span>`;
   }
   const count = sv.containers ? `${sv.running}/${sv.containers}` : "—";
-  return `<li class="svc" title="${esc(states.join(", "))}">
-    <span class="svc-name${sv.defined ? "" : " dim"}" title="${esc(sv.name)}">${esc(sv.name)}</span>
-    ${mid}
-    <span class="svc-count">${count}</span>
-  </li>`;
+  return {
+    title: esc(states.join(", ")),
+    html:
+      `<span class="svc-name${sv.defined ? "" : " dim"}" title="${esc(sv.name)}">${esc(sv.name)}</span>` +
+      mid +
+      `<span class="svc-count">${count}</span>`,
+  };
 }
 
-async function onAction(name, act) {
-  if (act === "logs") return openLogs(name);
-  if (act === "files") return openFiles(name);
+function renderService(sv) {
+  const inner = serviceInner(sv);
+  return `<li class="svc" title="${inner.title}">${inner.html}</li>`;
+}
+
+/* Service chip for the detail page's strip above the panes. */
+function renderDetailService(sv) {
+  const inner = serviceInner(sv);
+  return `<span class="svc-chip" title="${inner.title}">${inner.html}</span>`;
+}
+
+function renderDetailServices(s) {
+  $("detail-services").innerHTML = s.services.length
+    ? s.services.map(renderDetailService).join("")
+    : '<span class="svc-none">no services discovered</span>';
+}
+
+/* Rebuild the log service picker only when the service list actually
+   changes, keeping the user's selection across polls. */
+function syncLogsServiceOptions(s) {
+  const sel = $("logs-service");
+  const names = s.services.map((sv) => sv.name).join("\u0000");
+  if (sel.dataset.names === names) return;
+  const prev = sel.value;
+  sel.innerHTML =
+    '<option value="">all services</option>' +
+    s.services.map((sv) => `<option value="${esc(sv.name)}">${esc(sv.name)}</option>`).join("");
+  sel.dataset.names = names;
+  if (prev && s.services.some((sv) => sv.name === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = "";
+    if (logsService) {
+      // The selected service is gone; restart against "all services".
+      logsService = null;
+      startLogStream();
+    }
+  }
+}
+
+/* The detail page's left sidebar: status dot + name per stack. */
+function renderSidebar() {
+  const list = $("stack-list");
+  const q = searchQuery.trim().toLowerCase();
+  const visible = q ? stacks.filter((s) => s.name.toLowerCase().includes(q)) : stacks;
+  list.innerHTML = "";
+  if (!visible.length) {
+    const note = document.createElement("div");
+    note.className = "side-note";
+    note.textContent = !loadedOnce
+      ? "loading…"
+      : stacks.length
+        ? "no matching stacks"
+        : "no stacks yet";
+    list.appendChild(note);
+    return;
+  }
+  for (const s of visible) {
+    const st = stackState(s);
+    const item = document.createElement("button");
+    item.className = "stack-item" + (s.name === route.stack ? " active" : "");
+    item.title = s.name;
+    item.innerHTML = `<span class="sdot sdot-${st.cls}"></span><span class="sname">${esc(s.name)}</span>`;
+    item.addEventListener("click", () => {
+      if (s.name === route.stack) return;
+      if (!confirmLeaveDetail()) return;
+      navigateStack(s.name);
+    });
+    list.appendChild(item);
+  }
+}
+
+const DETAIL_ACTIONS = ["start", "stop", "restart", "update", "down"];
+
+function renderDetail() {
+  renderSidebar();
+  const name = route.stack;
+  const s = stacks.find((x) => x.name === name);
+  const note = $("detail-note");
+  const content = $("detail-content");
+
+  if (s) {
+    note.classList.add("hidden");
+    content.classList.remove("hidden");
+    $("detail-name").textContent = s.name;
+    const st = stackState(s);
+    const pill = $("detail-pill");
+    pill.className = `pill pill-${st.cls}`;
+    pill.textContent = st.label;
+    const actions = $("detail-actions");
+    actions.innerHTML = DETAIL_ACTIONS.map((a) => actionBtn(s, a)).join("");
+    // Lets confirm-dialog focus management re-find the button after polling
+    // re-renders the actions.
+    actions.dataset.stack = s.name;
+    actions.querySelectorAll("[data-act]").forEach((b) =>
+      b.addEventListener("click", () => onAction(s.name, b.dataset.act))
+    );
+    renderDetailServices(s);
+    syncLogsServiceOptions(s);
+    // The stream may have been waiting for this stack to show up in polls.
+    if (logsPhase === "waiting") startLogStream();
+    if (filesPending) {
+      filesPending = false;
+      loadFileList();
+    }
+    return;
+  }
+
+  content.classList.add("hidden");
+  note.classList.remove("hidden");
+  // The stack is gone (or never existed): don't keep its log stream running.
+  // Staying in "waiting" lets everything resume if the stack reappears.
+  if (logsEs) stopLogStream();
+  logsPhase = "waiting";
+  filesPending = true;
+  const waiting = !loadedOnce || apiFailed;
+  $("detail-note-back").classList.toggle("hidden", waiting);
+  $("detail-note-title").textContent = waiting
+    ? "Waiting for the server…"
+    : `Stack “${name}” not found`;
+  $("detail-note-body").textContent = waiting
+    ? apiFailed
+      ? "Can't reach the dockrs server — retrying automatically."
+      : "Fetching the stack list."
+    : "It may have been removed, or its directory has no compose file.";
+}async function onAction(name, act) {
+  // The card's Logs/Files buttons just open the stack's detail page —
+  // both panes live there now.
+  if (act === "logs" || act === "files") return navigateStack(name);
   const key = name + "|" + act;
   if (busy.has(key)) return;
   // Down removes containers: never do that on a single stray click.
@@ -257,6 +517,7 @@ async function onAction(name, act) {
       title: `Take down “${name}”?`,
       body: "This stops and removes the stack's containers. Named volumes and data are kept.",
       okLabel: "Take it down",
+      focus: { stack: name, act: "down" },
     });
     if (!ok) return;
   }
@@ -339,6 +600,7 @@ function toast(title, kind, details) {
 /* ---------- confirm dialog (destructive actions) ---------- */
 
 let confirmResolve = null;
+let confirmFocus = null; // where to restore focus after the dialog closes
 
 function confirmOpen() {
   return !$("confirm-overlay").classList.contains("hidden");
@@ -349,6 +611,7 @@ function askConfirm(opts) {
   if (confirmResolve) return Promise.resolve(false);
   return new Promise((resolve) => {
     confirmResolve = resolve;
+    confirmFocus = opts.focus || null;
     $("confirm-title").textContent = opts.title;
     $("confirm-body").textContent = opts.body;
     $("confirm-ok").textContent = opts.okLabel || "Confirm";
@@ -365,30 +628,15 @@ function closeConfirm(result) {
   $("confirm-overlay").classList.add("hidden");
   const resolve = confirmResolve;
   confirmResolve = null;
-  restoreFocus(null, null);
+  const f = confirmFocus;
+  confirmFocus = null;
+  restoreFocus(f ? f.stack : null, f ? f.act : null);
   resolve(result);
 }
 
 /* ---------- live logs ---------- */
 
 const MAX_LOG_LINES = 5000; // client-side cap; oldest lines are dropped
-
-function openLogs(name) {
-  const stack = stacks.find((s) => s.name === name);
-  if (!stack) return;
-  logsStack = name;
-  logsService = null;
-  logFilterText = "";
-  $("logs-filter").value = "";
-  $("logs-title").textContent = name;
-  $("logs-service").innerHTML =
-    '<option value="">all services</option>' +
-    stack.services.map((sv) => `<option value="${esc(sv.name)}">${esc(sv.name)}</option>`).join("");
-  $("logs-overlay").classList.remove("hidden");
-  rememberFocus();
-  focusDialog("logs-overlay");
-  startLogStream();
-}
 
 function startLogStream() {
   stopLogStream();
@@ -404,6 +652,7 @@ function startLogStream() {
   if (logsService) params.set("service", logsService);
   const es = new EventSource(`/api/stacks/${encodeURIComponent(logsStack)}/logs?${params.toString()}`);
   logsEs = es;
+  logsPhase = "streaming";
   es.onopen = () => { setLive(true); };
   es.onmessage = (e) => appendLog(e.data);
   es.addEventListener("done", () => {
@@ -411,6 +660,7 @@ function startLogStream() {
     // explicitly, or EventSource would reconnect and respawn it forever.
     es.close();
     if (logsEs === es) logsEs = null;
+    logsPhase = "ended";
     setLive(false);
     $("logs-status").textContent = "stream ended";
   });
@@ -428,16 +678,8 @@ function setLive(on) {
 function stopLogStream() {
   if (logsEs) { logsEs.close(); logsEs = null; }
   logQueue = [];
+  $("logs-status").textContent = "";
   setLive(false);
-}
-
-function closeLogs() {
-  const name = logsStack;
-  logsStack = null;
-  logsService = null;
-  stopLogStream();
-  $("logs-overlay").classList.add("hidden");
-  restoreFocus(name, "logs");
 }
 
 // Log lines are queued and flushed once per animation frame: a chatty service
@@ -517,9 +759,7 @@ function resumeLogFollow() {
   logPendingNew = 0;
   rerenderLogs();
   updateJumpBtn();
-}
-
-/* ---------- file browser / editor ---------- */
+}/* ---------- file browser / editor ---------- */
 
 const COMPOSE_NAMES = new Set(["compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"]);
 
@@ -528,28 +768,12 @@ let currentFile = null; // { path, isText, size, mtimeMs, content }
 let editing = false;
 let dirty = false;
 let fileLoadSeq = 0; // guards against out-of-order responses
+let filesPending = false; // the stack wasn't known yet; load the list when it appears
 
 function fmtSize(n) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function filesOpen() {
-  return !$("files-overlay").classList.contains("hidden");
-}
-
-async function openFiles(name) {
-  filesStack = name;
-  currentFile = null;
-  setEditing(false);
-  setDirty(false);
-  $("files-title").textContent = name;
-  $("files-meta").textContent = "";
-  $("files-overlay").classList.remove("hidden");
-  rememberFocus();
-  focusDialog("files-overlay");
-  await loadFileList();
 }
 
 /* Per-type icon for the file list: compose files, dotenv files, and generic
@@ -573,9 +797,11 @@ function fileIconHtml(name, isText) {
 }
 
 async function loadFileList() {
+  const stack = filesStack;
   const listEl = $("files-list");
   listEl.innerHTML = '<div class="file-item"><span class="file-path">loading…</span></div>';
-  const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/files`);
+  const r = await api(`/api/stacks/${encodeURIComponent(stack)}/files`);
+  if (stack !== filesStack) return; // navigated to another stack mid-request
   const d = r.data || {};
   if (!r.data || !d.ok || !Array.isArray(d.files)) {
     listEl.innerHTML = "";
@@ -626,7 +852,7 @@ async function selectFile(path) {
   markActiveFileTemp(path);
   const seq = ++fileLoadSeq;
   const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/file?path=${encodeURIComponent(path)}`);
-  if (seq !== fileLoadSeq || !filesOpen()) return; // superseded
+  if (seq !== fileLoadSeq || route.view !== "detail") return; // superseded
   const d = r.data || {};
   if (!d.ok) {
     currentFile = null;
@@ -634,7 +860,7 @@ async function selectFile(path) {
     showNotice(d.error || `HTTP ${r.status}`);
     return;
   }
-  $("files-title").textContent = `${filesStack} / ${path}`;
+  $("files-title").textContent = path;
   if (!d.is_text) {
     currentFile = { path, isText: false, size: d.size, content: null };
     $("files-meta").textContent = fmtSize(d.size);
@@ -797,18 +1023,6 @@ async function saveCurrent() {
   }
 }
 
-function closeFiles() {
-  if (editing && dirty && !confirm("Discard unsaved changes?")) return;
-  const name = filesStack;
-  filesStack = null;
-  currentFile = null;
-  setEditing(false);
-  setDirty(false);
-  fileLoadSeq++;
-  $("files-overlay").classList.add("hidden");
-  restoreFocus(name, "files");
-}
-
 /* ----- editor wiring ----- */
 
 (function initEditor() {
@@ -868,13 +1082,7 @@ function closeFiles() {
     renderEditor(ta.value);
     setEditing(false);
   });
-  $("files-close").addEventListener("click", closeFiles);
-  $("files-overlay").addEventListener("click", (e) => {
-    if (e.target === e.currentTarget) closeFiles();
-  });
-})();
-
-/* ---------- theme ---------- */
+})();/* ---------- theme ---------- */
 
 const THEME_KEY = "dockrs-theme";
 
@@ -898,39 +1106,30 @@ function applyTheme(theme, persist) {
 
 /* ---------- dialog focus management ---------- */
 
-// Focusable elements inside a dialog. Queried on every Tab press so the trap
-// follows the current view/edit mode (hidden elements are filtered below).
+// Focusable elements inside the confirm dialog. Queried on every Tab press
+// so the trap follows the dialog contents.
 const DIALOG_FOCUSABLE =
   'button:not([disabled]), select, input, textarea, [tabindex]:not([tabindex="-1"])';
 
 let lastFocus = null; // element that opened the dialog; restored on close
 
-function logsOpen() {
-  return !$("logs-overlay").classList.contains("hidden");
-}
-
-// The topmost open overlay — confirm sits above files, files above logs,
-// matching the Escape order.
-function openDialogOverlay() {
-  if (confirmOpen()) return $("confirm-overlay");
-  if (filesOpen()) return $("files-overlay");
-  if (logsOpen()) return $("logs-overlay");
-  return null;
-}
-
 function rememberFocus() {
   lastFocus = document.activeElement;
 }
 
-// Cards are re-rendered on every poll, so the button that opened a dialog is
-// usually detached by close time; re-find the equivalent button instead.
+// Cards and detail actions are re-rendered on every poll, so the button that
+// opened a dialog is usually detached by close time; re-find the equivalent
+// visible button instead (grid button in overview, detail button in detail).
 function restoreFocus(stack, act) {
-  let target =
-    stack && act
-      ? document.querySelector(
-          `#grid [data-stack="${CSS.escape(stack)}"] [data-act="${act}"]`
-        )
-      : null;
+  let target = null;
+  if (stack && act) {
+    const candidates = document.querySelectorAll(
+      `[data-stack="${CSS.escape(stack)}"] [data-act="${act}"]`
+    );
+    for (const el of candidates) {
+      if (el.offsetParent !== null) { target = el; break; }
+    }
+  }
   if (!target && lastFocus && lastFocus.isConnected) target = lastFocus;
   lastFocus = null;
   if (target && !target.disabled) target.focus();
@@ -945,14 +1144,11 @@ function focusDialog(overlayId) {
   if (panel) panel.focus();
 }
 
-// Keep Tab inside the open dialog — aria-modal promises focus never escapes.
-// The editor textarea owns Tab for indentation, so it is never trapped.
+// Keep Tab inside the confirm dialog — aria-modal promises focus never
+// escapes.
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Tab") return;
-  const overlay = openDialogOverlay();
-  if (!overlay) return;
-  if (document.activeElement === $("editor-ta")) return;
-  const panel = dialogPanel(overlay);
+  if (e.key !== "Tab" || !confirmOpen()) return;
+  const panel = dialogPanel($("confirm-overlay"));
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
     (el) => el.offsetParent !== null // display:none elements can't take focus
   );
@@ -979,11 +1175,12 @@ function isTyping() {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (confirmOpen()) closeConfirm(false);
-    else if (filesOpen()) closeFiles();
-    else if (logsOpen()) closeLogs();
+    else if (route.view === "detail" && !isTyping() && confirmLeaveDetail()) {
+      location.hash = "#/"; // back to the overview
+    }
     return;
   }
-  if (openDialogOverlay() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -1016,13 +1213,19 @@ $("search").addEventListener("keydown", (e) => {
   }
 });
 
+// Back links: don't navigate away while the editor has unsaved changes.
+function guardBack(e) {
+  if (!confirmLeaveDetail()) e.preventDefault();
+}
+$("side-back").addEventListener("click", guardBack);
+$("detail-note-back").addEventListener("click", guardBack);
+
 $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
 $("confirm-ok").addEventListener("click", () => closeConfirm(true));
 $("confirm-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeConfirm(false);
 });
 
-$("logs-close").addEventListener("click", closeLogs);
 $("logs-clear").addEventListener("click", () => {
   logLines = [];
   logQueue = [];
@@ -1065,12 +1268,11 @@ $("logs-body").addEventListener("scroll", () => {
 });
 $("logs-tail").addEventListener("change", startLogStream);
 $("logs-service").addEventListener("change", (e) => { logsService = e.target.value || null; startLogStream(); });
-$("logs-overlay").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeLogs(); });
 
 /* ---------- init ---------- */
 
 applyTheme(currentTheme(), false);
-renderSkeletons();
+applyRoute(); // shows the view the hash names (skeletons until the first poll)
 refresh();
 // Pause polling while the tab is hidden (browsers throttle its timers
 // anyway) and catch up as soon as it becomes visible again.

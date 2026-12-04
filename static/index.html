@@ -55,22 +55,125 @@
 </div>
 
 <main>
-  <div id="grid" class="grid" aria-live="polite"></div>
+  <!-- Overview: the stack card grid. Clicking a card (or its name) opens
+       the detail page for that stack. -->
+  <div id="overview-view">
+    <div id="grid" class="grid" aria-live="polite"></div>
 
-  <div id="empty" class="empty hidden">
-    <div class="empty-icon">
-      <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+    <div id="empty" class="empty hidden">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+      </div>
+      <h2>No stacks found</h2>
+      <p>Drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
     </div>
-    <h2>No stacks found</h2>
-    <p>Drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
+
+    <div id="no-match" class="empty hidden">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      </div>
+      <h2>No matching stacks</h2>
+      <p>Nothing matches “<span id="no-match-q"></span>”. Clear the filter to see all stacks.</p>
+    </div>
   </div>
 
-  <div id="no-match" class="empty hidden">
-    <div class="empty-icon">
-      <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-    </div>
-    <h2>No matching stacks</h2>
-    <p>Nothing matches “<span id="no-match-q"></span>”. Clear the filter to see all stacks.</p>
+  <!-- Detail: stack list on the left, everything else on the right. -->
+  <div id="detail-view" class="detail hidden">
+    <aside class="detail-side">
+      <a class="side-back" id="side-back" href="#/" title="Back to all stacks (Esc)">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+        <span>all stacks</span>
+      </a>
+      <div class="side-label">stacks</div>
+      <nav id="stack-list" class="stack-list" aria-label="Stacks"></nav>
+    </aside>
+
+    <section class="detail-main">
+      <div id="detail-note" class="detail-note hidden">
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+        </div>
+        <h2 id="detail-note-title"></h2>
+        <p id="detail-note-body"></p>
+        <a class="btn hidden" id="detail-note-back" href="#/">← All stacks</a>
+      </div>
+
+      <div id="detail-content" class="detail-content hidden">
+        <div class="detail-head">
+          <div class="detail-title">
+            <h2 id="detail-name" class="detail-name"></h2>
+            <span id="detail-pill" class="pill pill-unknown"></span>
+          </div>
+          <div id="detail-actions" class="detail-actions"></div>
+        </div>
+
+        <div id="detail-services" class="svc-strip" aria-label="Services"></div>
+
+        <div class="panes">
+          <!-- Live logs -->
+          <div class="pane logs-pane">
+            <div class="logs-head">
+              <div class="logs-title-wrap">
+                <span class="logs-label">logs</span>
+                <span class="live" id="logs-live"><span class="live-dot"></span>live</span>
+                <span class="logs-status" id="logs-status"></span>
+                <span class="logs-count" id="logs-count"></span>
+              </div>
+              <div class="logs-actions">
+                <input id="logs-filter" class="toolbar-input" type="search" placeholder="Filter lines…" aria-label="Filter log lines" autocomplete="off" spellcheck="false">
+                <button class="btn on" id="logs-wrap" title="Toggle line wrap" aria-pressed="true">Wrap</button>
+                <select id="logs-service" title="Filter by service"></select>
+                <select id="logs-tail" title="Initial lines to fetch">
+                  <option value="100">100 lines</option>
+                  <option value="300" selected>300 lines</option>
+                  <option value="1000">1000 lines</option>
+                </select>
+                <button class="btn" id="logs-clear" title="Clear view">Clear</button>
+                <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
+              </div>
+            </div>
+            <div class="logs-scroll">
+              <pre id="logs-body" class="logs-body"></pre>
+              <button id="logs-jump" class="logs-jump hidden" title="Scroll to the newest line">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="m6 14 6 6 6-6"/></svg>
+                <span id="logs-jump-label">Jump to latest</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Stack files: list + read-only editor (Edit to unlock) -->
+          <div class="pane files-pane">
+            <div class="files-head">
+              <div class="files-title-wrap">
+                <span class="files-label">files</span>
+                <span class="files-title" id="files-title"></span>
+                <span class="dirty-dot hidden" id="files-dirty" title="Unsaved changes">●</span>
+              </div>
+              <div class="files-actions">
+                <span class="files-meta" id="files-meta"></span>
+                <button class="btn" id="files-edit" title="Edit this file" disabled>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                  Edit
+                </button>
+                <button class="btn primary hidden" id="files-save" title="Save (Ctrl/Cmd+S)">Save</button>
+                <button class="btn hidden" id="files-cancel" title="Discard changes">Cancel</button>
+              </div>
+            </div>
+            <div class="files-main">
+              <aside class="files-list" id="files-list" aria-label="Files in stack directory"></aside>
+              <div class="files-editor">
+                <div class="editor-host" id="editor-host">
+                  <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
+                  <pre class="editor-hl" id="editor-hl" aria-hidden="true"></pre>
+                  <textarea class="editor-ta hidden" id="editor-ta" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File content"></textarea>
+                </div>
+                <div class="files-notice hidden" id="files-notice"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
 
@@ -84,73 +187,6 @@
     <div class="confirm-actions">
       <button class="btn" id="confirm-cancel">Cancel</button>
       <button class="btn danger-solid" id="confirm-ok">Confirm</button>
-    </div>
-  </div>
-</div>
-
-<div id="logs-overlay" class="overlay hidden">
-  <div class="logs-panel" role="dialog" aria-modal="true" aria-label="Logs" tabindex="-1">
-    <div class="logs-head">
-      <div class="logs-title-wrap">
-        <span class="logs-label">logs</span>
-        <span class="logs-title" id="logs-title"></span>
-        <span class="live" id="logs-live"><span class="live-dot"></span>live</span>
-        <span class="logs-status" id="logs-status"></span>
-        <span class="logs-count" id="logs-count"></span>
-      </div>
-      <div class="logs-actions">
-        <input id="logs-filter" type="search" placeholder="Filter lines…" aria-label="Filter log lines" autocomplete="off" spellcheck="false">
-        <button class="btn on" id="logs-wrap" title="Toggle line wrap" aria-pressed="true">Wrap</button>
-        <select id="logs-service" title="Filter by service"></select>
-        <select id="logs-tail" title="Initial lines to fetch">
-          <option value="100">100 lines</option>
-          <option value="300" selected>300 lines</option>
-          <option value="1000">1000 lines</option>
-        </select>
-        <button class="btn" id="logs-clear" title="Clear view">Clear</button>
-        <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
-        <button class="btn close" id="logs-close" title="Close (Esc)">✕</button>
-      </div>
-    </div>
-    <div class="logs-scroll">
-      <pre id="logs-body" class="logs-body"></pre>
-      <button id="logs-jump" class="logs-jump hidden" title="Scroll to the newest line">
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="m6 14 6 6 6-6"/></svg>
-        <span id="logs-jump-label">Jump to latest</span>
-      </button>
-    </div>
-  </div>
-</div>
-
-<div id="files-overlay" class="overlay hidden">
-  <div class="files-panel" role="dialog" aria-modal="true" aria-label="Stack files" tabindex="-1">
-    <div class="files-head">
-      <div class="files-title-wrap">
-        <span class="files-label">files</span>
-        <span class="files-title" id="files-title"></span>
-        <span class="dirty-dot hidden" id="files-dirty" title="Unsaved changes">●</span>
-      </div>
-      <div class="files-actions">
-        <span class="files-meta" id="files-meta"></span>
-        <button class="btn" id="files-edit" title="Edit this file" disabled>
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-          Edit
-        </button>
-        <button class="btn primary hidden" id="files-save" title="Save (Ctrl/Cmd+S)">Save</button>
-        <button class="btn hidden" id="files-cancel" title="Discard changes">Cancel</button>
-        <button class="btn close" id="files-close" title="Close (Esc)">✕</button>
-      </div>
-    </div>
-    <div class="files-main">
-      <aside class="files-list" id="files-list" aria-label="Files in stack directory"></aside>
-      <div class="files-editor">
-        <div class="editor-host" id="editor-host">
-          <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
-          <pre class="editor-hl" id="editor-hl" aria-hidden="true"></pre>
-          <textarea class="editor-ta hidden" id="editor-ta" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File content"></textarea>
-        </div>
-        <div class="files-notice hidden" id="files-notice"></div>
-      </div>
     </div>
   </div>
 </div>
