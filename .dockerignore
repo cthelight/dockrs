@@ -1,0 +1,8 @@
+# Build context only needs the manifest, sources, and embedded assets.
+/target
+/.git
+/stacks
+Dockerfile
+.dockerignore
+DOCKERHUB.md
+README.md

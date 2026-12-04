@@ -1,0 +1,112 @@
+# dockrs
+
+A fast, self-contained web UI for [Docker Compose](https://docs.docker.com/compose/) stacks — one card per stack, live container status, resource usage charts, log streaming, and an in-browser file editor for compose files.
+
+This repository's container image runs **dockrs + docker compose and nothing else**: a [`FROM scratch`](https://scratch.build) image with two statically linked binaries. No libc, no shell, no package manager — the smallest possible thing that can run it.
+
+## Highlights
+
+- **Scratch image, ~50 MB** — no base OS layer at all.
+- **Everything statically linked** — dockrs is built against musl; the compose binary is upstream's static Go build (sha256-verified at image build time). Nothing is dlopen'd, so there are no runtime library surprises.
+- **No shell inside** — the Docker `HEALTHCHECK` uses dockrs's own built-in probe (`dockrs health`, a one-shot HTTP GET to `/api/health`), so no curl/shell needs to be added just for health checks.
+- **Fast by design** — background collectors sample `compose ps` / `compose stats` every 2 s, so the UI polls in-memory state instead of spawning compose processes per request.
+- **Single binary server** — the UI (HTML/CSS/JS) is embedded in the binary at compile time; there are no asset files to mount.
+
+## Quick start
+
+```sh
+docker run -d --name dockrs \
+  -p 8080:8080 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v ./stacks:/stacks \
+  ghcr.io/cthelight/dockrs:latest
+```
+
+Then open <http://localhost:8080>.
+
+Put one directory per stack under your `stacks` folder, each containing a `compose.yaml` (or `docker-compose.yml`); top-level `*.yml` files work too. Stacks appear on the overview within seconds — no restart needed.
+
+### docker compose
+
+```yaml
+services:
+  dockrs:
+    image: ghcr.io/cthelight/dockrs:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./stacks:/stacks
+    restart: unless-stopped
+```
+
+## Volumes
+
+| Path | Purpose |
+| --- | --- |
+| `/stacks` | Your compose projects (one dir per stack). Mount it; changes are picked up live. |
+
+The Docker socket is **not** baked in — mount `/var/run/docker.sock` yourself (see Quick start). dockrs drives compose exclusively through that socket.
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DOCKRS_HOST` | `127.0.0.1` (image sets `0.0.0.0`) | Bind address. |
+| `DOCKRS_PORT` | `8080` | Listen port. |
+| `DOCKRS_STACKS_DIR` | `stacks` (image sets `/stacks`) | Directory scanned for stacks. |
+| `RUST_LOG` | `info` | Log filter (tracing-subscriber syntax). |
+
+## Health check
+
+The image ships a Docker `HEALTHCHECK` that runs `/dockrs health` — a probe compiled into the same binary (no shell or curl required). It exits 0 only when `GET /api/health` returns HTTP 200:
+
+```sh
+docker inspect --format '{{.State.Health.Status}}' dockrs
+```
+
+The endpoint itself reports the detected compose version as JSON:
+
+```sh
+curl -s http://localhost:8080/api/health
+# {"compose":"Docker Compose version v5.8.1"}
+```
+
+## Security notes
+
+- **dockrs has no authentication by design.** It is meant to run on a trusted network or behind your own reverse proxy with auth. Mounting the Docker socket grants root-equivalent control of the host — the container can start, stop, and inspect any container.
+- The image binds `0.0.0.0` inside the container so the published port works; control what you publish (`-p 127.0.0.1:8080:8080` for local-only).
+- Mutating API requests require an `x-dockrs` header (CSRF mitigation); the bundled UI sets it automatically.
+
+## Building from source
+
+```sh
+docker build -t dockrs .
+```
+
+Multi-stage build: `rust:1-alpine` compiles dockrs statically against musl (with a dependency-cache stage so source-only edits rebuild in seconds), then the pinned compose release binary is fetched and sha256-verified. The final stage is `FROM scratch` and contains exactly two executables plus the empty `/stacks` mount point.
+
+To pin a different compose version:
+
+```sh
+docker build --build-arg COMPOSE_VERSION=5.8.1 -t dockrs .
+```
+
+## How it works
+
+```
+┌─────────────────────────── scratch image ───────────────────────────┐
+│                                                                     │
+│  /dockrs ────────────── static Rust binary (musl)                   │
+│    ├── axum HTTP server + embedded UI                               │
+│    ├── background collectors: compose ps / stats every 2 s          │
+│    └── `dockrs health` subcommand (container HEALTHCHECK)           │
+│                                                                     │
+│  /docker-compose ────── static Go binary (sha256-verified)          │
+│                                                                     │
+│  /stacks ─────────────── mount point for your compose projects      │
+└─────────────────────────────────────────────────────────────────────┘
+           │
+           ▼  /var/run/docker.sock (mounted by you)
+      the Docker daemon → your other stacks
+```
