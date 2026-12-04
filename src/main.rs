@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
+/// How long axum's graceful shutdown may take to drain open connections
+/// after Ctrl+C before the watchdog force-exits the process.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -69,10 +73,37 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     tracing::info!("listening on http://{host}:{port}");
 
+    // Watchdog for Ctrl+C: axum's graceful shutdown stops accepting
+    // connections but then waits for every open connection to finish on
+    // its own — a long-lived SSE log stream never does, so the process
+    // would hang forever after the first Ctrl+C. This task bounds the
+    // wait: a second Ctrl+C exits immediately, and after the grace
+    // period the process exits even if connections are still open.
+    // (tokio's ctrl_c() broadcasts to every concurrent waiter, so this
+    // task and axum's handler each see every press.) Exit code 0: the
+    // shutdown was deliberate, the watchdog only cut off stragglers.
+    tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::warn!("second Ctrl+C — exiting immediately");
+            }
+            _ = tokio::time::sleep(SHUTDOWN_GRACE) => {
+                tracing::warn!(
+                    "connections still open {:?} after Ctrl+C — exiting anyway",
+                    SHUTDOWN_GRACE
+                );
+            }
+        }
+        std::process::exit(0);
+    });
+
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down");
+            tracing::info!("shutting down — press Ctrl+C again to force-exit");
         })
         .await?;
     Ok(())
