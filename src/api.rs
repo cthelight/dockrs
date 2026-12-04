@@ -246,6 +246,91 @@ pub fn spawn_stats_collector(state: Arc<AppState>) {
     });
 }
 
+/// One status-sampling pass: runs `compose ps` for each of the given stacks
+/// (concurrently, reusing the `defined` cache via compose-file fingerprints)
+/// and stores the results in the status cache. Driven by the background
+/// ticker and, inline, by `list_stacks` for stacks the cache can't serve
+/// (never sampled, compose files edited, entry aged out) and by stack
+/// actions, which resample so the client's post-job refresh sees the new
+/// state. Returns the sampled statuses. Pruning is the caller's job (only
+/// full passes know the complete discovered set).
+pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> Vec<stacks::StackStatus> {
+    let Some(cmd) = state.compose() else {
+        return Vec::new();
+    };
+    if found.is_empty() {
+        return Vec::new();
+    }
+
+    // Attach cached service lists (skips `compose config` while the compose
+    // files are unchanged); the cache guard lives in a sync helper so the
+    // handler's future stays Send.
+    let tasks = state.cached_defined(found);
+
+    let mut handles = Vec::with_capacity(tasks.len());
+    for (stack, fp, defined) in tasks {
+        let cmd = cmd.clone();
+        handles.push(tokio::spawn(async move {
+            let (status, to_cache) = stacks::stack_status(&cmd, &stack, defined).await;
+            (stack, fp, status, to_cache)
+        }));
+    }
+
+    // Awaited before the lock is taken: a `MutexGuard` held across an
+    // await would make the future !Send (and stall every reader).
+    let mut sampled = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            sampled.push(r);
+        }
+    }
+
+    let now = now_ms();
+    let mut fresh = Vec::new();
+    let mut out = Vec::with_capacity(sampled.len());
+    {
+        let mut cache = state
+            .status_cache
+            .lock()
+            .expect("status cache mutex poisoned");
+        for (stack, fp, status, to_cache) in sampled {
+            if let Some(defined) = to_cache {
+                fresh.push((stack.name.clone(), fp.clone(), defined));
+            }
+            cache.insert(
+                stack.name.clone(),
+                StatusEntry {
+                    status: status.clone(),
+                    fingerprint: fp,
+                    sampled_ms: now,
+                },
+            );
+            out.push(status);
+        }
+    }
+    state.update_defined_cache(fresh);
+    out
+}
+
+/// Spawns the background status collector: every `STATUS_COLLECT_MS` it
+/// re-samples `compose ps` for every discovered stack, so the list endpoint
+/// can serve status from memory instead of spawning a compose process per
+/// stack per poll. The first tick fires immediately, so the cache is warm
+/// moments after startup.
+pub fn spawn_status_collector(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_millis(STATUS_COLLECT_MS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let found = stacks::discover(&state.stacks_dir);
+            sample_statuses(&state, &found).await;
+            state.prune_caches(&found);
+        }
+    });
+}
+
 /// Mutating requests must carry a custom `x-dockrs` header. Cross-site HTML
 /// forms can only issue "simple" requests — no custom headers, and adding
 /// one would trigger a CORS preflight this server never answers — so this
@@ -313,6 +398,17 @@ const STATS_COLLECT_MS: u64 = 2000;
 /// recent past instead of a chart that fills up over two minutes.
 const STATS_WINDOW_MS: u64 = 120_000;
 
+/// How often the background status collector re-samples `compose ps` for
+/// every discovered stack. `ps` is fast (~50 ms) next to `stats` (seconds),
+/// so it gets its own ticker and the list endpoint serves status from
+/// memory instead of spawning a compose process per stack per poll.
+const STATUS_COLLECT_MS: u64 = 2000;
+
+/// A status entry older than this is treated as stale and re-sampled inline
+/// by the list endpoint — self-healing if the collector task died or keeps
+/// failing (five missed ticks at `STATUS_COLLECT_MS`).
+const STATUS_MAX_AGE_MS: u64 = STATUS_COLLECT_MS * 5;
+
 /// One usage sample: when it was taken and the per-container rows.
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageSample {
@@ -341,6 +437,16 @@ struct UsageView {
     error: Option<String>,
 }
 
+/// Background-collected status for one stack: the last `compose ps` sample,
+/// the compose-file fingerprint it was taken for (a changed fingerprint
+/// means the service list may be stale), and when it was sampled.
+#[derive(Debug)]
+struct StatusEntry {
+    status: stacks::StackStatus,
+    fingerprint: stacks::Fingerprint,
+    sampled_ms: u64,
+}
+
 pub struct AppState {
     pub stacks_dir: PathBuf,
     compose: Mutex<Option<stacks::ComposeCmd>>,
@@ -360,6 +466,13 @@ pub struct AppState {
     /// themselves — a stats run takes a second or two and must not sit on
     /// a request's critical path.
     stats_cache: Mutex<HashMap<String, StatsEntry>>,
+    /// Per-stack status gathered by the background collector
+    /// (`spawn_status_collector`): stack name → last `compose ps` sample.
+    /// The list endpoint serves status from here and only samples inline
+    /// for stacks the cache can't serve (never seen, compose files edited,
+    /// or entry aged past `STATUS_MAX_AGE_MS`) — a warm poll never spawns
+    /// compose.
+    status_cache: Mutex<HashMap<String, StatusEntry>>,
 }
 
 impl AppState {
@@ -372,6 +485,7 @@ impl AppState {
             next_job_id: AtomicU64::new(0),
             defined_cache: Mutex::new(HashMap::new()),
             stats_cache: Mutex::new(HashMap::new()),
+            status_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -467,13 +581,9 @@ impl AppState {
             .collect()
     }
 
-    /// Record freshly computed service lists and drop entries for stacks
-    /// that are no longer discovered.
-    fn update_defined_cache(
-        &self,
-        fresh: Vec<(String, stacks::Fingerprint, Vec<String>)>,
-        seen: &std::collections::BTreeSet<String>,
-    ) {
+    /// Record freshly computed service lists. Retention of vanished stacks
+    /// is `prune_caches`' job (only full passes know the complete set).
+    fn update_defined_cache(&self, fresh: Vec<(String, stacks::Fingerprint, Vec<String>)>) {
         let mut cache = self
             .defined_cache
             .lock()
@@ -481,7 +591,53 @@ impl AppState {
         for (name, fp, defined) in fresh {
             cache.insert(name, (fp, defined));
         }
-        cache.retain(|name, _| seen.contains(name));
+    }
+
+    /// Status-cache lookup for the discovered stacks: each stack paired
+    /// with its entry when the entry is servable — present, compose-file
+    /// fingerprint unchanged, and sampled within `STATUS_MAX_AGE_MS` —
+    /// plus the stacks that need a fresh sample. Synchronous on purpose:
+    /// the cache guard must never cross an await.
+    fn cached_statuses(
+        &self,
+        found: &[stacks::Stack],
+    ) -> (HashMap<String, stacks::StackStatus>, Vec<stacks::Stack>) {
+        let cache = self
+            .status_cache
+            .lock()
+            .expect("status cache mutex poisoned");
+        let cutoff = now_ms().saturating_sub(STATUS_MAX_AGE_MS);
+        let mut hit = HashMap::new();
+        let mut stale = Vec::new();
+        for s in found {
+            match cache.get(&s.name) {
+                Some(e) if e.fingerprint == stacks::compose_fingerprint(s) && e.sampled_ms >= cutoff => {
+                    hit.insert(s.name.clone(), e.status.clone());
+                }
+                _ => stale.push(s.clone()),
+            }
+        }
+        (hit, stale)
+    }
+
+    /// Drops cache entries for stacks that are no longer discovered, from
+    /// both the status and defined caches. Called with the full discovered
+    /// set (the list endpoint on every poll, the collector on every tick) —
+    /// partial sampling passes must not prune.
+    fn prune_caches(&self, found: &[stacks::Stack]) {
+        let seen: std::collections::BTreeSet<String> =
+            found.iter().map(|s| s.name.clone()).collect();
+        let mut status = self
+            .status_cache
+            .lock()
+            .expect("status cache mutex poisoned");
+        status.retain(|name, _| seen.contains(name));
+        drop(status);
+        let mut defined = self
+            .defined_cache
+            .lock()
+            .expect("defined_cache mutex poisoned");
+        defined.retain(|name, _| seen.contains(name));
     }
 }
 
@@ -503,42 +659,34 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
 }
 
 pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let Some(cmd) = state.compose() else {
+    if state.compose().is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(Vec::<stacks::StackStatus>::new()),
         )
             .into_response();
-    };
+    }
     let found = stacks::discover(&state.stacks_dir);
 
-    // Attach cached service lists (skips `compose config` while the compose
-    // files are unchanged); the cache guard lives in a sync helper so the
-    // handler's future stays Send.
-    let tasks = state.cached_defined(&found);
-
-    let mut handles = Vec::with_capacity(tasks.len());
-    for (stack, fp, defined) in tasks {
-        let cmd = cmd.clone();
-        handles.push(tokio::spawn(async move {
-            let (status, to_cache) = stacks::stack_status(&cmd, &stack, defined).await;
-            (stack.name, fp, status, to_cache)
-        }));
+    // Serve from the background collector's cache. Only stacks the cache
+    // can't serve — never sampled, compose files edited since the sample,
+    // or the entry aged past `STATUS_MAX_AGE_MS` — are sampled inline; a
+    // warm poll never spawns compose and is pure memory.
+    state.prune_caches(&found);
+    let (mut by_name, stale) = state.cached_statuses(&found);
+    if !stale.is_empty() {
+        for status in sample_statuses(&state, &stale).await {
+            by_name.insert(status.name.clone(), status);
+        }
     }
 
-    let mut out = Vec::new();
-    let mut fresh = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for h in handles {
-        if let Ok((name, fp, status, to_cache)) = h.await {
-            seen.insert(name.clone());
-            if let Some(defined) = to_cache {
-                fresh.push((name, fp, defined));
-            }
+    // Discovery order (sorted by name) keeps the payload deterministic.
+    let mut out = Vec::with_capacity(found.len());
+    for s in &found {
+        if let Some(status) = by_name.remove(&s.name) {
             out.push(status);
         }
     }
-    state.update_defined_cache(fresh, &seen);
 
     // Overlay the collector's latest sample: a cache read is instant, so
     // the status poll never waits on `compose stats` (which takes a second
@@ -659,7 +807,13 @@ pub async fn stack_action(
         // Serialize per stack: a second action on the same stack waits.
         let _guard = lock.lock().await;
         jobs_state.set_job_running(id);
-        match action.run(&compose, &stack).await {
+        let result = action.run(&compose, &stack).await;
+        // Refresh this stack's status before the job is marked finished:
+        // the client refreshes the moment it sees a terminal job, and a
+        // stale cache would make the action look like it did nothing. One
+        // `compose ps` (~50 ms) — negligible next to the action itself.
+        sample_statuses(&jobs_state, std::slice::from_ref(&stack)).await;
+        match result {
             Ok(out) => jobs_state.finish_job(id, out.ok, out.output),
             Err(e) => jobs_state.finish_job(id, false, e.to_string()),
         }
@@ -1245,6 +1399,27 @@ esac
             "expected an `up -d --remove-orphans` invocation, got {invocations:?}"
         );
 
+        // The job resampled the stack's status before finishing, so the
+        // client's post-job refresh sees the new state — and the next list
+        // poll is served from that fresh cache without spawning compose.
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.ends_with("ps --all --format json")),
+            "expected a post-action status resample, got {invocations:?}"
+        );
+        let before = invocations.len();
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let after = h.invocations();
+        assert_eq!(
+            before,
+            after.len(),
+            "the list poll must not spawn compose after the resample: {after:?}"
+        );
+
         // Unknown jobs and actions are rejected.
         let (status, _, _) = h
             .send(request(Method::GET, "/api/jobs/999999", "", &[]))
@@ -1380,8 +1555,8 @@ esac
                 .iter()
                 .filter(|i| i.ends_with("ps --all --format json"))
                 .count(),
-            2,
-            "ps should run on every poll: {invocations:?}"
+            1,
+            "the second poll should be served from the status cache, not spawn ps: {invocations:?}"
         );
         assert_eq!(
             invocations
@@ -1391,6 +1566,61 @@ esac
             1,
             "stats should run only inside the collector: {invocations:?}"
         );
+    }
+
+    /// The list endpoint serves repeated polls from the status cache — no
+    /// compose process per poll — and re-samples inline when a stack's
+    /// compose files change (the cached service list may be stale).
+    #[tokio::test]
+    async fn status_polls_hit_the_cache_until_compose_files_change() {
+        let h = Harness::new();
+        let poll = || async {
+            h.send(request(Method::GET, "/api/stacks", "", &[]))
+                .await
+        };
+        let ps_count = |h: &Harness| {
+            h.invocations()
+                .iter()
+                .filter(|i| i.ends_with("ps --all --format json"))
+                .count()
+        };
+
+        // First poll: nothing cached, so the status is sampled inline.
+        let (status, _, body) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(ps_count(&h), 1);
+
+        // Second poll: cache hit — no new compose process.
+        let (status, _, _) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ps_count(&h), 1, "a warm poll must not spawn ps");
+
+        // Editing the compose file invalidates the entry: the next poll
+        // re-samples (config + ps). The fake's `config` output is fixed, so
+        // the service list is unchanged — the re-sample is what's asserted.
+        std::fs::write(
+            h.stack_dir.join("compose.yml"),
+            "services:\n  web:\n  db:\n",
+        )
+        .unwrap();
+        let (status, _, _) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ps_count(&h), 2, "a changed compose file must re-sample");
+        assert_eq!(
+            h.invocations()
+                .iter()
+                .filter(|i| i.ends_with("config --services"))
+                .count(),
+            2,
+            "the changed compose file must re-run config: {:?}",
+            h.invocations()
+        );
+
+        // And the fresh sample is cached again.
+        let (status, _, _) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ps_count(&h), 2);
     }
 
     #[tokio::test]

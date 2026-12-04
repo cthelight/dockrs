@@ -73,6 +73,10 @@ async fn main() -> anyhow::Result<()> {
     // and keeps a short history, so status/stats requests stay instant
     // instead of spawning the (slow) stats command per poll.
     api::spawn_stats_collector(state.clone());
+    // Background status collector: samples `compose ps` for every stack,
+    // so the list endpoint serves status from memory instead of spawning
+    // a compose process per stack per poll.
+    api::spawn_status_collector(state.clone());
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;

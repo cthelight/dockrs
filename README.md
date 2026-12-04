@@ -55,13 +55,19 @@ compose as usual. Stacks are re-scanned on every request, so dropping in a
 new directory works with no restart. A stack is always run with an explicit
 `--project-name`, so multiple compose files never collide.
 
-`GET /api/stacks` runs `docker compose ps` per stack on every poll, but the
-service list from `docker compose config --services` is cached per compose
-file (keyed by each file's path + mtime): while the compose files are
-unchanged, status polls skip the config call entirely. Both calls parse
-stdout only — compose's stderr diagnostics (warnings, `time=…` log lines)
-can't leak into the service list. Editing a compose file invalidates the
-cache automatically — service names can't change via
+Stack status is sampled by a **background collector** too: a task runs
+`docker compose ps` for every stack every 2s, so `GET /api/stacks` answers
+from memory (~0.5 ms) instead of spawning a compose process per stack per
+poll. The cache is self-healing — a stack that was never sampled, had its
+compose files edited, or whose entry aged out is sampled inline, and every
+action resamples its stack before the job finishes, so the client's
+post-job refresh sees the new state immediately. The service list from
+`docker compose config --services` is cached per compose file (keyed by
+each file's path + mtime): while the compose files are unchanged, status
+polls skip the config call entirely. Both calls parse stdout only —
+compose's stderr diagnostics (warnings, `time=…` log lines) can't leak into
+the service list. Editing a compose file invalidates the caches
+automatically — service names can't change via
 `.env` (compose doesn't interpolate variable names), and profiles live in
 the compose file itself, so the mtime covers every way the list can change.
 
