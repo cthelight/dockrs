@@ -55,8 +55,14 @@ multiple compose files never collide.
 | Update  | `docker compose pull`, then `up -d --build --remove-orphans` |
 | Down    | `docker compose down --remove-orphans` (volumes kept) |
 
+Actions run as background jobs: `POST` returns `202 Accepted` with a job
+object, and the UI polls `GET /api/jobs/{id}` until it finishes (compose
+commands can take minutes). Job status is one of `queued`, `running`, `ok`,
+`failed`; the finished job carries the command output.
+
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
-per-service filtering and an initial tail.
+per-service filtering and an initial tail. The stream ends with a `done`
+event when the underlying process exits (e.g. a stopped stack).
 
 ## File editor
 
@@ -81,7 +87,8 @@ The **Files** button opens a browser for everything in the stack's directory:
 ```
 GET  /api/health
 GET  /api/stacks
-POST /api/stacks/{name}/{start|stop|restart|update|down}
+POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
+GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
 GET  /api/stacks/{name}/files                        (list, flags binary)
 GET  /api/stacks/{name}/file?path=<rel>              (read for editor)

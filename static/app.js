@@ -148,16 +148,40 @@ async function onAction(name, act) {
   try {
     const r = await api(`/api/stacks/${encodeURIComponent(name)}/${act}`, { method: "POST" });
     const d = r.data || {};
-    if (r.status < 300 && d.ok) {
+    if (r.status !== 202 || !d.id) {
+      throw new Error(d.output || d.error || `HTTP ${r.status}`);
+    }
+    const job = await waitForJob(d.id);
+    if (job.status === "ok") {
       toast(`${label} “${name}” — ok`, "ok");
     } else {
-      toast(`${label} “${name}” failed`, "error", d.output || `HTTP ${r.status}`);
+      toast(`${label} “${name}” failed`, "error", job.output || "action failed");
     }
   } catch (e) {
-    toast(`${label} “${name}” failed`, "error", String(e));
+    toast(`${label} “${name}” failed`, "error", String(e.message || e));
   } finally {
     busy.delete(key);
     refresh();
+  }
+}
+
+// Actions run as background jobs (they can take minutes); poll until done.
+const JOB_POLL_MS = 700;
+const JOB_TIMEOUT_MS = 35 * 60 * 1000;
+
+async function waitForJob(id) {
+  const deadline = Date.now() + JOB_TIMEOUT_MS;
+  for (;;) {
+    const r = await api(`/api/jobs/${id}`);
+    const j = r.data;
+    if (!j || !j.id) throw new Error(`job ${id} not found`);
+    if (j.status === "ok" || j.status === "failed") return j;
+    if (Date.now() > deadline) {
+      throw new Error(
+        `no result after ${Math.round(JOB_TIMEOUT_MS / 60000)} min — the action may still be running`
+      );
+    }
+    await new Promise((res) => setTimeout(res, JOB_POLL_MS));
   }
 }
 

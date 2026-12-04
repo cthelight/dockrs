@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
@@ -71,7 +72,44 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
         .route("/api/stacks/{name}/{action}", post(stack_action))
+        .route("/api/jobs/{id}", get(job_status))
         .with_state(state)
+}
+
+/// Maximum number of finished jobs kept for polling; older ones are evicted.
+const MAX_JOBS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobStatus {
+    /// Accepted, waiting for the stack's action lock.
+    Queued,
+    /// The compose command is running.
+    Running,
+    /// Finished with exit status 0.
+    Ok,
+    /// Finished with a non-zero exit or a spawn error.
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Job {
+    pub id: u64,
+    pub stack: String,
+    pub action: String,
+    pub status: JobStatus,
+    /// Command output; empty until the job finishes.
+    pub output: String,
+    /// Milliseconds since the UNIX epoch.
+    pub created_ms: u64,
+    pub finished_ms: Option<u64>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct AppState {
@@ -79,6 +117,9 @@ pub struct AppState {
     compose: Mutex<Option<stacks::ComposeCmd>>,
     /// Per-stack action locks so concurrent clicks can't interleave commands.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Background stack actions, polled via `GET /api/jobs/{id}`.
+    jobs: Mutex<HashMap<u64, Job>>,
+    next_job_id: AtomicU64,
 }
 
 impl AppState {
@@ -87,6 +128,8 @@ impl AppState {
             stacks_dir,
             compose: Mutex::new(compose),
             locks: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(HashMap::new()),
+            next_job_id: AtomicU64::new(0),
         }
     }
 
@@ -103,6 +146,44 @@ impl AppState {
 
     fn find_stack(&self, name: &str) -> Option<stacks::Stack> {
         stacks::discover(&self.stacks_dir).into_iter().find(|s| s.name == name)
+    }
+
+    fn insert_job(&self, job: Job) {
+        let mut jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        jobs.insert(job.id, job);
+        // Bound memory: evict the oldest *finished* job past the cap. If none
+        // are finished (all still queued/running), keep everything.
+        while jobs.len() > MAX_JOBS {
+            let Some(oldest) = jobs
+                .values()
+                .filter(|j| j.finished_ms.is_some())
+                .min_by_key(|j| j.created_ms)
+                .map(|j| j.id)
+            else {
+                break;
+            };
+            jobs.remove(&oldest);
+        }
+    }
+
+    fn set_job_running(&self, id: u64) {
+        let mut jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        if let Some(job) = jobs.get_mut(&id) {
+            job.status = JobStatus::Running;
+        }
+    }
+
+    fn finish_job(&self, id: u64, ok: bool, output: String) {
+        let mut jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        if let Some(job) = jobs.get_mut(&id) {
+            job.status = if ok { JobStatus::Ok } else { JobStatus::Failed };
+            job.output = output;
+            job.finished_ms = Some(now_ms());
+        }
+    }
+
+    fn get_job(&self, id: u64) -> Option<Job> {
+        self.jobs.lock().expect("jobs mutex poisoned").get(&id).cloned()
     }
 }
 
@@ -142,6 +223,10 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     (StatusCode::OK, Json(out)).into_response()
 }
 
+/// POST /api/stacks/{name}/{action} — start a stack action as a background
+/// job. Compose commands can take minutes (builds, pulls), so holding the
+/// HTTP request open that long is fragile; the client instead polls
+/// `GET /api/jobs/{id}` until the job finishes.
 pub async fn stack_action(
     State(state): State<Arc<AppState>>,
     Path((name, action_name)): Path<(String, String)>,
@@ -182,16 +267,38 @@ pub async fn stack_action(
             .into_response()
     };
 
-    let lock = state.lock(&name);
-    let _guard = lock.lock().await;
+    let id = state.next_job_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let job = Job {
+        id,
+        stack: name.clone(),
+        action: action_name.clone(),
+        status: JobStatus::Queued,
+        output: String::new(),
+        created_ms: now_ms(),
+        finished_ms: None,
+    };
+    state.insert_job(job.clone());
 
-    match action.run(&compose, &stack).await {
-        Ok(out) => (StatusCode::OK, Json(ActionResponse { ok: out.ok, output: out.output })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ActionResponse { ok: false, output: e.to_string() }),
-        )
-            .into_response(),
+    let lock = state.lock(&name);
+    let jobs_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        // Serialize per stack: a second action on the same stack waits.
+        let _guard = lock.lock().await;
+        jobs_state.set_job_running(id);
+        match action.run(&compose, &stack).await {
+            Ok(out) => jobs_state.finish_job(id, out.ok, out.output),
+            Err(e) => jobs_state.finish_job(id, false, e.to_string()),
+        }
+    });
+
+    (StatusCode::ACCEPTED, Json(job)).into_response()
+}
+
+/// GET /api/jobs/{id} — poll the status of an action started via POST.
+pub async fn job_status(State(state): State<Arc<AppState>>, Path(id): Path<u64>) -> Response {
+    match state.get_job(id) {
+        Some(job) => (StatusCode::OK, Json(job)).into_response(),
+        None => json_err(StatusCode::NOT_FOUND, format!("job {id} not found")),
     }
 }
 
