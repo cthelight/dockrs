@@ -691,8 +691,14 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     // Overlay the collector's latest sample: a cache read is instant, so
     // the status poll never waits on `compose stats` (which takes a second
     // or two per stack). Empty until the collector has a fresh sample.
+    // Only stacks with something running are overlaid: a just-stopped
+    // stack's last sample would otherwise linger for up to a collector
+    // tick (or longer, while `compose stats` keeps erroring), showing
+    // usage for containers that are no longer up.
     for status in &mut out {
-        if let Some(view) = cached_usage(&state, &status.name) {
+        if status.running > 0
+            && let Some(view) = cached_usage(&state, &status.name)
+        {
             status.stats = view.latest;
         }
     }
@@ -1069,13 +1075,21 @@ mod tests {
     /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
     /// dispatch sees the bare subcommand, then answers the subcommands
     /// dockrs uses. `ps -q --all` (the restart probe) prints container IDs
-    /// only while the `qfile` marker exists. `config` and `ps` also write
-    /// stderr noise — structured `time=…` log lines and a classic `WARN[…]`
-    /// note — mimicking what real compose emits; dockrs must parse stdout
-    /// only, or the noise shows up as phantom services in the UI. The paths
-    /// are baked into the script because edition 2024 makes `env::set_var`
-    /// unsafe and the script runs in its own process anyway.
-    fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path, sfile: &Path) -> PathBuf {
+    /// only while the `qfile` marker exists; the `stopfile` marker flips
+    /// every container to exited, simulating a stopped stack. `config` and
+    /// `ps` also write stderr noise — structured `time=…` log lines and a
+    /// classic `WARN[…]` note — mimicking what real compose emits; dockrs
+    /// must parse stdout only, or the noise shows up as phantom services in
+    /// the UI. The paths are baked into the script because edition 2024
+    /// makes `env::set_var` unsafe and the script runs in its own process
+    /// anyway.
+    fn write_fake_compose(
+        base: &Path,
+        log_path: &Path,
+        qfile: &Path,
+        sfile: &Path,
+        stopfile: &Path,
+    ) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let script = bin_dir.join("fake-compose");
@@ -1108,6 +1122,9 @@ case "${{1:-}}" in
       if [ -f '{qfile}' ]; then
         printf 'fakectr1\nfakectr2\n'
       fi
+    elif [ -f '{stopfile}' ]; then
+      # The stop marker flips every container to exited.
+      echo '[{{"Service":"web","State":"exited"}},{{"Service":"db","State":"exited"}}]'
     else
       echo '[{{"Service":"web","State":"running"}},{{"Service":"db","State":"exited"}}]'
     fi
@@ -1127,7 +1144,8 @@ esac
 "#,
                 log = log_path.display(),
                 qfile = qfile.display(),
-                sfile = sfile.display()
+                sfile = sfile.display(),
+                stopfile = stopfile.display()
             ),
         )
         .unwrap();
@@ -1150,6 +1168,9 @@ esac
         /// Marker file that makes the fake's `stats` fail like an older
         /// compose that rejects `--format json`.
         sfile: PathBuf,
+        /// Marker file that flips the fake's `ps` to all-exited, as if the
+        /// stack had been stopped.
+        stopfile: PathBuf,
         _tmp: TempDir,
     }
 
@@ -1165,7 +1186,9 @@ esac
             let log_path = tmp.path().join("invocations.log");
             let qfile = tmp.path().join("has-containers");
             let sfile = tmp.path().join("stats-fail");
-            let fake = write_fake_compose(tmp.path(), &log_path, &qfile, &sfile);
+            let stopfile = tmp.path().join("stopped");
+            let fake =
+                write_fake_compose(tmp.path(), &log_path, &qfile, &sfile, &stopfile);
 
             let cmd = stacks::ComposeCmd::new(
                 fake.to_str().unwrap(),
@@ -1180,6 +1203,7 @@ esac
                 log_path,
                 qfile,
                 sfile,
+                stopfile,
                 _tmp: tmp,
             }
         }
@@ -1212,6 +1236,12 @@ esac
         /// probe report containers, as if the stack had been started.
         fn mark_has_containers(&self) {
             std::fs::write(&self.qfile, "1").unwrap();
+        }
+
+        /// Creates the marker file that flips the fake's `ps` to all-exited,
+        /// as if the stack had been stopped.
+        fn mark_stopped(&self) {
+            std::fs::write(&self.stopfile, "1").unwrap();
         }
     }
 
@@ -1694,6 +1724,49 @@ esac
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], false);
         assert!(v["error"].as_str().unwrap().contains("stats"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn stacks_endpoint_overlays_usage_only_while_running() {
+        let h = Harness::new();
+
+        // One collector pass while the stack is "running": the usage rows
+        // land in the cache.
+        h.collect().await;
+
+        // The status poll overlays the collector's rows on the running
+        // stack — the overview cards' usage line.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let stacks = v.as_array().unwrap();
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0]["running"], 1);
+        assert_eq!(
+            stacks[0]["stats"].as_array().unwrap().len(),
+            1,
+            "a running stack gets the collector's latest rows"
+        );
+
+        // The stack stops: the action's post-job resample updates the
+        // status cache to 0 running. The cached usage rows must NOT linger
+        // on the stopped stack's card (the overlay is gated on running).
+        h.mark_stopped();
+        let _job = run_action_ok(&h, "stop").await;
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let stacks = v.as_array().unwrap();
+        assert_eq!(stacks[0]["running"], 0);
+        assert_eq!(
+            stacks[0]["stats"].as_array().unwrap().len(),
+            0,
+            "a stopped stack must not show stale usage"
+        );
     }
 
     #[tokio::test]
