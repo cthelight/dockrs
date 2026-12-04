@@ -1,6 +1,9 @@
 "use strict";
 
-const POLL_MS = 4000;
+// The status/usage endpoints answer from the server's background collectors
+// (memory reads, ~1 ms), and the grid renders keyed with in-place updates, so
+// polling is cheap: run at the collector's own 2 s cadence for fresher state.
+const POLL_MS = 2000;
 const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update: "Update", down: "Down", logs: "Logs", files: "Files" };
 const ACTION_TITLES = {
   start: "up -d (create + start)",
