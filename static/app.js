@@ -268,13 +268,15 @@ function renderOverview() {
   if (noMatch) $("no-match-q").textContent = searchQuery.trim();
 }
 
-/* Shimmering placeholder cards shown until the first refresh lands. */
+/* Shimmering placeholder cards shown until the first refresh lands: head,
+   stats row, three service rows, buttons — the real card's shape. */
 function renderSkeletons() {
   $("grid").innerHTML = Array.from({ length: 3 }, () => `
     <div class="card skeleton" aria-hidden="true">
       <div class="sk sk-head"></div>
-      <div class="sk sk-line"></div>
       <div class="sk sk-line short"></div>
+      <div class="sk sk-line"></div>
+      <div class="sk sk-line"></div>
       <div class="sk sk-line"></div>
       <div class="sk sk-btns"></div>
     </div>`).join("");
@@ -340,7 +342,7 @@ function createCard(s) {
   el.dataset.stack = s.name;
   el.innerHTML = `
     <div class="card-head"></div>
-    <div class="card-stats hidden"></div>
+    <div class="card-stats"></div>
     <ul class="services"></ul>
     <div class="card-actions"></div>`;
   return el;
@@ -348,11 +350,15 @@ function createCard(s) {
 
 function updateCard(el, s) {
   const st = stackState(s);
+  // The card's pill is its at-a-glance health readout: always how many
+  // containers are up ("2/3 up"), colored by state. (The detail page's pill
+  // keeps the full state words.)
+  const upLabel = s.state === "unknown" ? "unknown" : `${s.running}/${s.containers} up`;
   const parts = {
     cls: `state-${st.cls}`,
     head:
       `<a class="stack-name" href="${stackHref(s.name)}" title="${esc(s.name)}">${esc(s.name)}</a>` +
-      `<span class="pill pill-${st.cls}">${st.label}</span>`,
+      `<span class="pill pill-${st.cls}">${upLabel}</span>`,
     stats: renderCardStats(s),
     services: s.services.length
       ? s.services.map(renderService).join("")
@@ -376,11 +382,10 @@ function updateCard(el, s) {
   }
   const head = el.querySelector(".card-head");
   if (!prev || prev.head !== parts.head) head.innerHTML = parts.head;
+  // The stats row is always shown (placeholder when there's nothing to
+  // report), so every card keeps the same height.
   const stats = el.querySelector(".card-stats");
-  if (!prev || prev.stats !== parts.stats) {
-    stats.innerHTML = parts.stats;
-    stats.classList.toggle("hidden", !parts.stats);
-  }
+  if (!prev || prev.stats !== parts.stats) stats.innerHTML = parts.stats;
   const services = el.querySelector(".services");
   if (!prev || prev.services !== parts.services) services.innerHTML = parts.services;
   const actions = el.querySelector(".card-actions");
@@ -388,11 +393,14 @@ function updateCard(el, s) {
 }
 
 /* Overview-card usage row: CPU and memory totals across the stack's
-   running containers. Empty string when the server sent no stats (nothing
-   running, or a compose too old for `stats --format json`). */
+   running containers. When the server sent no stats (nothing running, or a
+   compose too old for `stats --format json`) the row keeps its space with a
+   quiet placeholder, so every card is the same height. */
 function renderCardStats(s) {
   const st = s.stats;
-  if (!Array.isArray(st) || !st.length) return "";
+  if (!Array.isArray(st) || !st.length) {
+    return '<span class="cstat stat-none">no live stats</span>';
+  }
   const cpu = st.reduce((a, c) => a + (c.cpu_pct || 0), 0);
   const used = st.reduce((a, c) => a + (c.mem_used || 0), 0);
   const limit = st.reduce((a, c) => a + (c.mem_limit || 0), 0);

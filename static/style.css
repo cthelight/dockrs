@@ -375,15 +375,28 @@ a.stack-name:hover { color: var(--accent); }
 
 /* ---------- services ---------- */
 
+/* The card's service list shows exactly three rows and scrolls past them,
+   so every card ends up the same height no matter how many services the
+   stack defines. The negative inline margin paired with inline padding
+   keeps `.svc`'s hover bleed (it reaches 6px into the card's padding)
+   inside the scroll container — without it the bleed would count as
+   overflow and add a horizontal scrollbar. The scrollbar gutter is
+   reserved at all times, so the status column doesn't shift between
+   cards with and without a scrollbar. */
 .services {
   list-style: none;
-  margin: 0;
-  padding: 0;
+  /* natural row height: 13.5px font × 1.5 line-height + 2×3px padding */
+  --svc-row: 26.25px;
+  height: calc(var(--svc-row) * 3 + 4px); /* three rows + two 2px gaps */
+  margin: 0 -6px;
+  padding: 0 6px;
   display: flex;
   flex-direction: column;
   gap: 2px;
   font-size: 13.5px;
-  min-height: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .svc {
@@ -430,8 +443,9 @@ a.stack-name:hover { color: var(--accent); }
 .dot-starting, .dot-restarting { background: var(--amber); box-shadow: 0 0 6px rgba(255, 180, 84, 0.5); }
 .dot-idle, .dot-unknown { background: var(--dot-idle); }
 
-/* Live CPU/memory totals from `docker compose stats`, shown only while the
-   stack has running containers. */
+/* Live CPU/memory totals from `docker compose stats`. The row is always
+   present — a quiet placeholder when there's nothing to report — so every
+   card keeps the same height. */
 .card-stats {
   display: flex;
   flex-wrap: wrap;
@@ -451,6 +465,10 @@ a.stack-name:hover { color: var(--accent); }
 .cstat svg { color: var(--text-faint); flex-shrink: 0; }
 
 .cstat-dim { color: var(--text-faint); }
+
+/* Placeholder for stacks with nothing live to report (stopped, or a compose
+   too old for `stats --format json`). */
+.stat-none { color: var(--text-faint); font-style: italic; }
 
 /* ---------- buttons ---------- */
 
