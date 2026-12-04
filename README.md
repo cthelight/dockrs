@@ -59,6 +59,23 @@ file invalidates the cache automatically — service names can't change via
 `.env` (compose doesn't interpolate variable names), and profiles live in
 the compose file itself, so the mtime covers every way the list can change.
 
+## UI
+
+- **Light / dark themes** — follows `prefers-color-scheme` on first visit;
+  the header toggle switches and remembers your choice
+- **Stack filter** — type in the header box (or press `/`) to filter cards
+  by name; `r` refreshes, `Esc` closes dialogs / clears the filter
+- Cards show a per-stack state pill and per-service status; **Down** asks
+  for confirmation before removing containers
+- The log viewer supports **line filtering**, a wrap toggle, a
+  jump-to-latest button with a count of new lines while you're scrolled up,
+  and copy-to-clipboard
+- The editor has **line numbers**, current-line highlighting, Tab-indent,
+  and Ctrl/Cmd+S save
+- Loading, empty, and error states are all covered (skeleton cards, an
+  explicit "server unreachable" banner vs. a missing compose binary, and
+  per-type icons in the file list)
+
 ## Actions
 
 | Button  | Command                                             |
@@ -67,7 +84,7 @@ the compose file itself, so the mtime covers every way the list can change.
 | Stop    | `docker compose stop`                               |
 | Restart | `docker compose restart` (falls back to `up -d`)    |
 | Update  | `docker compose pull`, then `up -d --build --remove-orphans` |
-| Down    | `docker compose down --remove-orphans` (volumes kept) |
+| Down    | `docker compose down --remove-orphans` (volumes kept; UI confirms first) |
 
 Actions run as background jobs: `POST` returns `202 Accepted` with a job
 object, and the UI polls `GET /api/jobs/{id}` until it finishes (compose

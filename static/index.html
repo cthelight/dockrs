@@ -3,7 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>dockrs — compose stack manager</title>
+<script>
+  /* Set the theme before first paint so there is no flash of the wrong
+     palette: the saved choice wins, else the OS preference, else dark. */
+  (() => {
+    let t = null;
+    try { t = localStorage.getItem("dockrs-theme"); } catch {}
+    if (t !== "light" && t !== "dark") {
+      t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
+    document.documentElement.dataset.theme = t;
+  })();
+</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%234f8cff'/%3E%3Cpath d='M28 62h44M34 46h32' stroke='white' stroke-width='9' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -21,16 +34,24 @@
     </div>
   </div>
   <div class="header-right">
+    <span id="compose-chip" class="chip hidden"></span>
+    <div id="search-wrap" class="search-wrap hidden">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="search" type="search" placeholder="Filter stacks…" aria-label="Filter stacks by name" autocomplete="off" spellcheck="false">
+    </div>
     <span id="meta" class="meta">loading…</span>
-    <button id="refresh" class="btn" title="Refresh now">
-      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    <button id="theme-toggle" class="btn icon-btn" title="Toggle light / dark theme" aria-label="Toggle light or dark theme"></button>
+    <button id="refresh" class="btn" title="Refresh now (r)">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       Refresh
     </button>
   </div>
 </header>
 
-<div id="no-docker" class="banner hidden">
-  <strong>docker compose not found</strong> — install Docker (with the compose plugin) on this host. The dashboard is read-only until then.
+<div id="no-docker" class="banner hidden" role="status">
+  <svg class="banner-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4m0 4h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+  <div class="banner-text" id="banner-text"><strong>docker compose not found</strong></div>
+  <button class="btn" id="banner-retry" title="Check again now">Retry</button>
 </div>
 
 <main>
@@ -38,12 +59,34 @@
 
   <div id="empty" class="empty hidden">
     <div class="empty-icon">
-      <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+      <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
     </div>
     <h2>No stacks found</h2>
     <p>Drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
   </div>
+
+  <div id="no-match" class="empty hidden">
+    <div class="empty-icon">
+      <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    </div>
+    <h2>No matching stacks</h2>
+    <p>Nothing matches “<span id="no-match-q"></span>”. Clear the filter to see all stacks.</p>
+  </div>
 </main>
+
+<div id="confirm-overlay" class="overlay hidden">
+  <div class="confirm-panel" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body" tabindex="-1">
+    <div class="confirm-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+    </div>
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-body"></p>
+    <div class="confirm-actions">
+      <button class="btn" id="confirm-cancel">Cancel</button>
+      <button class="btn danger-solid" id="confirm-ok">Confirm</button>
+    </div>
+  </div>
+</div>
 
 <div id="logs-overlay" class="overlay hidden">
   <div class="logs-panel" role="dialog" aria-modal="true" aria-label="Logs" tabindex="-1">
@@ -53,8 +96,11 @@
         <span class="logs-title" id="logs-title"></span>
         <span class="live" id="logs-live"><span class="live-dot"></span>live</span>
         <span class="logs-status" id="logs-status"></span>
+        <span class="logs-count" id="logs-count"></span>
       </div>
       <div class="logs-actions">
+        <input id="logs-filter" type="search" placeholder="Filter lines…" aria-label="Filter log lines" autocomplete="off" spellcheck="false">
+        <button class="btn on" id="logs-wrap" title="Toggle line wrap" aria-pressed="true">Wrap</button>
         <select id="logs-service" title="Filter by service"></select>
         <select id="logs-tail" title="Initial lines to fetch">
           <option value="100">100 lines</option>
@@ -62,11 +108,17 @@
           <option value="1000">1000 lines</option>
         </select>
         <button class="btn" id="logs-clear" title="Clear view">Clear</button>
-        <button class="btn" id="logs-copy" title="Copy to clipboard">Copy</button>
+        <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
         <button class="btn close" id="logs-close" title="Close (Esc)">✕</button>
       </div>
     </div>
-    <pre id="logs-body" class="logs-body"></pre>
+    <div class="logs-scroll">
+      <pre id="logs-body" class="logs-body"></pre>
+      <button id="logs-jump" class="logs-jump hidden" title="Scroll to the newest line">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="m6 14 6 6 6-6"/></svg>
+        <span id="logs-jump-label">Jump to latest</span>
+      </button>
+    </div>
   </div>
 </div>
 
@@ -81,7 +133,7 @@
       <div class="files-actions">
         <span class="files-meta" id="files-meta"></span>
         <button class="btn" id="files-edit" title="Edit this file" disabled>
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
           Edit
         </button>
         <button class="btn primary hidden" id="files-save" title="Save (Ctrl/Cmd+S)">Save</button>
@@ -93,6 +145,7 @@
       <aside class="files-list" id="files-list" aria-label="Files in stack directory"></aside>
       <div class="files-editor">
         <div class="editor-host" id="editor-host">
+          <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
           <pre class="editor-hl" id="editor-hl" aria-hidden="true"></pre>
           <textarea class="editor-ta hidden" id="editor-ta" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File content"></textarea>
         </div>
@@ -102,7 +155,7 @@
   </div>
 </div>
 
-<div id="toasts" class="toasts"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
 <script src="/highlight.js"></script>
 <script src="/app.js"></script>
 </body>
