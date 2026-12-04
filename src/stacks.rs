@@ -147,7 +147,7 @@ impl ComposeCmd {
             if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5)).await
                 && out.ok
             {
-                let version = out.output.lines().next().unwrap_or("").trim().to_string();
+                let version = out.stdout.lines().next().unwrap_or("").trim().to_string();
                 return Ok(Self {
                     bin: bin.to_string(),
                     prefix,
@@ -198,7 +198,16 @@ impl ComposeCmd {
 pub struct CommandOutput {
     pub ok: bool,
     pub code: i32,
+    /// stdout and stderr combined (stderr appended) — what the user sees in
+    /// job output. Compose puts errors and progress on stderr, and those
+    /// belong in the display.
     pub output: String,
+    /// stdout alone, ANSI-stripped and trimmed. Output dockrs *parses*
+    /// (`config --services`, `ps --format json`, the `ps -q` probe) comes
+    /// from here, never from `output`: compose writes warnings and log
+    /// lines (`WARN[0000] …`, `time=… level=… msg=…`) to stderr, and
+    /// mixing them into parsed output made a log line look like a service.
+    pub stdout: String,
 }
 
 async fn run_cmd(
@@ -224,8 +233,10 @@ async fn run_cmd(
         .map_err(|_| anyhow!("timed out after {}s", timeout.as_secs()))?
         .context("failed to read command output")?;
 
-    let mut output = ansi::strip_ansi(&String::from_utf8_lossy(&result.stdout));
+    let stdout = ansi::strip_ansi(&String::from_utf8_lossy(&result.stdout));
     let stderr = ansi::strip_ansi(&String::from_utf8_lossy(&result.stderr));
+    // Display output: stdout with stderr appended (see `CommandOutput`).
+    let mut output = stdout.clone();
     if !stderr.trim().is_empty() {
         if !output.trim().is_empty() {
             output.push('\n');
@@ -236,6 +247,7 @@ async fn run_cmd(
         ok: result.status.success(),
         code: result.status.code().unwrap_or(-1),
         output: output.trim().to_string(),
+        stdout: stdout.trim().to_string(),
     })
 }
 
@@ -278,6 +290,8 @@ impl Action {
                 // exit-code fallback below would never fire for such stacks.
                 // Probe for containers first (`ps -q --all` prints nothing
                 // and exits 0 when there are none); none → bring it up.
+                // The probe reads stdout only: a stderr warning would
+                // otherwise look like a container ID and skip the fallback.
                 let probe = cmd
                     .run(
                         stack,
@@ -285,11 +299,13 @@ impl Action {
                         Duration::from_secs(15),
                     )
                     .await?;
-                if probe.ok && probe.output.trim().is_empty() {
+                if probe.ok && probe.stdout.trim().is_empty() {
                     let up = cmd.run(stack, &up_args, Duration::from_secs(180)).await?;
                     return Ok(CommandOutput {
                         ok: up.ok,
                         code: up.code,
+                        // Display-only synthesis; nothing parses `stdout`.
+                        stdout: String::new(),
                         output: format!(
                             "restart:\n(no containers yet — nothing to restart)\n\n--- up -d ---\n{}",
                             up.output
@@ -309,6 +325,8 @@ impl Action {
                 Ok(CommandOutput {
                     ok: up.ok,
                     code: up.code,
+                    // Display-only synthesis; nothing parses `stdout`.
+                    stdout: String::new(),
                     output: format!(
                         "restart:\n{}\n\n--- fallback up -d ---\n{}",
                         r.output, up.output
@@ -340,6 +358,8 @@ impl Action {
                 Ok(CommandOutput {
                     ok: up.ok,
                     code: up.code,
+                    // Display-only synthesis; nothing parses `stdout`.
+                    stdout: String::new(),
                     output: format!("pull:\n{pull_txt}\n\n--- up -d --build ---\n{}", up.output),
                 })
             }
@@ -431,6 +451,29 @@ fn parse_ps(output: &str) -> Vec<ParsedContainer> {
         .collect()
 }
 
+/// True when `s` has the shape compose accepts as a service name: its own
+/// validated charset, `[A-Za-z0-9._-]+`. Anything else on a line (spaces,
+/// `=`, `[`, `:` …) means the line is not a service name.
+fn is_service_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+/// Parses `docker compose config --services` output: one service name per
+/// line. The stdout-only capture in [`run_cmd`] already keeps compose's
+/// stderr diagnostics out; the charset filter is the second belt — even a
+/// line logged to stdout (a `time=… level=… msg=…` record, a `WARN[…]`
+/// note) can never become a phantom service in the UI.
+fn parse_services(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| is_service_name(l))
+        .map(str::to_string)
+        .collect()
+}
+
 fn field<'a>(o: &'a serde_json::Value, a: &str, b: &str) -> Option<&'a str> {
     o.get(a)
         .and_then(|v| v.as_str())
@@ -485,13 +528,7 @@ pub async fn stack_status(
             let cfg_args = ["config".to_string(), "--services".to_string()];
             let cfg = cmd.run(stack, &cfg_args, Duration::from_secs(15)).await;
             let computed = match cfg {
-                Ok(o) if o.ok => Some(
-                    o.output
-                        .lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<String>>(),
-                ),
+                Ok(o) if o.ok => Some(parse_services(&o.stdout)),
                 _ => None,
             };
             let defined = computed.clone().unwrap_or_default();
@@ -500,7 +537,7 @@ pub async fn stack_status(
     };
 
     let ps = cmd.run(stack, &ps_args, Duration::from_secs(15)).await;
-    let containers = parse_ps(ps.as_ref().map(|o| o.output.as_str()).unwrap_or(""));
+    let containers = parse_ps(ps.as_ref().map(|o| o.stdout.as_str()).unwrap_or(""));
 
     let mut services: Vec<ServiceStatus> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
@@ -838,6 +875,42 @@ mod tests {
         let v = parse_ps(json);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].state, "running");
+    }
+
+    #[test]
+    fn parse_services_keeps_only_real_service_names() {
+        // Plain output: one name per line, blanks ignored.
+        assert_eq!(parse_services("web\ndb\n\n"), ["web", "db"]);
+        // Structured log lines (newer compose logging) and the classic
+        // `WARN[…]` note must not become phantom services — this is the
+        // "time=…" entry that showed up in stack summaries.
+        let noisy = concat!(
+            "time=2026-12-04T09:00:00.000Z level=info msg=\"container started\"\n",
+            "web\n",
+            "WARN[0000] /stacks/example/compose.yml: the attribute `version` is obsolete\n",
+            "time=\"2026-12-04T09:00:00Z\" level=warning msg=\"nope\"\n",
+            "db\n",
+        );
+        assert_eq!(parse_services(noisy), ["web", "db"]);
+        // Dots, underscores and dashes are legal in service names; a name
+        // with anything else (a space, a colon) is not.
+        assert_eq!(
+            parse_services("  my_svc.v2 \nbad name\na:b\n"),
+            ["my_svc.v2"]
+        );
+    }
+
+    #[test]
+    fn parse_ps_ignores_log_lines_mixed_with_ndjson() {
+        // Even if a log line rides along with the NDJSON output, only the
+        // JSON objects with a Service field count as containers.
+        let text = concat!(
+            "time=2026-12-04T09:00:00.000Z level=info msg=\"starting\"\n",
+            "{\"Service\":\"web\",\"State\":\"running\"}\n",
+        );
+        let v = parse_ps(text);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].service, "web");
     }
 
     #[test]

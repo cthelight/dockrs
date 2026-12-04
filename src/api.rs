@@ -719,9 +719,12 @@ mod tests {
     /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
     /// dispatch sees the bare subcommand, then answers the subcommands
     /// dockrs uses. `ps -q --all` (the restart probe) prints container IDs
-    /// only while the `qfile` marker exists. The paths are baked into the
-    /// script because edition 2024 makes `env::set_var` unsafe and the
-    /// script runs in its own process anyway.
+    /// only while the `qfile` marker exists. `config` and `ps` also write
+    /// stderr noise — structured `time=…` log lines and a classic `WARN[…]`
+    /// note — mimicking what real compose emits; dockrs must parse stdout
+    /// only, or the noise shows up as phantom services in the UI. The paths
+    /// are baked into the script because edition 2024 makes `env::set_var`
+    /// unsafe and the script runs in its own process anyway.
     fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -743,8 +746,13 @@ args="${{args# }}"
 set -- $args
 case "${{1:-}}" in
   version) echo "Docker Compose version v9.9.9-fake" ;;
-  config) printf 'web\ndb\n' ;;
+  config)
+    printf 'time=2026-12-04T09:00:00.000Z level=info msg="starting services"\n' >&2
+    printf 'WARN[0000] /stacks/faketest/compose.yml: the attribute `version` is obsolete\n' >&2
+    printf 'web\ndb\n'
+    ;;
   ps)
+    printf 'time=2026-12-04T09:00:00.000Z level=info msg="probing containers"\n' >&2
     if [ "${{2:-}}" = "-q" ]; then
       # Restart probe: container IDs, but only if the marker file exists.
       if [ -f '{qfile}' ]; then
