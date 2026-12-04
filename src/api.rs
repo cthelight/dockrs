@@ -24,47 +24,85 @@ const HIGHLIGHT_JS: &str = include_str!("../static/highlight.js");
 /// Request body cap (see the DefaultBodyLimit layer in `router`).
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Deterministic 64-bit FNV-1a hash of the content, used to build an asset
+/// ETag. Computed once at router construction and stable across runs, so an
+/// unchanged asset keeps the same ETag after a restart (no needless refetch).
+fn content_etag(content: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in content.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"dockrs-{hash:016x}\"")
+}
+
+/// Promotes a runtime-computed ETag to `&'static str`. The router is built
+/// once and the ETag lives for the process lifetime, so this one-time
+/// allocation is effectively static data — and a `&'static str` is `Copy`,
+/// which keeps the handler closures simple to write.
+fn static_etag(content: &str) -> &'static str {
+    Box::leak(content_etag(content).into_boxed_str())
+}
+
+/// Serves an embedded static asset with conditional-GET support: browsers send
+/// `If-None-Match` on reload, and a matching ETag (or `*`) gets a 304 with no
+/// body, so unchanged assets cost almost nothing on repeated loads.
+async fn serve_asset(headers: &HeaderMap, content: &'static str, mime: &str, etag: &str) -> Response {
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|c| c.trim() == etag || c.trim() == "*")
+        });
+    if unchanged {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::ETAG, etag),
+            // Revalidate on every load so the client code can never drift from
+            // the server; a matching ETag turns the check into a bodiless 304.
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        content,
+    )
+        .into_response()
+}
+
 /// Builds the full HTTP router, including the embedded static assets.
 pub fn router(state: Arc<AppState>) -> Router {
-    let index_html = INDEX_HTML;
-    let style_css = STYLE_CSS;
-    let app_js = APP_JS;
-    let highlight_js = HIGHLIGHT_JS;
+    // ETags are content hashes computed once; they change only when the
+    // embedded assets change (i.e. on rebuild), so browsers can revalidate
+    // cheaply and always run the client that matches the server.
+    let etag_index = static_etag(INDEX_HTML);
+    let etag_style = static_etag(STYLE_CSS);
+    let etag_app = static_etag(APP_JS);
+    let etag_highlight = static_etag(HIGHLIGHT_JS);
     Router::new()
         .route(
             "/",
-            get(move || async move {
-                (
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    index_html.to_string(),
-                )
+            get(move |headers: HeaderMap| async move {
+                serve_asset(&headers, INDEX_HTML, "text/html; charset=utf-8", etag_index).await
             }),
         )
         .route(
             "/style.css",
-            get(move || async move {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    style_css.to_string(),
-                )
+            get(move |headers: HeaderMap| async move {
+                serve_asset(&headers, STYLE_CSS, "text/css; charset=utf-8", etag_style).await
             }),
         )
         .route(
             "/app.js",
-            get(move || async move {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    app_js.to_string(),
-                )
+            get(move |headers: HeaderMap| async move {
+                serve_asset(&headers, APP_JS, "text/javascript; charset=utf-8", etag_app).await
             }),
         )
         .route(
             "/highlight.js",
-            get(move || async move {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    highlight_js.to_string(),
-                )
+            get(move |headers: HeaderMap| async move {
+                serve_asset(&headers, HIGHLIGHT_JS, "text/javascript; charset=utf-8", etag_highlight).await
             }),
         )
         .route("/api/health", get(health))
@@ -83,6 +121,36 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn(require_dockrs_header))
         .with_state(state)
+}
+
+/// How long the compose re-probe waits between attempts while compose is
+/// missing. Short enough that installing Docker is picked up promptly, long
+/// enough that a permanently-missing binary doesn't spawn a process every
+/// second.
+const COMPOSE_REPROBE_SECS: u64 = 30;
+
+/// Re-probes for `docker compose` in the background when it wasn't available
+/// at startup, so installing Docker later doesn't require a restart. The task
+/// resolves as soon as compose appears; while it's still missing it retries at
+/// a fixed interval. No-op when compose is already present.
+pub fn spawn_compose_reprobe(state: Arc<AppState>) {
+    if state.compose().is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(COMPOSE_REPROBE_SECS)).await;
+            // Another path may have set it already (or it was never missing).
+            if state.compose().is_some() {
+                return;
+            }
+            if let Ok(cmd) = stacks::ComposeCmd::detect().await {
+                tracing::info!("docker compose became available: {}", cmd.version());
+                state.set_compose(cmd);
+                return;
+            }
+        }
+    });
 }
 
 /// Mutating requests must carry a custom `x-dockrs` header. Cross-site HTML
@@ -167,6 +235,10 @@ impl AppState {
 
     fn compose(&self) -> Option<stacks::ComposeCmd> {
         self.compose.lock().expect("compose mutex poisoned").clone()
+    }
+
+    fn set_compose(&self, cmd: stacks::ComposeCmd) {
+        *self.compose.lock().expect("compose mutex poisoned") = Some(cmd);
     }
 
     fn lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {

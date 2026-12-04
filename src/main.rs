@@ -17,10 +17,16 @@ async fn main() -> anyhow::Result<()> {
     // Local-only by default: the app has no auth, so exposing it should be
     // an explicit choice.
     let host = std::env::var("DOCKRS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port: u16 = std::env::var("DOCKRS_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8080);
+    let port: u16 = match std::env::var("DOCKRS_PORT") {
+        Ok(v) => match v.parse() {
+            Ok(p) => p,
+            Err(_) => {
+                tracing::warn!("invalid DOCKRS_PORT `{v}` — falling back to 8080");
+                8080
+            }
+        },
+        Err(_) => 8080,
+    };
     let stacks_dir = PathBuf::from(
         std::env::var("DOCKRS_STACKS_DIR").unwrap_or_else(|_| "stacks".to_string()),
     );
@@ -28,6 +34,12 @@ async fn main() -> anyhow::Result<()> {
     if !host.starts_with("127.") && host != "::1" && host != "localhost" {
         tracing::warn!(
             "binding to {host} with no auth — anyone who can reach this port can control Docker"
+        );
+    }
+    if !stacks_dir.is_dir() {
+        tracing::warn!(
+            "stacks directory `{}` is missing or not a directory — no stacks will be found",
+            stacks_dir.display()
         );
     }
 
@@ -50,6 +62,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let state = Arc::new(api::AppState::new(stacks_dir.clone(), compose));
+    // Pick up a Docker install that happened after startup without a restart.
+    api::spawn_compose_reprobe(state.clone());
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;

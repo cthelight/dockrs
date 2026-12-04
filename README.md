@@ -8,6 +8,9 @@ plain HTML/CSS/JS embedded in the binary.
 The server shells out to `docker compose` (falls back to a standalone
 `docker-compose` binary), so you get full compose semantics for free.
 Note: `build:` services have no dedicated build flow in v1 (see roadmap).
+If no compose is found at startup the UI still loads (with actions disabled)
+and dockrs keeps re-checking in the background, so installing Docker later
+doesn't require a restart.
 
 ## Requirements
 
