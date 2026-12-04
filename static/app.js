@@ -415,13 +415,11 @@ function serviceInner(sv) {
       .map((st) => `<span class="dot dot-${esc(st)}" title="${esc(st)}"></span>`)
       .join("")}</span>`;
   }
-  const count = sv.containers ? `${sv.running}/${sv.containers}` : "—";
   return {
     title: esc(states.join(", ")),
     html:
       `<span class="svc-name${sv.defined ? "" : " dim"}" title="${esc(sv.name)}">${esc(sv.name)}</span>` +
-      mid +
-      `<span class="svc-count">${count}</span>`,
+      mid,
   };
 }
 

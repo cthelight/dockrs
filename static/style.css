@@ -430,14 +430,6 @@ a.stack-name:hover { color: var(--accent); }
 .dot-starting, .dot-restarting { background: var(--amber); box-shadow: 0 0 6px rgba(255, 180, 84, 0.5); }
 .dot-idle, .dot-unknown { background: var(--dot-idle); }
 
-.svc-count {
-  color: var(--text-faint);
-  font-family: var(--mono);
-  font-size: 12px;
-  min-width: 30px;
-  text-align: right;
-}
-
 /* Live CPU/memory totals from `docker compose stats`, shown only while the
    stack has running containers. */
 .card-stats {
@@ -798,7 +790,6 @@ body.detail-mode main {
 }
 
 .svc-chip .svc-name { flex: none; }
-.svc-chip .svc-count { min-width: 0; }
 
 .svc-none { color: var(--text-faint); font-size: 12.5px; font-style: italic; }
 
