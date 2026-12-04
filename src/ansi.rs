@@ -21,8 +21,7 @@ pub fn strip_ansi(s: &str) -> String {
             // OSC: ESC ] ... (BEL or ESC \)
             Some(']') => {
                 chars.next();
-                loop {
-                    let Some(c2) = chars.next() else { break };
+                while let Some(c2) = chars.next() {
                     if c2 == '\u{07}' {
                         break;
                     }

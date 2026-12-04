@@ -112,21 +112,21 @@ impl ComposeCmd {
         for (bin, prefix) in candidates {
             let mut probe = prefix.clone();
             probe.push("version".to_string());
-            if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5)).await {
-                if out.ok {
-                    let version = out
-                        .output
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    return Ok(Self {
-                        bin: bin.to_string(),
-                        prefix,
-                        version,
-                    });
-                }
+            if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5)).await
+                && out.ok
+            {
+                let version = out
+                    .output
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                return Ok(Self {
+                    bin: bin.to_string(),
+                    prefix,
+                    version,
+                });
             }
         }
         Err(anyhow!(
@@ -368,15 +368,15 @@ pub async fn stack_status(cmd: &ComposeCmd, stack: &Stack) -> StackStatus {
     );
 
     let mut defined: Vec<String> = Vec::new();
-    if let Ok(out) = cfg {
-        if out.ok {
-            defined = out
-                .output
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-        }
+    if let Ok(out) = cfg
+        && out.ok
+    {
+        defined = out
+            .output
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
     }
     let containers = parse_ps(ps.as_ref().map(|o| o.output.as_str()).unwrap_or(""));
 
