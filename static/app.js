@@ -311,8 +311,8 @@ function renderCard(s) {
       <a class="stack-name" href="${stackHref(s.name)}" title="${esc(s.name)}">${esc(s.name)}</a>
       <span class="pill pill-${st.cls}">${st.label}</span>
     </div>
-    <ul class="services">${services}</ul>
     ${renderCardStats(s)}
+    <ul class="services">${services}</ul>
     <div class="card-actions">
       ${actionBtn(s, "start")}
       ${actionBtn(s, "stop")}
