@@ -472,9 +472,15 @@ pub fn spawn_logs(
         .with_context(|| format!("failed to start `{}` logs", cmd.bin))
 }
 
-/// SSE body for a spawned logs process: one `data:` event per log line, with
-/// `: ping` comments while idle so a dead client is noticed and the process
-/// is killed (the child is dropped when the stream ends).
+/// Cap on bytes buffered without a newline. A single unterminated line grows
+/// the buffer past this and gets flushed rather than buffered forever.
+const MAX_PENDING: usize = 1024 * 1024;
+
+/// SSE body for a spawned logs process: one `data:` event per log line, an
+/// `event: done` when the process exits (so clients stop reconnecting and
+/// respawning it), and `: ping` comments while idle so a dead client is
+/// noticed and the process is killed (the child is dropped when the stream
+/// ends).
 pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<Vec<u8>, Infallible>> + Send {
     const PING_EVERY: Duration = Duration::from_secs(15);
 
@@ -493,7 +499,7 @@ pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<V
     }
 
     futures_util::stream::unfold(
-        (Some(child), Some(stdout), String::new(), Instant::now() + PING_EVERY),
+        (Some(child), Some(stdout), Vec::new(), Instant::now() + PING_EVERY),
         |(mut child_opt, mut stdout_opt, mut pending, mut next_ping)| {
             async move {
                 let stdout = match stdout_opt.as_mut() {
@@ -504,32 +510,38 @@ pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<V
                 tokio::select! {
                     res = stdout.read(&mut buf) => match res {
                         Ok(n) if n > 0 => {
-                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            match pending.rfind('\n') {
-                                Some(pos) => {
-                                    let rest = pending.split_off(pos + 1);
-                                    let complete = std::mem::take(&mut pending);
-                                    next_ping = Instant::now() + PING_EVERY;
-                                    Some((Ok(encode_lines(complete)), (child_opt, stdout_opt, rest, next_ping)))
+                            next_ping = Instant::now() + PING_EVERY;
+                            pending.extend_from_slice(&buf[..n]);
+                            match take_complete_lines(&mut pending) {
+                                Some(frame) => {
+                                    Some((Ok(frame), (child_opt, stdout_opt, pending, next_ping)))
                                 }
-                                None => Some((Ok(Vec::new()), (child_opt, stdout_opt, pending, next_ping))),
+                                None => {
+                                    if pending.len() > MAX_PENDING {
+                                        // One unterminated line grew past the cap:
+                                        // flush it instead of buffering forever.
+                                        let frame = encode_lines(&String::from_utf8_lossy(&pending));
+                                        pending.clear();
+                                        Some((Ok(frame), (child_opt, stdout_opt, pending, next_ping)))
+                                    } else {
+                                        Some((Ok(Vec::new()), (child_opt, stdout_opt, pending, next_ping)))
+                                    }
+                                }
                             }
                         }
                         _ => {
-                            // EOF: flush a trailing partial line and reap the child.
-                            let frame = if pending.is_empty() {
-                                Vec::new()
-                            } else {
-                                encode_lines(std::mem::take(&mut pending))
-                            };
+                            // EOF: flush a trailing partial line, tell the client
+                            // the stream ended so it stops reconnecting, and reap.
+                            let mut frame = take_complete_lines(&mut pending).unwrap_or_default();
+                            if !pending.is_empty() {
+                                frame.extend(encode_lines(&String::from_utf8_lossy(&pending)));
+                                pending.clear();
+                            }
+                            frame.extend_from_slice(b"event: done\ndata: stream ended\n\n");
                             if let Some(mut c) = child_opt.take() {
                                 let _ = c.wait().await;
                             }
-                            if frame.is_empty() {
-                                None
-                            } else {
-                                Some((Ok(frame), (None, stdout_opt, String::new(), next_ping)))
-                            }
+                            Some((Ok(frame), (None, None, Vec::new(), next_ping)))
                         }
                     },
                     _ = sleep_until(next_ping) => {
@@ -542,7 +554,17 @@ pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<V
     )
 }
 
-fn encode_lines(lines: String) -> Vec<u8> {
+/// Drains all complete (newline-terminated) lines off the front of `pending`
+/// and encodes them as `data:` events; `None` if nothing is complete yet.
+/// Splitting only on `\n` can never cut a multibyte UTF-8 sequence in half,
+/// since 0x0A never appears inside one.
+fn take_complete_lines(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let end = pending.iter().rposition(|&b| b == b'\n')?;
+    let complete: Vec<u8> = pending.drain(..=end).collect();
+    Some(encode_lines(&String::from_utf8_lossy(&complete)))
+}
+
+fn encode_lines(lines: &str) -> Vec<u8> {
     let mut out = String::with_capacity(lines.len() + 16 * lines.lines().count());
     for line in lines.lines() {
         out.push_str("data: ");
@@ -588,7 +610,30 @@ mod tests {
 
     #[test]
     fn encode_lines_is_sse() {
-        let out = String::from_utf8(encode_lines("a\nb".to_string())).unwrap();
+        let out = String::from_utf8(encode_lines("a\nb")).unwrap();
         assert_eq!(out, "data: a\n\ndata: b\n\n");
+    }
+
+    #[test]
+    fn take_complete_lines_splits_on_newlines() {
+        let mut pending = b"ab".to_vec();
+        assert!(take_complete_lines(&mut pending).is_none()); // no newline yet
+        pending.extend_from_slice(b"cd\nef");
+        let frame = take_complete_lines(&mut pending).unwrap();
+        assert_eq!(String::from_utf8(frame).unwrap(), "data: abcd\n\n");
+        assert_eq!(pending, b"ef"); // partial line kept for later
+    }
+
+    #[test]
+    fn take_complete_lines_keeps_multibyte_chars_intact() {
+        // 0x0A never appears inside a multibyte UTF-8 sequence, so splitting
+        // on newlines can't corrupt characters split across reads.
+        let mut pending = "héllo\nwörld\n".as_bytes().to_vec();
+        let frame = take_complete_lines(&mut pending).unwrap();
+        assert_eq!(
+            String::from_utf8(frame).unwrap(),
+            "data: héllo\n\ndata: wörld\n\n"
+        );
+        assert!(pending.is_empty());
     }
 }

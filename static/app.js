@@ -199,12 +199,22 @@ function openLogs(name) {
 function startLogStream() {
   stopLogStream();
   if (!logsStack) return;
+  // A fresh stream tails from the start: don't mix old and new output.
+  $("logs-body").textContent = "";
   const params = new URLSearchParams({ tail: $("logs-tail").value });
   if (logsService) params.set("service", logsService);
   const es = new EventSource(`/api/stacks/${encodeURIComponent(logsStack)}/logs?${params.toString()}`);
   logsEs = es;
   es.onopen = () => { setLive(true); };
   es.onmessage = (e) => appendLog(e.data);
+  es.addEventListener("done", () => {
+    // The server-side `logs -f` exited (e.g. stopped project). Close
+    // explicitly, or EventSource would reconnect and respawn it forever.
+    es.close();
+    if (logsEs === es) logsEs = null;
+    setLive(false);
+    $("logs-status").textContent = "stream ended";
+  });
   es.onerror = () => {
     setLive(es.readyState === EventSource.OPEN);
     $("logs-status").textContent = es.readyState === EventSource.OPEN ? "" : "reconnecting…";
@@ -218,6 +228,7 @@ function setLive(on) {
 
 function stopLogStream() {
   if (logsEs) { logsEs.close(); logsEs = null; }
+  logQueue = [];
   setLive(false);
 }
 
@@ -228,10 +239,26 @@ function closeLogs() {
   $("logs-overlay").classList.add("hidden");
 }
 
+// Log lines are queued and flushed once per animation frame: a chatty service
+// would otherwise force a full textContent re-layout per line.
+let logQueue = [];
+let logFlushPending = false;
+
 function appendLog(line) {
+  logQueue.push(line);
+  if (logFlushPending) return;
+  logFlushPending = true;
+  requestAnimationFrame(flushLogs);
+}
+
+function flushLogs() {
+  logFlushPending = false;
+  if (!logQueue.length) return;
   const body = $("logs-body");
   logsAtBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
-  body.textContent += line + "\n";
+  const text = logQueue.join("\n") + "\n";
+  logQueue = [];
+  body.textContent += text;
   if (body.textContent.length > 400000) body.textContent = body.textContent.slice(-400000);
   if (logsAtBottom) body.scrollTop = body.scrollHeight;
 }
