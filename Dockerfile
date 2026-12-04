@@ -5,8 +5,12 @@
 # musl, and the compose release binary is a static Go build — so the final
 # stage needs no libc, no shell, and no package manager.
 #
-# Build:
+# Build (single arch):
 #   docker build -t dockrs .
+#
+# Multi-arch release builds are driven by the Makefile (`make help`); it
+# needs no host changes and prints instructions when QEMU binfmt handlers
+# are missing for cross-arch builds.
 #
 # Run (mount your stacks dir and the Docker socket):
 #   docker run -d --name dockrs -p 8080:8080 \

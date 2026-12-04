@@ -80,17 +80,37 @@ curl -s http://localhost:8080/api/health
 
 ## Building from source
 
-```sh
-docker build -t dockrs .
-```
-
-Multi-stage build: `rust:1-alpine` compiles dockrs statically against musl (with a dependency-cache stage so source-only edits rebuild in seconds), then the pinned compose release binary is fetched and sha256-verified. The final stage is `FROM scratch` and contains exactly two executables plus the empty `/stacks` mount point.
-
-To pin a different compose version:
+`make` prints help; `make doctor` checks prerequisites and prints instructions
+for anything missing (it never changes the host itself).
 
 ```sh
-docker build --build-arg COMPOSE_VERSION=5.8.1 -t dockrs .
+make build    # multi-arch (amd64, arm64, armv7) -> dist/*.tar (OCI layout)
+make push     # same, pushed to the registry (run `make login` first)
+make dev      # build for this machine only and load into docker (fast iteration)
 ```
+
+The image name defaults to `cthelight/dockrs` and the version is derived from
+git: an exact `vA.B.C` tag produces that tag (plus `:latest`); otherwise the
+most recent `vX.Y.Z` plus the current sha. Both are overridable:
+
+```sh
+make IMAGE=ghcr.io/me/dockrs VERSION=1.2.3 push
+```
+
+Cross-arch builds need QEMU binfmt handlers on the build host; `make doctor`
+reports whether they're registered and prints the one-liner to add them
+(`docker run --privileged --rm tonistiigi/binfmt --install all`). The Makefile
+won't register them for you — it only builds Docker objects and writes
+artifacts under `dist/`.
+
+To pin a different compose version, edit `COMPOSE_VERSION` in the Dockerfile
+(or build with `--build-arg COMPOSE_VERSION=...`).
+
+The build itself is multi-stage: `rust:1-alpine` compiles dockrs statically
+against musl (with a dependency-cache stage so source-only edits rebuild in
+seconds), the pinned compose release binary is fetched and sha256-verified per
+architecture, and the final stage is `FROM scratch` — exactly two statically
+linked executables plus the empty `/stacks` mount point.
 
 ## How it works
 
