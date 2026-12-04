@@ -171,6 +171,18 @@ impl ComposeCmd {
         &self.version
     }
 
+    /// Test-only constructor: points dockrs at an arbitrary binary. The
+    /// router integration tests use a fake compose script instead of the
+    /// real `docker compose`.
+    #[cfg(test)]
+    pub fn new(bin: &str, prefix: Vec<String>, version: &str) -> Self {
+        Self {
+            bin: bin.to_string(),
+            prefix,
+            version: version.to_string(),
+        }
+    }
+
     async fn run(&self, stack: &Stack, args: &[String], timeout: Duration) -> Result<CommandOutput> {
         let mut full = self.prefix.clone();
         full.push("--project-name".into());

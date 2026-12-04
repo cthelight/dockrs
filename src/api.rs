@@ -644,3 +644,433 @@ fn human_size(n: u64) -> String {
         format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
     }
 }
+
+/* ---------- router integration tests ----------
+ *
+ * The whole app is driven in-process: each test builds a temp tree with one
+ * stack, points a `ComposeCmd` at a fake compose script, and sends requests
+ * through a clone of the real `router()` (tower `oneshot`, no listener).
+ * The fake records every invocation, so tests can assert on the exact
+ * compose commands the handlers produce.
+ *
+ * In-crate on purpose: the harness needs the `cfg(test)` `ComposeCmd`
+ * constructor, which an external `tests/` binary cannot see. Unix-only:
+ * the fake compose is a `/bin/sh` script. */
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// Unique-per-test temp directory, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dockrs-router-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes a fake `docker compose` shell script: logs every invocation to
+    /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
+    /// dispatch sees the bare subcommand, then answers the subcommands
+    /// dockrs uses. The log path is baked into the script because edition
+    /// 2024 makes `env::set_var` unsafe and the script runs in its own
+    /// process anyway.
+    fn write_fake_compose(base: &Path, log_path: &Path) -> PathBuf {
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("fake-compose");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+# Fake docker compose for dockrs router tests.
+printf '%s\n' "$*" >> '{log}'
+args=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --project-name|-f) shift 2 ;;
+    *) args="$args $1"; shift ;;
+  esac
+done
+args="${{args# }}"
+set -- $args
+case "${{1:-}}" in
+  version) echo "Docker Compose version v9.9.9-fake" ;;
+  config) printf 'web\ndb\n' ;;
+  ps) echo '[{{"Service":"web","State":"running"}},{{"Service":"db","State":"exited"}}]' ;;
+  up|stop|restart|pull|down) echo "ok" ;;
+  *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
+esac
+"#,
+                log = log_path.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Router + state wired to a fake compose binary, plus the temp tree:
+    /// `stacks/faketest/compose.yml`, `bin/fake-compose`, `invocations.log`.
+    /// The binary and log live outside `stacks/` so discovery never sees them.
+    struct Harness {
+        router: Router,
+        stack_dir: PathBuf,
+        log_path: PathBuf,
+        _tmp: TempDir,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let tmp = TempDir::new("main");
+            let stacks_dir = tmp.path().join("stacks");
+            let stack_dir = stacks_dir.join("faketest");
+            std::fs::create_dir_all(&stack_dir).unwrap();
+            let compose_content = "services:\n  web:\n  db:\n";
+            std::fs::write(stack_dir.join("compose.yml"), compose_content).unwrap();
+
+            let log_path = tmp.path().join("invocations.log");
+            let fake = write_fake_compose(tmp.path(), &log_path);
+
+            let cmd = stacks::ComposeCmd::new(
+                fake.to_str().unwrap(),
+                Vec::new(),
+                "Docker Compose version v9.9.9-fake",
+            );
+            let state = Arc::new(AppState::new(stacks_dir, Some(cmd)));
+            Harness {
+                router: router(Arc::clone(&state)),
+                stack_dir,
+                log_path,
+                _tmp: tmp,
+            }
+        }
+
+        /// One request through a clone of the router; returns the response
+        /// parts plus the fully buffered body.
+        async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+            let res = self.router.clone().oneshot(req).await.expect("router call");
+            let status = res.status();
+            let headers = res.headers().clone();
+            let body = res.into_body().collect().await.expect("body").to_bytes();
+            (status, headers, body.to_vec())
+        }
+
+        /// Every compose invocation recorded so far, oldest first.
+        fn invocations(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log_path)
+                .map(|s| s.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    fn request(method: Method, uri: &str, body: &str, extra_headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    const CSRF: &[(&str, &str)] = &[("x-dockrs", "1")];
+
+    /// A PUT with a JSON body, carrying the `Content-Type` the bundled
+    /// client sends (the `Json` extractor rejects bodies without it).
+    fn put_json(uri: &str, body: &str, extra: &[(&str, &str)]) -> Request<Body> {
+        let mut headers = vec![("content-type", "application/json")];
+        headers.extend_from_slice(extra);
+        request(Method::PUT, uri, body, &headers)
+    }
+
+    #[tokio::test]
+    async fn health_reports_the_compose_version() {
+        let h = Harness::new();
+        let (status, _, body) = h.send(request(Method::GET, "/api/health", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["compose"], "Docker Compose version v9.9.9-fake");
+    }
+
+    #[tokio::test]
+    async fn static_assets_serve_etags_and_honour_conditional_gets() {
+        let h = Harness::new();
+        let (status, headers, body) = h.send(request(Method::GET, "/", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let etag = headers
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("etag header")
+            .to_string();
+        assert!(etag.starts_with("\"dockrs-"), "unexpected etag: {etag}");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // A matching ETag (or `*`) turns the reload into a bodiless 304.
+        for inm in [etag.clone(), "*".to_string()] {
+            let (status, _, body) =
+                h.send(request(Method::GET, "/", "", &[("if-none-match", inm.as_str())]))
+                    .await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
+        }
+
+        // A stale ETag still gets the full asset.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/app.js", "", &[("if-none-match", "\"dockrs-stale\"")]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mutations_require_the_csrf_header() {
+        let h = Harness::new();
+        // Without the custom header: rejected before a job is even created.
+        let (status, _, body) =
+            h.send(request(Method::POST, "/api/stacks/faketest/start", "", &[])).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+
+        let (status, _, _) = h.send(put_json("/api/stacks/faketest/file", "{}", &[])).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // With it: accepted as a job.
+        let (status, _, _) = h
+            .send(request(Method::POST, "/api/stacks/faketest/start", "", CSRF))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        // Reads are never challenged.
+        let (status, _, _) = h.send(request(Method::GET, "/api/health", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn stack_action_runs_as_a_polled_job() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(request(Method::POST, "/api/stacks/faketest/start", "", CSRF))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(job["stack"], "faketest");
+        assert_eq!(job["action"], "start");
+        assert_eq!(job["status"], "queued");
+        let id = job["id"].as_u64().unwrap();
+
+        // Poll until the background task finishes (the fake is instant; the
+        // bound only guards against a regression that never completes).
+        let mut status_value = String::new();
+        let mut final_job = Value::Null;
+        for _ in 0..200 {
+            let uri = format!("/api/jobs/{id}");
+            let (status, _, body) = h.send(request(Method::GET, &uri, "", &[])).await;
+            assert_eq!(status, StatusCode::OK);
+            final_job = serde_json::from_slice(&body).unwrap();
+            status_value = final_job["status"].as_str().unwrap().to_string();
+            if status_value == "ok" || status_value == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+        assert!(final_job["finished_ms"].as_u64().is_some());
+        assert_eq!(final_job["output"], "ok");
+
+        // The job ran the exact compose command for `start`.
+        let invocations = h.invocations();
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.contains("--project-name faketest") && i.contains("up -d --remove-orphans")),
+            "expected an `up -d --remove-orphans` invocation, got {invocations:?}"
+        );
+
+        // Unknown jobs and actions are rejected.
+        let (status, _, _) = h.send(request(Method::GET, "/api/jobs/999999", "", &[])).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, body) = h
+            .send(request(Method::POST, "/api/stacks/faketest/bogus", "", CSRF))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["output"].as_str().unwrap().contains("unknown action"));
+    }
+
+    #[tokio::test]
+    async fn stacks_are_discovered_with_parsed_status() {
+        let h = Harness::new();
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let s = &arr[0];
+        assert_eq!(s["name"], "faketest");
+        // The fake reports web running and db exited → partial.
+        assert_eq!(s["state"], "partial");
+        assert_eq!(s["running"], 1);
+        assert_eq!(s["containers"], 2);
+        let services = s["services"].as_array().unwrap();
+        let names: Vec<&str> = services.iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["web", "db"]);
+        assert_eq!(services[0]["defined"], true);
+        assert_eq!(services[0]["running"], 1);
+        assert_eq!(services[0]["states"], json!(["running"]));
+        assert_eq!(services[1]["running"], 0);
+        assert_eq!(services[1]["states"], json!(["exited"]));
+
+        // Second poll: the compose files are unchanged, so the service list
+        // comes from the fingerprint cache and only `ps` runs again.
+        let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let invocations = h.invocations();
+        assert_eq!(
+            invocations.iter().filter(|i| i.ends_with("config --services")).count(),
+            1,
+            "config should run once, then be cached: {invocations:?}"
+        );
+        assert_eq!(
+            invocations.iter().filter(|i| i.ends_with("ps --all --format json")).count(),
+            2,
+            "ps should run on every poll: {invocations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_stacks_are_404() {
+        let h = Harness::new();
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks/nope/files", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks/nope/file?path=compose.yml", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = h
+            .send(request(Method::POST, "/api/stacks/nope/start", "", CSRF))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn file_routes_roundtrip_with_optimistic_locking() {
+        let h = Harness::new();
+        let compose_path = h.stack_dir.join("compose.yml");
+        let original = std::fs::read_to_string(&compose_path).unwrap();
+
+        // Listing flags the compose file as text.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let files = v["files"].as_array().unwrap();
+        assert!(files
+            .iter()
+            .any(|f| f["path"] == "compose.yml" && f["is_text"] == true));
+
+        // Reading returns the content plus the mtime baseline.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/file?path=compose.yml", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["content"], original);
+        let mtime = v["mtime_ms"].as_u64().unwrap();
+        assert!(mtime > 0);
+
+        // An external edit (with a deterministically newer mtime, so the
+        // conflict holds even on filesystems with coarse timestamps) makes
+        // the client's baseline stale.
+        let external = "services:\n  web:\n    image: nginx\n";
+        std::fs::write(&compose_path, external).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&compose_path).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(f);
+
+        // Stale mtime → 409 with a machine-readable code; the file is left
+        // untouched.
+        let stale = json!({"path": "compose.yml", "content": "client edit\n", "mtime_ms": mtime});
+        let (status, _, body) = h
+            .send(put_json("/api/stacks/faketest/file", &stale.to_string(), CSRF))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "mtime_conflict");
+        assert_eq!(std::fs::read_to_string(&compose_path).unwrap(), external);
+
+        // Reload → fresh mtime; saving with it succeeds and lands on disk.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/file?path=compose.yml", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let mtime2 = v["mtime_ms"].as_u64().unwrap();
+        assert!(mtime2 > mtime);
+
+        let fresh = json!({"path": "compose.yml", "content": "saved: true\n", "mtime_ms": mtime2});
+        let (status, _, body) = h
+            .send(put_json("/api/stacks/faketest/file", &fresh.to_string(), CSRF))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(std::fs::read_to_string(&compose_path).unwrap(), "saved: true\n");
+
+        // A traversal attempt is a 400, not a 500.
+        let evil = json!({"path": "../evil", "content": "x"});
+        let (status, _, _) = h
+            .send(put_json("/api/stacks/faketest/file", &evil.to_string(), CSRF))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn oversized_bodies_are_rejected() {
+        let h = Harness::new();
+        // Over the 4 MiB DefaultBodyLimit: rejected during extraction, before
+        // the handler runs.
+        let big = json!({
+            "path": "compose.yml",
+            "content": "a".repeat(4 * 1024 * 1024 + 1024),
+        });
+        let (status, _, _) = h
+            .send(put_json("/api/stacks/faketest/file", &big.to_string(), CSRF))
+            .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}

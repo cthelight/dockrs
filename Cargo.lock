@@ -100,9 +100,11 @@ dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "http-body-util",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
