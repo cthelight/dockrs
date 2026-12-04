@@ -20,6 +20,47 @@ const SNIFF_BYTES: usize = 8192;
 const MAX_LIST_DEPTH: usize = 6;
 const MAX_LIST_ENTRIES: usize = 500;
 
+/* ----- marker errors -----
+ * Wrapped in `anyhow::Error` so the API layer can map failures to precise
+ * HTTP statuses instead of guessing: anything downcastable to one of these
+ * markers is a client-side outcome; everything else is an unexpected I/O
+ * failure and becomes a 500. */
+
+/// No such file in the stack directory. → 404
+#[derive(Debug)]
+pub struct FileNotFound(pub String);
+
+/// Malformed request: bad or escaping path, or content that cannot be saved.
+/// → 400
+#[derive(Debug)]
+pub struct BadRequest(pub String);
+
+/// The resource's current state blocks the operation (e.g. a binary file the
+/// editor refuses to overwrite). → 409
+#[derive(Debug)]
+pub struct Conflict(pub String);
+
+impl std::fmt::Display for FileNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for FileNotFound {}
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for BadRequest {}
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Conflict {}
+
 #[derive(Debug, Serialize)]
 pub struct FileEntry {
     /// Slash-separated path relative to the stack directory.
@@ -130,14 +171,14 @@ fn looks_text(path: &Path) -> bool {
 fn safe_join(stack_dir: &Path, rel_path_str: &str) -> Result<PathBuf> {
     let p = Path::new(rel_path_str);
     if p.as_os_str().is_empty() {
-        return Err(anyhow!("empty path"));
+        return Err(BadRequest("empty path".into()).into());
     }
     if p.is_absolute() {
-        return Err(anyhow!("absolute paths are not allowed"));
+        return Err(BadRequest("absolute paths are not allowed".into()).into());
     }
     for c in p.components() {
         if !matches!(c, Component::Normal(_)) {
-            return Err(anyhow!("invalid path `{rel_path_str}`"));
+            return Err(BadRequest(format!("invalid path `{rel_path_str}`")).into());
         }
     }
     let root = stack_dir.canonicalize().with_context(|| {
@@ -145,12 +186,12 @@ fn safe_join(stack_dir: &Path, rel_path_str: &str) -> Result<PathBuf> {
     })?;
     // canonicalize resolves symlinks, so the prefix check below also
     // rejects symlinks pointing outside the stack directory.
-    let canon = stack_dir
-        .join(p)
-        .canonicalize()
-        .with_context(|| format!("`{rel_path_str}` not found in this stack"))?;
+    let canon = match stack_dir.join(p).canonicalize() {
+        Ok(c) => c,
+        Err(_) => return Err(FileNotFound(format!("`{rel_path_str}` not found in this stack")).into()),
+    };
     if !canon.starts_with(&root) {
-        return Err(anyhow!("path escapes the stack directory"));
+        return Err(BadRequest(format!("`{rel_path_str}` escapes the stack directory")).into());
     }
     Ok(canon)
 }
@@ -159,7 +200,7 @@ pub fn read_file(stack_dir: &Path, rel_path_str: &str) -> Result<FileRead> {
     let path = safe_join(stack_dir, rel_path_str)?;
     let meta = fs::metadata(&path).with_context(|| format!("failed to stat `{rel_path_str}`"))?;
     if !meta.is_file() {
-        return Err(anyhow!("`{rel_path_str}` is not a file"));
+        return Err(BadRequest(format!("`{rel_path_str}` is not a file")).into());
     }
     if meta.len() > MAX_EDIT_BYTES {
         return Ok(FileRead::TooLarge { size: meta.len() });
@@ -178,19 +219,21 @@ pub fn read_file(stack_dir: &Path, rel_path_str: &str) -> Result<FileRead> {
 /// the original file's permissions. Refuses to clobber binary files.
 pub fn write_file(stack_dir: &Path, rel_path_str: &str, content: &str) -> Result<u64> {
     if content.len() as u64 > MAX_EDIT_BYTES {
-        return Err(anyhow!(
+        return Err(BadRequest(format!(
             "content exceeds the {} KiB editor limit",
             MAX_EDIT_BYTES / 1024
-        ));
+        ))
+        .into());
     }
     if content.contains('\0') {
-        return Err(anyhow!("content contains NUL bytes"));
+        return Err(BadRequest("content contains NUL bytes".into()).into());
     }
     let path = safe_join(stack_dir, rel_path_str)?;
     if !looks_text(&path) {
-        return Err(anyhow!(
+        return Err(Conflict(format!(
             "refusing to overwrite `{rel_path_str}` — it does not look like a text file"
-        ));
+        ))
+        .into());
     }
     let dir = path
         .parent()
@@ -318,6 +361,29 @@ mod tests {
         let dir = tmpdir("wbin2");
         fs::write(dir.join("b2.bin"), [0xff, 0xfe, 0xfd, 0xa0]).unwrap();
         assert!(write_file(&dir, "b2.bin", "text").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn errors_carry_typed_markers() {
+        let dir = tmpdir("typed");
+        fs::write(dir.join("f.txt"), "x").unwrap();
+        fs::write(dir.join("b.bin"), [0u8, 1]).unwrap();
+
+        // missing file → FileNotFound
+        let e = read_file(&dir, "nope.txt").unwrap_err();
+        assert!(e.downcast_ref::<FileNotFound>().is_some(), "got: {e}");
+        // malformed / escaping paths → BadRequest
+        assert!(safe_join(&dir, "../evil").unwrap_err().downcast_ref::<BadRequest>().is_some());
+        assert!(safe_join(&dir, "/etc/passwd").unwrap_err().downcast_ref::<BadRequest>().is_some());
+        assert!(write_file(&dir, "f.txt", "a\0b").unwrap_err().downcast_ref::<BadRequest>().is_some());
+        // binary target → Conflict
+        let e = write_file(&dir, "b.bin", "text").unwrap_err();
+        assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
+        // unrelated failures stay untyped (→ 500)
+        let e = read_file(&dir.join("nonexistent-stack"), "f.txt").unwrap_err();
+        assert!(e.downcast_ref::<FileNotFound>().is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

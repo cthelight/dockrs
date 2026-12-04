@@ -377,6 +377,21 @@ fn json_err(status: StatusCode, msg: String) -> Response {
     (status, Json(json!({ "ok": false, "error": msg }))).into_response()
 }
 
+/// Maps a `files` error to a precise status via its marker type; anything
+/// untyped is an unexpected I/O failure and becomes a 500.
+fn files_error(e: anyhow::Error) -> Response {
+    let status = if e.downcast_ref::<files::FileNotFound>().is_some() {
+        StatusCode::NOT_FOUND
+    } else if e.downcast_ref::<files::Conflict>().is_some() {
+        StatusCode::CONFLICT
+    } else if e.downcast_ref::<files::BadRequest>().is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    json_err(status, e.to_string())
+}
+
 /// GET /api/stacks/{name}/files — list files in the stack directory.
 pub async fn list_files(
     State(state): State<Arc<AppState>>,
@@ -387,7 +402,7 @@ pub async fn list_files(
     };
     match files::list_files(&stack.dir) {
         Ok(list) => (StatusCode::OK, Json(json!({ "ok": true, "files": list }))).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => files_error(e),
     }
 }
 
@@ -427,7 +442,7 @@ pub async fn get_file(
                 files::MAX_EDIT_BYTES / 1024
             ),
         ),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => files_error(e),
     }
 }
 
@@ -448,7 +463,7 @@ pub async fn put_file(
     };
     match files::write_file(&stack.dir, &body.path, &body.content) {
         Ok(size) => (StatusCode::OK, Json(json!({ "ok": true, "size": size }))).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => files_error(e),
     }
 }
 
