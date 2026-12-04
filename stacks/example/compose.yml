@@ -1,0 +1,5 @@
+services:
+  hello:
+    image: alpine:3.20
+    command: ["sh", "-c", "echo 'dockrs example: up'; while true; do echo \"hello from dockrs at $(date -u '+%H:%M:%S')\"; sleep 10; done"]
+    restart: unless-stopped

@@ -1,0 +1,594 @@
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use futures_util::Stream;
+use serde::Serialize;
+use tokio::io::AsyncReadExt;
+use tokio::time::{sleep_until, Instant};
+
+use crate::ansi;
+
+pub const COMPOSE_FILENAMES: &[&str] = &[
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+];
+
+/// A compose stack discovered on disk.
+#[derive(Debug, Clone)]
+pub struct Stack {
+    /// Stack (compose project) name: directory name, or file stem for top-level files.
+    pub name: String,
+    /// Working directory; relative paths in the compose file resolve against this.
+    pub dir: PathBuf,
+    /// Compose files, relative to `dir`.
+    pub files: Vec<String>,
+}
+
+/// Scans `stacks_dir` for stacks: subdirectories containing a compose file,
+/// plus top-level `*.yml|yaml` files. Directories win name collisions.
+pub fn discover(stacks_dir: &Path) -> Vec<Stack> {
+    let entries = match std::fs::read_dir(stacks_dir) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut stacks: Vec<Stack> = Vec::new();
+    let mut loose: Vec<Stack> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('.') {
+            continue;
+        }
+
+        if path.is_dir() {
+            let files: Vec<String> = COMPOSE_FILENAMES
+                .iter()
+                .filter(|f| path.join(f).is_file())
+                .map(|f| f.to_string())
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            stacks.push(Stack {
+                name: file_name,
+                dir: path,
+                files,
+            });
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            let rel = path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let name = rel
+                .split_once('.')
+                .map(|(s, _)| s.to_string())
+                .unwrap_or(rel.clone());
+            loose.push(Stack {
+                name,
+                dir: stacks_dir.to_path_buf(),
+                files: vec![rel],
+            });
+        }
+    }
+
+    let mut taken: BTreeMap<String, ()> = stacks.iter().map(|s| (s.name.clone(), ())).collect();
+    for s in loose {
+        if taken.insert(s.name.clone(), ()).is_none() {
+            stacks.push(s);
+        }
+    }
+    stacks.sort_by(|a, b| a.name.cmp(&b.name));
+    stacks
+}
+
+/// How to invoke compose: `docker compose …` (plugin) or `docker-compose …` (standalone).
+#[derive(Debug, Clone)]
+pub struct ComposeCmd {
+    bin: String,
+    /// Args inserted before the subcommand, e.g. `["compose"]` for the plugin form.
+    prefix: Vec<String>,
+    version: String,
+}
+
+impl ComposeCmd {
+    /// Detect a usable compose: prefer the `docker compose` plugin, fall back to `docker-compose`.
+    pub async fn detect() -> Result<Self> {
+        let candidates = [
+            ("docker", vec!["compose".to_string()]),
+            ("docker-compose", Vec::new()),
+        ];
+        for (bin, prefix) in candidates {
+            let mut probe = prefix.clone();
+            probe.push("version".to_string());
+            if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5)).await {
+                if out.ok {
+                    let version = out
+                        .output
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    return Ok(Self {
+                        bin: bin.to_string(),
+                        prefix,
+                        version,
+                    });
+                }
+            }
+        }
+        Err(anyhow!(
+            "no docker compose found (tried `docker compose` and `docker-compose`) — is Docker installed?"
+        ))
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    async fn run(&self, stack: &Stack, args: &[String], timeout: Duration) -> Result<CommandOutput> {
+        let mut full = self.prefix.clone();
+        full.push("--project-name".into());
+        full.push(stack.name.clone());
+        for f in &stack.files {
+            full.push("-f".into());
+            full.push(f.clone());
+        }
+        full.extend(args.iter().cloned());
+        run_cmd(&self.bin, &full, Some(&stack.dir), timeout).await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    pub ok: bool,
+    pub code: i32,
+    pub output: String,
+}
+
+async fn run_cmd(
+    bin: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<CommandOutput> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to run `{bin} {}`", args.join(" ")))?;
+    let result = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("timed out after {}s", timeout.as_secs()))?
+        .context("failed to read command output")?;
+
+    let mut output = ansi::strip_ansi(&String::from_utf8_lossy(&result.stdout));
+    let stderr = ansi::strip_ansi(&String::from_utf8_lossy(&result.stderr));
+    if !stderr.trim().is_empty() {
+        if !output.trim().is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&stderr);
+    }
+    Ok(CommandOutput {
+        ok: result.status.success(),
+        code: result.status.code().unwrap_or(-1),
+        output: output.trim().to_string(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Update,
+    Down,
+}
+
+impl Action {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "start" => Some(Self::Start),
+            "stop" => Some(Self::Stop),
+            "restart" => Some(Self::Restart),
+            "update" => Some(Self::Update),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    pub async fn run(self, cmd: &ComposeCmd, stack: &Stack) -> Result<CommandOutput> {
+        let up_args = ["up".to_string(), "-d".to_string(), "--remove-orphans".to_string()];
+        match self {
+            Self::Start => cmd.run(stack, &up_args, Duration::from_secs(180)).await,
+            Self::Stop => cmd.run(stack, &["stop".to_string()], Duration::from_secs(180)).await,
+            Self::Restart => {
+                let r = cmd
+                    .run(stack, &["restart".to_string()], Duration::from_secs(180))
+                    .await?;
+                if r.ok {
+                    return Ok(r);
+                }
+                // Nothing running to restart — bring it up instead.
+                let up = cmd.run(stack, &up_args, Duration::from_secs(180)).await?;
+                Ok(CommandOutput {
+                    ok: up.ok,
+                    code: up.code,
+                    output: format!(
+                        "restart:\n{}\n\n--- fallback up -d ---\n{}",
+                        r.output, up.output
+                    ),
+                })
+            }
+            Self::Update => {
+                // Best-effort pull (build-only services have nothing to pull),
+                // then rebuild buildable services and recreate what changed.
+                let pull = cmd.run(stack, &["pull".to_string()], Duration::from_secs(600)).await;
+                let up = cmd
+                    .run(
+                        stack,
+                        &[
+                            "up".to_string(),
+                            "-d".to_string(),
+                            "--build".to_string(),
+                            "--remove-orphans".to_string(),
+                        ],
+                        Duration::from_secs(900),
+                    )
+                    .await?;
+                let pull_txt = match pull {
+                    Ok(o) => o.output,
+                    Err(e) => e.to_string(),
+                };
+                Ok(CommandOutput {
+                    ok: up.ok,
+                    code: up.code,
+                    output: format!(
+                        "pull:\n{pull_txt}\n\n--- up -d --build ---\n{}",
+                        up.output
+                    ),
+                })
+            }
+            Self::Down => cmd
+                .run(
+                    stack,
+                    &["down".to_string(), "--remove-orphans".to_string()],
+                    Duration::from_secs(180),
+                )
+                .await,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StackState {
+    Running,
+    Partial,
+    Stopped,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub defined: bool,
+    pub containers: u32,
+    pub running: u32,
+    /// One entry per container: "running", "exited", "unhealthy", …
+    pub states: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StackStatus {
+    pub name: String,
+    pub state: StackState,
+    pub services: Vec<ServiceStatus>,
+    pub running: u32,
+    pub containers: u32,
+}
+
+struct ParsedContainer {
+    service: String,
+    state: String,
+}
+
+/// Parses `docker compose ps --all --format json` output. Tolerates both a
+/// JSON array and newline-delimited objects, plus case-variant field names.
+fn nonempty(v: Option<&str>) -> Option<&str> {
+    // Compose v5 emits empty strings for absent fields; treat those as missing.
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_ps(output: &str) -> Vec<ParsedContainer> {
+    let text = output.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut objects: Vec<serde_json::Value> = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.is_array() => objects = v.as_array().unwrap().clone(),
+        Ok(v) if v.is_object() => objects.push(v),
+        Ok(_) => {}
+        Err(_) => objects.extend(text.lines().filter_map(|l| serde_json::from_str(l.trim()).ok())),
+    }
+
+    objects.into_iter().filter_map(|o| {
+        let service = field(&o, "Service", "service")?.to_string();
+        let mut state = nonempty(field(&o, "State", "state"))
+            .or_else(|| nonempty(field(&o, "Status", "status")))
+            .unwrap_or("unknown")
+            .to_string();
+        let health = nonempty(field(&o, "Health", "health")).unwrap_or("none").to_string();
+        if state == "running" && health != "none" && health != "healthy" {
+            state = health; // "starting" or "unhealthy"
+        }
+        Some(ParsedContainer { service, state })
+    }).collect()
+}
+
+fn field<'a>(o: &'a serde_json::Value, a: &str, b: &str) -> Option<&'a str> {
+    o.get(a)
+        .and_then(|v| v.as_str())
+        .or_else(|| o.get(b).and_then(|v| v.as_str()))
+}
+
+pub async fn stack_status(cmd: &ComposeCmd, stack: &Stack) -> StackStatus {
+    let cfg_args = ["config".to_string(), "--services".to_string()];
+    let ps_args = [
+        "ps".to_string(),
+        "--all".to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+    ];
+    let (cfg, ps) = tokio::join!(
+        cmd.run(stack, &cfg_args, Duration::from_secs(15)),
+        cmd.run(stack, &ps_args, Duration::from_secs(15)),
+    );
+
+    let mut defined: Vec<String> = Vec::new();
+    if let Ok(out) = cfg {
+        if out.ok {
+            defined = out
+                .output
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+    }
+    let containers = parse_ps(ps.as_ref().map(|o| o.output.as_str()).unwrap_or(""));
+
+    let mut services: Vec<ServiceStatus> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &defined {
+        let i = slot(&mut services, &mut index, name, true);
+        services[i].defined = true;
+    }
+    for c in &containers {
+        let i = slot(&mut services, &mut index, &c.service, false);
+        services[i].containers += 1;
+        if c.state == "running" {
+            services[i].running += 1;
+        }
+        services[i].states.push(c.state.clone());
+    }
+
+    let running: u32 = services.iter().map(|s| s.running).sum();
+    let total: u32 = services.iter().map(|s| s.containers).sum();
+    let state = if services.is_empty() {
+        StackState::Unknown
+    } else if total > 0 && running == total {
+        StackState::Running
+    } else if running == 0 {
+        StackState::Stopped
+    } else {
+        StackState::Partial
+    };
+
+    StackStatus {
+        name: stack.name.clone(),
+        state,
+        services,
+        running,
+        containers: total,
+    }
+}
+
+fn slot(
+    services: &mut Vec<ServiceStatus>,
+    index: &mut BTreeMap<String, usize>,
+    name: &str,
+    defined: bool,
+) -> usize {
+    if let Some(&i) = index.get(name) {
+        return i;
+    }
+    let i = services.len();
+    services.push(ServiceStatus {
+        name: name.to_string(),
+        defined,
+        containers: 0,
+        running: 0,
+        states: Vec::new(),
+    });
+    index.insert(name.to_string(), i);
+    i
+}
+
+/// Spawns `docker compose logs --follow` for a stack (optionally one service)
+/// and returns the child; stdout is piped for streaming.
+pub fn spawn_logs(
+    cmd: &ComposeCmd,
+    stack: &Stack,
+    service: Option<&str>,
+    tail: u32,
+) -> Result<tokio::process::Child> {
+    let mut args = cmd.prefix.clone();
+    args.push("--project-name".into());
+    args.push(stack.name.clone());
+    for f in &stack.files {
+        args.push("-f".into());
+        args.push(f.clone());
+    }
+    args.push("logs".into());
+    args.push("--no-color".into());
+    args.push("--timestamps".into());
+    args.push("--tail".into());
+    args.push(tail.to_string());
+    if let Some(s) = service {
+        args.push(s.to_string());
+    }
+    args.push("-f".into());
+
+    let mut c = tokio::process::Command::new(&cmd.bin);
+    c.args(&args)
+        .current_dir(&stack.dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    c.spawn()
+        .with_context(|| format!("failed to start `{}` logs", cmd.bin))
+}
+
+/// SSE body for a spawned logs process: one `data:` event per log line, with
+/// `: ping` comments while idle so a dead client is noticed and the process
+/// is killed (the child is dropped when the stream ends).
+pub fn sse_logs(mut child: tokio::process::Child) -> impl Stream<Item = Result<Vec<u8>, Infallible>> + Send {
+    const PING_EVERY: Duration = Duration::from_secs(15);
+
+    let stdout = child.stdout.take().expect("stdout is piped");
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut stderr = stderr;
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
+
+    futures_util::stream::unfold(
+        (Some(child), Some(stdout), String::new(), Instant::now() + PING_EVERY),
+        |(mut child_opt, mut stdout_opt, mut pending, mut next_ping)| {
+            async move {
+                let stdout = match stdout_opt.as_mut() {
+                    Some(s) => s,
+                    None => return None,
+                };
+                let mut buf = [0u8; 8192];
+                tokio::select! {
+                    res = stdout.read(&mut buf) => match res {
+                        Ok(n) if n > 0 => {
+                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            match pending.rfind('\n') {
+                                Some(pos) => {
+                                    let rest = pending.split_off(pos + 1);
+                                    let complete = std::mem::take(&mut pending);
+                                    next_ping = Instant::now() + PING_EVERY;
+                                    Some((Ok(encode_lines(complete)), (child_opt, stdout_opt, rest, next_ping)))
+                                }
+                                None => Some((Ok(Vec::new()), (child_opt, stdout_opt, pending, next_ping))),
+                            }
+                        }
+                        _ => {
+                            // EOF: flush a trailing partial line and reap the child.
+                            let frame = if pending.is_empty() {
+                                Vec::new()
+                            } else {
+                                encode_lines(std::mem::take(&mut pending))
+                            };
+                            if let Some(mut c) = child_opt.take() {
+                                let _ = c.wait().await;
+                            }
+                            if frame.is_empty() {
+                                None
+                            } else {
+                                Some((Ok(frame), (None, stdout_opt, String::new(), next_ping)))
+                            }
+                        }
+                    },
+                    _ = sleep_until(next_ping) => {
+                        next_ping = Instant::now() + PING_EVERY;
+                        Some((Ok(b": ping\n\n".to_vec()), (child_opt, stdout_opt, pending, next_ping)))
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn encode_lines(lines: String) -> Vec<u8> {
+    let mut out = String::with_capacity(lines.len() + 16 * lines.lines().count());
+    for line in lines.lines() {
+        out.push_str("data: ");
+        out.push_str(line);
+        out.push_str("\n\n");
+    }
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ps_array() {
+        let json = r#"[
+            {"Name":"a-1","Service":"web","State":"running","Health":"healthy"},
+            {"Name":"db-1","Service":"db","State":"exited","Health":"none"}
+        ]"#;
+        let v = parse_ps(json);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].service, "web");
+        assert_eq!(v[0].state, "running");
+        assert_eq!(v[1].state, "exited");
+    }
+
+    #[test]
+    fn parse_ps_ndjson_and_unhealthy() {
+        let text = "{\"Service\":\"a\",\"State\":\"running\",\"Health\":\"unhealthy\"}\n{\"Service\":\"b\",\"State\":\"running\",\"Health\":\"healthy\"}";
+        let v = parse_ps(text);
+        assert_eq!(v[0].state, "unhealthy");
+        assert_eq!(v[1].state, "running");
+    }
+
+    #[test]
+    fn parse_ps_empty_fields_treated_as_missing() {
+        // Compose v5 emits "" for absent Health/State fields.
+        let json = r#"{"Service":"web","State":"running","Health":""}"#;
+        let v = parse_ps(json);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].state, "running");
+    }
+
+    #[test]
+    fn encode_lines_is_sse() {
+        let out = String::from_utf8(encode_lines("a\nb".to_string())).unwrap();
+        assert_eq!(out, "data: a\n\ndata: b\n\n");
+    }
+}

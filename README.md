@@ -1,0 +1,88 @@
+# dockrs
+
+A small Rust web app for managing a set of docker compose stacks from a
+browser: **start, stop, restart, update, down, and live logs**. No auth, no
+build step — the UI is plain HTML/CSS/JS embedded in the binary.
+
+The server shells out to `docker compose` (falls back to a standalone
+`docker-compose` binary), so you get full compose semantics for free.
+Note: `build:` services have no dedicated build flow in v1 (see roadmap).
+
+## Requirements
+
+- Rust (stable) to build
+- Docker with the compose v2+ plugin (`docker compose`) or a
+  `docker-compose` binary on the host
+- Access to the Docker daemon (run as a user in the `docker` group, etc.)
+
+## Run
+
+```sh
+cargo run
+# open http://localhost:8080
+```
+
+## Configuration (env vars)
+
+| Variable          | Default | Meaning                                          |
+|-------------------|---------|--------------------------------------------------|
+| `DOCKRS_HOST`     | `0.0.0.0` | Bind address. Use `127.0.0.1` for local-only.  |
+| `DOCKRS_PORT`     | `8080`  | Port                                             |
+| `DOCKRS_STACKS_DIR` | `stacks` | Directory scanned for stacks                   |
+| `RUST_LOG`        | `info`  | e.g. `RUST_LOG=dockrs=debug,info`                |
+
+## Adding stacks
+
+The scanner looks in `DOCKRS_STACKS_DIR` for:
+
+- `stacks/<name>/` directories containing `compose.yml`, `compose.yaml`,
+  `docker-compose.yml`, or `docker-compose.yaml` — stack name = directory name
+- top-level `stacks/<name>.yml` / `.yaml` files — stack name = file stem
+
+`.env` files in a stack directory are picked up by compose as usual.
+Stacks are re-scanned on every request, so dropping in a new directory works
+with no restart. A stack is always run with an explicit `--project-name`, so
+multiple compose files never collide.
+
+## Actions
+
+| Button  | Command                                             |
+|---------|-----------------------------------------------------|
+| Start   | `docker compose up -d --remove-orphans`             |
+| Stop    | `docker compose stop`                               |
+| Restart | `docker compose restart` (falls back to `up -d`)    |
+| Update  | `docker compose pull`, then `up -d --build --remove-orphans` |
+| Down    | `docker compose down --remove-orphans` (volumes kept) |
+
+Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
+per-service filtering and an initial tail.
+
+## API
+
+```
+GET  /api/health
+GET  /api/stacks
+POST /api/stacks/{name}/{start|stop|restart|update|down}
+GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
+```
+
+## Security
+
+There is **no authentication by design**. The app talks to the Docker daemon
+directly, so anyone who can reach it can control your containers (and, via
+the daemon, effectively your host). Keep it on a trusted network, or set
+`DOCKRS_HOST=127.0.0.1`.
+
+## Roadmap
+
+- [ ] First-class `build:` support — v1 skips dedicated build handling:
+      images are only (re)built as a side effect of **Update**
+      (`up -d --build`). Add an explicit build step and build progress in
+      the UI.
+- [ ] Deployment as a `FROM scratch` Docker image bundling the static
+      `docker compose` binary (verified: v5.8.1 is a single 32 MB static
+      binary; total image would be ~45 MB)
+- [ ] Per-service actions (start/stop/restart a single service)
+- [ ] Container exec / terminal
+- [ ] Scale controls (`docker compose up -d --scale svc=N`)
+- [ ] Per-stack compose file viewer

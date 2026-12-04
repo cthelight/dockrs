@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dockrs — compose stack manager</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%234f8cff'/%3E%3Cpath d='M28 62h44M34 46h32' stroke='white' stroke-width='9' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round">
+        <path d="M3 16h18M5 11.5h14M8 7h8"/>
+      </svg>
+    </div>
+    <div>
+      <h1>dockrs</h1>
+      <p class="tagline">compose stack manager</p>
+    </div>
+  </div>
+  <div class="header-right">
+    <span id="meta" class="meta">loading…</span>
+    <button id="refresh" class="btn" title="Refresh now">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      Refresh
+    </button>
+  </div>
+</header>
+
+<div id="no-docker" class="banner hidden">
+  <strong>docker compose not found</strong> — install Docker (with the compose plugin) on this host. The dashboard is read-only until then.
+</div>
+
+<main>
+  <div id="grid" class="grid" aria-live="polite"></div>
+
+  <div id="empty" class="empty hidden">
+    <div class="empty-icon">
+      <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+    </div>
+    <h2>No stacks found</h2>
+    <p>Drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
+  </div>
+</main>
+
+<div id="logs-overlay" class="overlay hidden">
+  <div class="logs-panel" role="dialog" aria-modal="true" aria-label="Logs">
+    <div class="logs-head">
+      <div class="logs-title-wrap">
+        <span class="logs-label">logs</span>
+        <span class="logs-title" id="logs-title"></span>
+        <span class="live" id="logs-live"><span class="live-dot"></span>live</span>
+        <span class="logs-status" id="logs-status"></span>
+      </div>
+      <div class="logs-actions">
+        <select id="logs-service" title="Filter by service"></select>
+        <select id="logs-tail" title="Initial lines to fetch">
+          <option value="100">100 lines</option>
+          <option value="300" selected>300 lines</option>
+          <option value="1000">1000 lines</option>
+        </select>
+        <button class="btn" id="logs-clear" title="Clear view">Clear</button>
+        <button class="btn" id="logs-copy" title="Copy to clipboard">Copy</button>
+        <button class="btn close" id="logs-close" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+    <pre id="logs-body" class="logs-body"></pre>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>
