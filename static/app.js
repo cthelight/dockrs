@@ -47,6 +47,11 @@ let logPendingNew = 0;  // lines received while not following
 // "waiting" means the hash names a stack that isn't in the poll data yet;
 // the stream starts once it appears (and never spins against a 404).
 let logsPhase = "idle";
+// Manual reconnect backoff for when the EventSource reaches CLOSED — a
+// terminal failure the browser will not retry on its own (see startLogStream).
+// logRetryTimer is null while no retry is pending.
+let logRetryTimer = null;
+let logRetryDelay = 1000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -537,8 +542,9 @@ function renderDetail() {
   note.classList.remove("hidden");
   // The stack is gone (or never existed): don't keep its log stream or
   // usage polling running. Staying in "waiting" lets everything resume
-  // if the stack reappears.
-  if (logsEs) stopLogStream();
+  // if the stack reappears. Unconditional: a manual reconnect may be
+  // pending with logsEs already null.
+  stopLogStream();
   logsPhase = "waiting";
   stopUsagePolling();
   filesPending = true;
@@ -700,7 +706,20 @@ function startLogStream() {
   const es = new EventSource(`/api/stacks/${encodeURIComponent(logsStack)}/logs?${params.toString()}`);
   logsEs = es;
   logsPhase = "streaming";
-  es.onopen = () => { setLive(true); };
+  let opened = false;
+  es.onopen = () => {
+    // A reconnect re-tails from the start: drop the old lines first so the
+    // resent tail doesn't duplicate output already on screen.
+    if (opened) {
+      logLines = [];
+      logPendingNew = 0;
+      $("logs-body").textContent = "";
+      updateLogsCount();
+    }
+    opened = true;
+    logRetryDelay = 1000;
+    setLive(true);
+  };
   es.onmessage = (e) => appendLog(e.data);
   es.addEventListener("done", () => {
     // The server-side `logs -f` exited (e.g. stopped project). Close
@@ -712,8 +731,23 @@ function startLogStream() {
     $("logs-status").textContent = "stream ended";
   });
   es.onerror = () => {
-    setLive(es.readyState === EventSource.OPEN);
-    $("logs-status").textContent = es.readyState === EventSource.OPEN ? "" : "reconnecting…";
+    if (logsEs !== es) return; // superseded stream; ignore its late events
+    setLive(false);
+    $("logs-status").textContent = "reconnecting…";
+    // CONNECTING means the browser is already retrying on its own and will
+    // recover when the server answers again. CLOSED is terminal — the server
+    // answered a retry with an error (404/5xx) — and EventSource never tries
+    // again from there. Rebuild the stream manually with backoff instead of
+    // sticking on "reconnecting…" until the user navigates away and back.
+    if (es.readyState !== EventSource.CLOSED) return;
+    es.close();
+    logsEs = null;
+    clearTimeout(logRetryTimer);
+    logRetryTimer = setTimeout(() => {
+      logRetryTimer = null;
+      startLogStream();
+    }, logRetryDelay);
+    logRetryDelay = Math.min(logRetryDelay * 2, 15000);
   };
 }
 
@@ -723,6 +757,8 @@ function setLive(on) {
 }
 
 function stopLogStream() {
+  clearTimeout(logRetryTimer);
+  logRetryTimer = null;
   if (logsEs) { logsEs.close(); logsEs = null; }
   logQueue = [];
   $("logs-status").textContent = "";
