@@ -110,6 +110,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stacks/{name}/files", get(list_files))
         .route("/api/stacks/{name}/file", get(get_file).put(put_file))
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
+        .route("/api/stacks/{name}/stats", get(stack_stats_live))
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
         // Cap request bodies: the editor accepts 1 MiB of content, and JSON
@@ -399,6 +400,33 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     state.update_defined_cache(fresh, &seen);
 
     (StatusCode::OK, Json(out)).into_response()
+}
+
+/// GET /api/stacks/{name}/stats — one-shot per-container CPU/memory usage,
+/// polled by the detail page's usage charts. Backed by
+/// `docker compose stats --no-stream --format json` (compose ≥ v2.21);
+/// older compose fails here and the UI just shows no data.
+pub async fn stack_stats_live(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    let Some(cmd) = state.compose() else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "docker compose not found on this host".into(),
+        );
+    };
+    match stacks::stack_stats(&cmd, &stack).await {
+        Ok(containers) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "containers": containers })),
+        )
+            .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 /// POST /api/stacks/{name}/{action} — start a stack action as a background
@@ -725,7 +753,7 @@ mod tests {
     /// only, or the noise shows up as phantom services in the UI. The paths
     /// are baked into the script because edition 2024 makes `env::set_var`
     /// unsafe and the script runs in its own process anyway.
-    fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path) -> PathBuf {
+    fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path, sfile: &Path) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let script = bin_dir.join("fake-compose");
@@ -762,12 +790,22 @@ case "${{1:-}}" in
       echo '[{{"Service":"web","State":"running"}},{{"Service":"db","State":"exited"}}]'
     fi
     ;;
+  stats)
+    # One running container's usage; the marker file simulates an older
+    # compose that rejects `--format json` (exit 1, message on stderr).
+    if [ -f '{sfile}' ]; then
+      echo "unknown shorthand flag: 'f' in -format" >&2
+      exit 1
+    fi
+    echo '{{"Name":"faketest-web-1","CPUPerc":"1.50%","MemUsage":"10MiB / 2GiB","MemPerc":"0.49%"}}'
+    ;;
   up|stop|restart|pull|down) echo "ok" ;;
   *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
 esac
 "#,
                 log = log_path.display(),
-                qfile = qfile.display()
+                qfile = qfile.display(),
+                sfile = sfile.display()
             ),
         )
         .unwrap();
@@ -786,6 +824,9 @@ esac
         /// Marker file the fake's `ps -q --all` probe checks to decide
         /// whether the stack has containers.
         qfile: PathBuf,
+        /// Marker file that makes the fake's `stats` fail like an older
+        /// compose that rejects `--format json`.
+        sfile: PathBuf,
         _tmp: TempDir,
     }
 
@@ -800,7 +841,8 @@ esac
 
             let log_path = tmp.path().join("invocations.log");
             let qfile = tmp.path().join("has-containers");
-            let fake = write_fake_compose(tmp.path(), &log_path, &qfile);
+            let sfile = tmp.path().join("stats-fail");
+            let fake = write_fake_compose(tmp.path(), &log_path, &qfile, &sfile);
 
             let cmd = stacks::ComposeCmd::new(
                 fake.to_str().unwrap(),
@@ -813,6 +855,7 @@ esac
                 stack_dir,
                 log_path,
                 qfile,
+                sfile,
                 _tmp: tmp,
             }
         }
@@ -1120,8 +1163,18 @@ esac
         assert_eq!(services[1]["running"], 0);
         assert_eq!(services[1]["states"], json!(["exited"]));
 
+        // Usage row: the fake's `stats` reports the running container.
+        let stats = s["stats"].as_array().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0]["name"], "faketest-web-1");
+        assert!((stats[0]["cpu_pct"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(stats[0]["mem_used"], 10 * 1024 * 1024i64);
+        assert_eq!(stats[0]["mem_limit"], 2 * 1024 * 1024 * 1024i64);
+        assert!((stats[0]["mem_pct"].as_f64().unwrap() - 0.49).abs() < 1e-9);
+
         // Second poll: the compose files are unchanged, so the service list
-        // comes from the fingerprint cache and only `ps` runs again.
+        // comes from the fingerprint cache and only `ps` (plus `stats`, since
+        // something is running) runs again.
         let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let invocations = h.invocations();
@@ -1141,6 +1194,43 @@ esac
             2,
             "ps should run on every poll: {invocations:?}"
         );
+        assert_eq!(
+            invocations
+                .iter()
+                .filter(|i| i.ends_with("stats --no-stream --format json"))
+                .count(),
+            2,
+            "stats should run on every poll while something runs: {invocations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_endpoint_returns_container_usage() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        let containers = v["containers"].as_array().unwrap();
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0]["name"], "faketest-web-1");
+        assert!((containers[0]["cpu_pct"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(containers[0]["mem_used"], 10 * 1024 * 1024i64);
+        assert_eq!(containers[0]["mem_limit"], 2 * 1024 * 1024 * 1024i64);
+        assert!((containers[0]["mem_pct"].as_f64().unwrap() - 0.49).abs() < 1e-9);
+
+        // An older compose that rejects `--format json` exits non-zero: the
+        // endpoint reports the failure instead of crashing or hanging.
+        std::fs::write(&h.sfile, "1").unwrap();
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("stats"), "{v}");
     }
 
     #[tokio::test]
@@ -1157,6 +1247,10 @@ esac
                 "",
                 &[],
             ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks/nope/stats", "", &[]))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = h

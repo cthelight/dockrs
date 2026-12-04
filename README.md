@@ -1,9 +1,9 @@
 # dockrs
 
 A small Rust web app for managing a set of docker compose stacks from a
-browser: **start, stop, restart, update, down, live logs, and a built-in
-file editor** for the stack directories. No auth, no build step — the UI is
-plain HTML/CSS/JS embedded in the binary.
+browser: **start, stop, restart, update, down, live logs, live CPU/memory
+charts, and a built-in file editor** for the stack directories. No auth, no
+build step — the UI is plain HTML/CSS/JS embedded in the binary.
 
 The server shells out to `docker compose` (falls back to a standalone
 `docker-compose` binary), so you get full compose semantics for free.
@@ -68,14 +68,21 @@ the compose file itself, so the mtime covers every way the list can change.
 ## UI
 
 - **Overview** — a card grid, one card per stack, with a per-stack state
-  pill and per-service status; **Down** asks for confirmation before
-  removing containers
+  pill, per-service status, and a live **CPU / memory usage row** (from
+  `docker compose stats`, shown while containers are running); **Down**
+  asks for confirmation before removing containers
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
-  side holds the action buttons, a service strip, **live logs**, and the
-  **file browser/editor** as inline panes. The logs/files split is
-  draggable (double-click the handle to reset it). `Esc` (or the "all
-  stacks" link) goes back to the overview
+  side holds the action buttons, a service strip, **live logs / usage
+  charts**, and the **file browser/editor** as inline panes. The
+  logs/files split is draggable (double-click the handle to reset it).
+  `Esc` (or the "all stacks" link) goes back to the overview
+- **Usage charts** — the logs pane carries a **Usage** tab: per-container
+  **CPU and memory charts** over a sliding 2-minute window, polled every 2s
+  while the tab is open (and paused in hidden tabs). Stats come from
+  `docker compose stats --format json`, which needs compose **v2.21+**;
+  with an older compose the app degrades gracefully — cards and charts just
+  stay empty instead of failing
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
@@ -139,6 +146,7 @@ GET  /api/stacks
 POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
+GET  /api/stacks/{name}/stats                       (container CPU/mem usage)
 GET  /api/stacks/{name}/files                        (list, flags binary)
 GET  /api/stacks/{name}/file?path=<rel>              (read; includes mtime_ms)
 PUT  /api/stacks/{name}/file                    (save; body {path, content, mtime_ms?};

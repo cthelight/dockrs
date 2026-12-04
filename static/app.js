@@ -24,6 +24,10 @@ const ACT_ICONS = {
 const SUN_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
 const MOON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
 
+/* Tiny icons for the card's usage row (stroke = currentColor). */
+const CPU_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>';
+const MEM_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="1.5"/><path d="M7 17v3M12 17v3M17 17v3M7 7V4M12 7V4M17 7V4"/></svg>';
+
 let stacks = [];
 let lastUpdated = null;
 let composeAvailable = null; // null = unknown yet
@@ -126,6 +130,10 @@ function enterDetail(name) {
   updateLogsCount();
   updateJumpBtn();
   resetEditor();
+  // Fresh detail page: back to the logs tab, no usage samples from another
+  // stack (colors are assigned per stack, so they reset too).
+  resetUsage();
+  setDetailTab("logs");
   if (stacks.some((s) => s.name === name)) {
     loadFileList();
     startLogStream(); // sets logsPhase = "streaming"
@@ -140,6 +148,7 @@ function enterDetail(name) {
 
 function leaveDetail() {
   stopLogStream();
+  stopUsagePolling();
   logsStack = null;
   logsPhase = "idle";
   filesStack = null;
@@ -303,6 +312,7 @@ function renderCard(s) {
       <span class="pill pill-${st.cls}">${st.label}</span>
     </div>
     <ul class="services">${services}</ul>
+    ${renderCardStats(s)}
     <div class="card-actions">
       ${actionBtn(s, "start")}
       ${actionBtn(s, "stop")}
@@ -326,6 +336,41 @@ function renderCard(s) {
     navigateStack(s.name);
   });
   return el;
+}
+
+/* Overview-card usage row: CPU and memory totals across the stack's
+   running containers. Empty string when the server sent no stats (nothing
+   running, or a compose too old for `stats --format json`). */
+function renderCardStats(s) {
+  const st = s.stats;
+  if (!Array.isArray(st) || !st.length) return "";
+  const cpu = st.reduce((a, c) => a + (c.cpu_pct || 0), 0);
+  const used = st.reduce((a, c) => a + (c.mem_used || 0), 0);
+  const limit = st.reduce((a, c) => a + (c.mem_limit || 0), 0);
+  const memTitle = limit > 0 ? `of ${fmtBytes(limit)} limit` : "";
+  return `<div class="card-stats" title="Live totals — docker compose stats">
+      <span class="cstat">${CPU_ICON}${fmtCpu(cpu)}</span>
+      <span class="cstat">${MEM_ICON}${fmtBytes(used)}<span class="cstat-dim">${memTitle}</span></span>
+    </div>`;
+}
+
+/* Human-readable bytes with docker's own units (KiB/MiB/GiB, base 1024). */
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  const s = v >= 100 || i === 0 ? String(Math.round(v)) : v.toFixed(1);
+  return `${s} ${units[i]}`;
+}
+
+/* CPU percent: one decimal while small, whole numbers above 100 (multi-core). */
+function fmtCpu(pct) {
+  return pct >= 100 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
 }
 
 function actionBtn(s, act) {
@@ -481,6 +526,8 @@ function renderDetail() {
     syncLogsServiceOptions(s);
     // The stream may have been waiting for this stack to show up in polls.
     if (logsPhase === "waiting") startLogStream();
+    // Same for usage polling stopped while the stack was unknown.
+    if (detailTab === "usage" && !usageTimer) startUsagePolling();
     if (filesPending) {
       filesPending = false;
       loadFileList();
@@ -490,10 +537,12 @@ function renderDetail() {
 
   content.classList.add("hidden");
   note.classList.remove("hidden");
-  // The stack is gone (or never existed): don't keep its log stream running.
-  // Staying in "waiting" lets everything resume if the stack reappears.
+  // The stack is gone (or never existed): don't keep its log stream or
+  // usage polling running. Staying in "waiting" lets everything resume
+  // if the stack reappears.
   if (logsEs) stopLogStream();
   logsPhase = "waiting";
+  stopUsagePolling();
   filesPending = true;
   const waiting = !loadedOnce || apiFailed;
   $("detail-note-back").classList.toggle("hidden", waiting);
@@ -759,7 +808,305 @@ function resumeLogFollow() {
   logPendingNew = 0;
   rerenderLogs();
   updateJumpBtn();
-}/* ---------- file browser / editor ---------- */
+}
+
+/* ---------- usage charts (detail page) ---------- */
+
+/* The Usage tab polls /api/stacks/{name}/stats while it is open and keeps a
+   sliding window of samples for two hand-rolled canvas charts (CPU percent
+   and memory used per container). No chart library: a few polylines are all
+   we need, and the app stays dependency-free. */
+
+const USAGE_POLL_MS = 2000;     // stats poll interval while the tab is open
+const USAGE_WINDOW_MS = 120000; // sliding window of samples kept/drawn
+const USAGE_COLORS = ["#4f8cff", "#3ddc84", "#ffb454", "#ff5d5d", "#b57cff", "#4fd2e8", "#ff8ac2", "#a4c05e"];
+
+let detailTab = "logs"; // which pane of the logs/usage pair is showing
+let usageTimer = null;
+let usageStack = null;  // stack the current samples belong to
+let usageSamples = [];  // [{ t, rows: [ContainerStats, ...] }], oldest first
+let usageFetching = false;
+const usageColors = new Map(); // container name → chart color
+let usageColorSeq = 0;
+
+/* Stable color per container name for as long as the stack is open. */
+function usageColor(name) {
+  let c = usageColors.get(name);
+  if (!c) {
+    c = USAGE_COLORS[usageColorSeq++ % USAGE_COLORS.length];
+    usageColors.set(name, c);
+  }
+  return c;
+}
+
+/* ----- tab switching ----- */
+
+function setDetailTab(tab) {
+  if (tab !== "logs" && tab !== "usage") return;
+  detailTab = tab;
+  const onLogs = tab === "logs";
+  for (const [id, on] of [["tab-logs", onLogs], ["tab-usage", !onLogs]]) {
+    const b = $(id);
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", String(on));
+  }
+  $("logs-view").classList.toggle("hidden", !onLogs);
+  $("usage-view").classList.toggle("hidden", onLogs);
+  // Log-only chrome (filter, wrap, tail, live dot, counters) steps aside.
+  $("logs-pane").classList.toggle("usage-mode", !onLogs);
+  if (onLogs) stopUsagePolling();
+  else startUsagePolling();
+}
+
+/* ----- polling lifecycle ----- */
+
+function startUsagePolling() {
+  stopUsagePolling();
+  usageStack = route.stack;
+  usageSamples = [];
+  usageFetching = false;
+  renderUsageLegend([]);
+  hideUsageNote();
+  pollUsage(); // first sample without waiting a full interval
+  usageTimer = setInterval(() => {
+    // Hidden tabs are throttled by browsers anyway; don't pile up requests.
+    if (!document.hidden) pollUsage();
+  }, USAGE_POLL_MS);
+}
+
+function stopUsagePolling() {
+  if (usageTimer) {
+    clearInterval(usageTimer);
+    usageTimer = null;
+  }
+  usageStack = null;
+}
+
+/* New stack (or leaving the detail page): drop every trace of the old one. */
+function resetUsage() {
+  stopUsagePolling();
+  usageSamples = [];
+  usageColors.clear();
+  usageColorSeq = 0;
+  renderUsageLegend([]);
+  hideUsageNote();
+}
+
+async function pollUsage() {
+  const stack = usageStack;
+  if (!stack || usageFetching) return;
+  usageFetching = true;
+  try {
+    const r = await api(`/api/stacks/${encodeURIComponent(stack)}/stats`);
+    // Navigated to another stack (or tab) while the request was in flight.
+    if (stack !== usageStack || detailTab !== "usage") return;
+    const d = r.data || {};
+    if (!r.data || !d.ok || !Array.isArray(d.containers)) {
+      showUsageNote(d.error || `stats unavailable (HTTP ${r.status})`);
+      return;
+    }
+    hideUsageNote();
+    if (!d.containers.length) {
+      usageSamples = [];
+      renderUsageLegend([]);
+      showUsageNote("No running containers — usage shows up once the stack is up.");
+      drawUsageCharts();
+      return;
+    }
+    const t = Date.now();
+    usageSamples.push({ t, rows: d.containers });
+    const cutoff = t - USAGE_WINDOW_MS;
+    while (usageSamples.length && usageSamples[0].t < cutoff) usageSamples.shift();
+    renderUsageLegend(d.containers);
+    drawUsageCharts();
+  } catch (e) {
+    if (stack === usageStack) showUsageNote(String((e && e.message) || e));
+  } finally {
+    usageFetching = false;
+  }
+}
+
+/* ----- legend / note ----- */
+
+/* One row per container: color swatch, name, current cpu, mem used / limit. */
+function renderUsageLegend(containers) {
+  const el = $("usage-legend");
+  if (!containers.length) {
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = containers
+    .map((c) => {
+      const color = usageColor(c.name);
+      const mem =
+        c.mem_used != null
+          ? `${fmtBytes(c.mem_used)}${c.mem_limit != null ? ` / ${fmtBytes(c.mem_limit)}` : ""}`
+          : "—";
+      return (
+        `<span class="usage-item" title="${esc(c.name)}">` +
+        `<span class="usage-swatch" style="background:${color}"></span>` +
+        `<span class="usage-name">${esc(c.name)}</span>` +
+        `<span class="usage-val">${fmtCpu(c.cpu_pct)}</span>` +
+        `<span class="usage-val usage-dim">${mem}</span>` +
+        `</span>`
+      );
+    })
+    .join("");
+}
+
+function showUsageNote(text) {
+  const el = $("usage-note");
+  el.textContent = text;
+  el.classList.remove("hidden");
+}
+
+function hideUsageNote() {
+  $("usage-note").classList.add("hidden");
+}
+
+/* ----- chart drawing ----- */
+
+/* The charts read their colors from CSS and canvases don't reflow on their
+   own, so theme switches and pane resizes need an explicit repaint. */
+function redrawUsage() {
+  if (detailTab !== "usage" || $("usage-view").classList.contains("hidden")) return;
+  drawUsageCharts();
+}
+
+function drawUsageCharts() {
+  drawUsageChart($("chart-cpu"), "cpu");
+  drawUsageChart($("chart-mem"), "mem");
+}
+
+function drawUsageChart(canvas, key) {
+  const css = getComputedStyle(document.documentElement);
+  const gridColor = (css.getPropertyValue("--border-soft") || "#1f2633").trim();
+  const axisColor = (css.getPropertyValue("--text-faint") || "#5b6678").trim();
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (!w || !h) return; // hidden pane
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 48;
+  const padR = 10;
+  const padT = 8;
+  const padB = 18;
+  const iw = w - padL - padR;
+  const ih = h - padT - padB;
+  if (iw <= 20 || ih <= 20) return;
+
+  const now = Date.now();
+  const t0 = now - USAGE_WINDOW_MS;
+
+  // Y scale: a nice round ceiling above the largest value in the window.
+  let maxV = 0;
+  for (const s of usageSamples) {
+    for (const r of s.rows) maxV = Math.max(maxV, metricValue(r, key));
+  }
+  // CPU keeps a 10% floor so an idle stack still shows a readable scale.
+  const yMax = Math.max(niceCeil(maxV), key === "cpu" ? 10 : 1);
+
+  ctx.font = "10px system-ui, sans-serif";
+  // Horizontal gridlines + y labels, four divisions.
+  ctx.lineWidth = 1;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const v = (yMax * i) / 4;
+    const y = Math.round(padT + ih - (v / yMax) * ih) + 0.5;
+    ctx.strokeStyle = gridColor;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + iw, y);
+    ctx.stroke();
+    ctx.fillStyle = axisColor;
+    ctx.fillText(key === "cpu" ? fmtAxisPct(v) : fmtBytes(v), padL - 6, y);
+  }
+
+  // X ticks every 30 s, labeled with their age.
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  const stepMs = 30000;
+  for (let t = Math.ceil(t0 / stepMs) * stepMs; t <= now; t += stepMs) {
+    const x = padL + ((t - t0) / USAGE_WINDOW_MS) * iw;
+    if (x < padL - 1 || x > padL + iw + 1) continue;
+    const px = Math.round(x) + 0.5;
+    ctx.strokeStyle = gridColor;
+    ctx.beginPath();
+    ctx.moveTo(px, padT + ih);
+    ctx.lineTo(px, padT + ih + 3);
+    ctx.stroke();
+    const age = Math.round((now - t) / 1000);
+    ctx.fillStyle = axisColor;
+    ctx.fillText(age <= 1 ? "now" : `-${age}s`, x, padT + ih + 5);
+  }
+
+  // One polyline per container. A missing sample breaks the line instead of
+  // drawing a fake straight segment across the gap.
+  const names = new Set();
+  for (const s of usageSamples) for (const r of s.rows) names.add(r.name);
+  for (const name of names) {
+    const color = usageColor(name);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    let pen = false;
+    let lastX = 0;
+    let lastY = 0;
+    for (const s of usageSamples) {
+      const r = s.rows.find((x) => x.name === name);
+      if (!r) {
+        pen = false;
+        continue;
+      }
+      const x = Math.max(padL, padL + ((s.t - t0) / USAGE_WINDOW_MS) * iw);
+      const y = padT + ih - Math.min(1, metricValue(r, key) / yMax) * ih;
+      if (pen) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+      pen = true;
+      lastX = x;
+      lastY = y;
+    }
+    ctx.stroke();
+    // Dot on the newest sample so the current value is easy to spot.
+    if (pen) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(lastX, lastY, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function metricValue(row, key) {
+  return key === "cpu" ? row.cpu_pct || 0 : row.mem_used || 0;
+}
+
+/* Rounds up to the next 1/2/5×10^n so the axis labels stay readable. */
+function niceCeil(v) {
+  if (!(v > 0)) return 0;
+  const base = Math.pow(10, Math.floor(Math.log10(v)));
+  const frac = v / base;
+  const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
+  return nice * base;
+}
+
+function fmtAxisPct(v) {
+  if (v === 0) return "0";
+  return String(Math.round(v * 10) / 10);
+}
+
+/* ---------- file browser / editor ---------- */
 
 const COMPOSE_NAMES = new Set(["compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"]);
 
@@ -1211,6 +1558,7 @@ function setPaneSplit(frac, persist) {
   if (persist) {
     try { localStorage.setItem(SPLIT_KEY, splitFrac); } catch {}
   }
+  redrawUsage(); // the charts' box just changed height
 }
 
 (function initPaneSplit() {
@@ -1274,9 +1622,10 @@ function setPaneSplit(frac, persist) {
 
 $("refresh").addEventListener("click", refresh);
 $("banner-retry").addEventListener("click", refresh);
-$("theme-toggle").addEventListener("click", () =>
-  applyTheme(currentTheme() === "light" ? "dark" : "light", true)
-);
+$("theme-toggle").addEventListener("click", () => {
+  applyTheme(currentTheme() === "light" ? "dark" : "light", true);
+  redrawUsage(); // charts read their colors from CSS variables
+});
 
 $("search").addEventListener("input", (e) => {
   searchQuery = e.target.value;
@@ -1346,6 +1695,23 @@ $("logs-body").addEventListener("scroll", () => {
 });
 $("logs-tail").addEventListener("change", startLogStream);
 $("logs-service").addEventListener("change", (e) => { logsService = e.target.value || null; startLogStream(); });
+
+/* ----- usage tab ----- */
+
+$("tab-logs").addEventListener("click", () => setDetailTab("logs"));
+$("tab-usage").addEventListener("click", () => setDetailTab("usage"));
+
+// The canvases don't reflow on their own: repaint (at most once per frame)
+// whenever the viewport changes size.
+let usageResizePending = false;
+window.addEventListener("resize", () => {
+  if (usageResizePending) return;
+  usageResizePending = true;
+  requestAnimationFrame(() => {
+    usageResizePending = false;
+    redrawUsage();
+  });
+});
 
 /* ---------- init ---------- */
 

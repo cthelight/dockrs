@@ -110,16 +110,19 @@
         <div id="detail-services" class="svc-strip" aria-label="Services"></div>
 
         <div class="panes" id="panes">
-          <!-- Live logs -->
-          <div class="pane logs-pane">
+          <!-- Live logs / usage charts (tabbed) -->
+          <div class="pane logs-pane" id="logs-pane">
             <div class="logs-head">
               <div class="logs-title-wrap">
-                <span class="logs-label">logs</span>
+                <div class="tabs" role="tablist" aria-label="Logs or usage">
+                  <button class="tab on" id="tab-logs" role="tab" aria-selected="true" aria-controls="logs-view">Logs</button>
+                  <button class="tab" id="tab-usage" role="tab" aria-selected="false" aria-controls="usage-view">Usage</button>
+                </div>
                 <span class="live" id="logs-live"><span class="live-dot"></span>live</span>
                 <span class="logs-status" id="logs-status"></span>
                 <span class="logs-count" id="logs-count"></span>
               </div>
-              <div class="logs-actions">
+              <div class="logs-actions" id="logs-actions">
                 <input id="logs-filter" class="toolbar-input" type="search" placeholder="Filter lines…" aria-label="Filter log lines" autocomplete="off" spellcheck="false">
                 <button class="btn on" id="logs-wrap" title="Toggle line wrap" aria-pressed="true">Wrap</button>
                 <select id="logs-service" title="Filter by service"></select>
@@ -132,12 +135,28 @@
                 <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
               </div>
             </div>
-            <div class="logs-scroll">
+            <div class="logs-scroll" id="logs-view" role="tabpanel" aria-labelledby="tab-logs">
               <pre id="logs-body" class="logs-body"></pre>
               <button id="logs-jump" class="logs-jump hidden" title="Scroll to the newest line">
                 <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="m6 14 6 6 6-6"/></svg>
                 <span id="logs-jump-label">Jump to latest</span>
               </button>
+            </div>
+            <!-- Usage charts: polled from /api/stacks/{name}/stats while the
+                 tab is open; legend on top, one canvas per metric. -->
+            <div class="usage-view hidden" id="usage-view" role="tabpanel" aria-labelledby="tab-usage">
+              <div class="usage-legend" id="usage-legend"></div>
+              <div class="usage-charts">
+                <div class="chart-box">
+                  <div class="chart-title">CPU <span class="chart-unit">percent, per container</span></div>
+                  <canvas id="chart-cpu"></canvas>
+                </div>
+                <div class="chart-box">
+                  <div class="chart-title">Memory <span class="chart-unit">used, per container</span></div>
+                  <canvas id="chart-mem"></canvas>
+                </div>
+              </div>
+              <div class="usage-note hidden" id="usage-note"></div>
             </div>
           </div>
 
