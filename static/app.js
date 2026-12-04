@@ -349,6 +349,9 @@ async function loadFileList() {
     listEl.appendChild(item);
   }
   markActiveFile();
+  // Only pick a default selection when nothing is open (fresh open); after
+  // e.g. a save the list is refreshed but the current file stays selected.
+  if (currentFile && d.files.some((f) => f.path === currentFile.path)) return;
   // Default selection: the stack's compose file, else the first text file.
   const compose = d.files.find((f) => COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase()));
   const target = compose || d.files.find((f) => f.is_text);
@@ -399,11 +402,21 @@ function markActiveFileTemp(path) {
   });
 }
 
+let highlightTimer = null;
+
 function renderEditor(text) {
+  clearTimeout(highlightTimer);
   const lang = DOCKRS_HL.langFor(currentFile ? currentFile.path : "");
   // Trailing newline keeps <pre> and <textarea> the same height when the
   // content ends with "\n".
   $("editor-hl").innerHTML = DOCKRS_HL.highlight(text, lang) + "\n";
+}
+
+// Re-highlighting the whole file on every keystroke stutters near the 1 MiB
+// cap, so typing schedules a highlight pass shortly after input stops.
+function scheduleHighlight(text) {
+  clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => renderEditor(text), 150);
 }
 
 function showNotice(msg, kind) {
@@ -503,7 +516,7 @@ function closeFiles() {
   ta.addEventListener("input", () => {
     if (!currentFile) return;
     setDirty(ta.value !== currentFile.content);
-    renderEditor(ta.value);
+    scheduleHighlight(ta.value);
   });
 
   ta.addEventListener("scroll", () => {
