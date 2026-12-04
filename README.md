@@ -65,12 +65,21 @@ cache automatically — service names can't change via
 `.env` (compose doesn't interpolate variable names), and profiles live in
 the compose file itself, so the mtime covers every way the list can change.
 
+Container usage is sampled by a **background collector**, not on request
+paths: a task runs `docker compose stats` for every stack every 2s and
+keeps a 2-minute sliding window of samples per stack, so the status and
+stats endpoints answer from memory (about a millisecond) no matter how
+slow `compose stats` is on the host. A client that opens (or reconnects
+to) the Usage tab immediately sees the recent past instead of a chart
+that fills up over two minutes.
+
 ## UI
 
 - **Overview** — a card grid, one card per stack, with a per-stack state
-  pill, per-service status, and a live **CPU / memory usage row** (from
-  `docker compose stats`, shown while containers are running); **Down**
-  asks for confirmation before removing containers
+  pill, per-service status, and a live **CPU / memory usage row** (the
+  background collector's latest sample, so cards never wait on
+  `docker compose stats`); **Down** asks for confirmation before removing
+  containers
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
   side holds the action buttons, a service strip, **live logs / usage
@@ -78,11 +87,13 @@ the compose file itself, so the mtime covers every way the list can change.
   logs/files split is draggable (double-click the handle to reset it).
   `Esc` (or the "all stacks" link) goes back to the overview
 - **Usage charts** — the logs pane carries a **Usage** tab: per-container
-  **CPU and memory charts** over a sliding 2-minute window, polled every 2s
-  while the tab is open (and paused in hidden tabs). Stats come from
-  `docker compose stats --format json`, which needs compose **v2.21+**;
-  with an older compose the app degrades gracefully — cards and charts just
-  stay empty instead of failing
+  **CPU and memory charts** over a sliding 2-minute window. The server
+  samples `docker compose stats --format json` in the background (every 2s,
+  needs compose **v2.21+**) and keeps the window, so the tab just reads the
+  cached history — it opens full even mid-session, and every client shares
+  one sampling rate instead of each poll spawning compose. With an older
+  compose the app degrades gracefully — cards and charts just stay empty
+  instead of failing
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
@@ -146,7 +157,8 @@ GET  /api/stacks
 POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
-GET  /api/stacks/{name}/stats                       (container CPU/mem usage)
+GET  /api/stacks/{name}/stats                       (cached usage: latest rows
+                                                     + 2-min sample history)
 GET  /api/stacks/{name}/files                        (list, flags binary)
 GET  /api/stacks/{name}/file?path=<rel>              (read; includes mtime_ms)
 PUT  /api/stacks/{name}/file                    (save; body {path, content, mtime_ms?};

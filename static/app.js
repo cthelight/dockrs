@@ -846,19 +846,23 @@ function resumeLogFollow() {
 
 /* ---------- usage charts (detail page) ---------- */
 
-/* The Usage tab polls /api/stacks/{name}/stats while it is open and keeps a
-   sliding window of samples for two hand-rolled canvas charts (CPU percent
-   and memory used per container). No chart library: a few polylines are all
-   we need, and the app stays dependency-free. */
+/* The Usage tab polls /api/stacks/{name}/stats while it is open. The
+   server samples usage in the background and keeps a two-minute sliding
+   window per stack, so every response carries the full history: the
+   charts open full (even mid-session) instead of filling up over two
+   minutes, and all clients watch the same server-side timeline. Two
+   hand-rolled canvas charts (CPU percent and memory used per container)
+   render the samples — no chart library: a few polylines are all we
+   need, and the app stays dependency-free. */
 
 const USAGE_POLL_MS = 2000;     // stats poll interval while the tab is open
-const USAGE_WINDOW_MS = 120000; // sliding window of samples kept/drawn
+const USAGE_WINDOW_MS = 120000; // chart x-axis window — matches the server's history window
 const USAGE_COLORS = ["#4f8cff", "#3ddc84", "#ffb454", "#ff5d5d", "#b57cff", "#4fd2e8", "#ff8ac2", "#a4c05e"];
 
 let detailTab = "logs"; // which pane of the logs/usage pair is showing
 let usageTimer = null;
 let usageStack = null;  // stack the current samples belong to
-let usageSamples = [];  // [{ t, rows: [ContainerStats, ...] }], oldest first
+let usageSamples = [];  // server history: [{ t, rows: [ContainerStats, ...] }], oldest first
 let usageFetching = false;
 const usageColors = new Map(); // container name → chart color
 let usageColorSeq = 0;
@@ -947,10 +951,12 @@ async function pollUsage() {
       drawUsageCharts();
       return;
     }
-    const t = Date.now();
-    usageSamples.push({ t, rows: d.containers });
-    const cutoff = t - USAGE_WINDOW_MS;
-    while (usageSamples.length && usageSamples[0].t < cutoff) usageSamples.shift();
+    // The server owns the sliding window: adopt its history wholesale, so
+    // the charts open full and every poll stays in sync with the server's
+    // clock (no client-side appending or trimming).
+    usageSamples = (Array.isArray(d.history) ? d.history : []).filter(
+      (s) => s && typeof s.t === "number" && Array.isArray(s.rows)
+    );
     renderUsageLegend(d.containers);
     drawUsageCharts();
   } catch (e) {
