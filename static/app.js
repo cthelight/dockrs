@@ -93,6 +93,9 @@ function stackState(s) {
 function renderCard(s) {
   const el = document.createElement("section");
   el.className = "card";
+  // Lets dialog focus management re-find the button that opened a dialog
+  // after polling re-renders the grid.
+  el.dataset.stack = s.name;
   const st = stackState(s);
   const services = s.services.length
     ? s.services.map(renderService).join("")
@@ -231,6 +234,8 @@ function openLogs(name) {
     stack.services.map((sv) => `<option value="${esc(sv.name)}">${esc(sv.name)}</option>`).join("");
   $("logs-body").textContent = "";
   $("logs-overlay").classList.remove("hidden");
+  rememberFocus();
+  focusDialog("logs-overlay");
   startLogStream();
 }
 
@@ -271,10 +276,12 @@ function stopLogStream() {
 }
 
 function closeLogs() {
+  const name = logsStack;
   logsStack = null;
   logsService = null;
   stopLogStream();
   $("logs-overlay").classList.add("hidden");
+  restoreFocus(name, "logs");
 }
 
 // Log lines are queued and flushed once per animation frame: a chatty service
@@ -329,6 +336,8 @@ async function openFiles(name) {
   $("files-title").textContent = name;
   $("files-meta").textContent = "";
   $("files-overlay").classList.remove("hidden");
+  rememberFocus();
+  focusDialog("files-overlay");
   await loadFileList();
 }
 
@@ -521,12 +530,14 @@ async function saveCurrent() {
 
 function closeFiles() {
   if (editing && dirty && !confirm("Discard unsaved changes?")) return;
+  const name = filesStack;
   filesStack = null;
   currentFile = null;
   setEditing(false);
   setDirty(false);
   fileLoadSeq++;
   $("files-overlay").classList.add("hidden");
+  restoreFocus(name, "files");
 }
 
 /* ----- editor wiring ----- */
@@ -581,6 +592,71 @@ function closeFiles() {
   });
 })();
 
+/* ---------- dialog focus management ---------- */
+
+// Focusable elements inside a dialog. Queried on every Tab press so the trap
+// follows the current view/edit mode (hidden elements are filtered below).
+const DIALOG_FOCUSABLE =
+  'button:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
+
+let lastFocus = null; // element that opened the dialog; restored on close
+
+function logsOpen() {
+  return !$("logs-overlay").classList.contains("hidden");
+}
+
+// The topmost open overlay — files sits above logs, matching Escape order.
+function openDialogOverlay() {
+  if (filesOpen()) return $("files-overlay");
+  if (logsOpen()) return $("logs-overlay");
+  return null;
+}
+
+function rememberFocus() {
+  lastFocus = document.activeElement;
+}
+
+// Cards are re-rendered on every poll, so the button that opened a dialog is
+// usually detached by close time; re-find the equivalent button instead.
+function restoreFocus(stack, act) {
+  let target =
+    stack && act
+      ? document.querySelector(
+          `#grid [data-stack="${CSS.escape(stack)}"] [data-act="${act}"]`
+        )
+      : null;
+  if (!target && lastFocus && lastFocus.isConnected) target = lastFocus;
+  lastFocus = null;
+  if (target && !target.disabled) target.focus();
+}
+
+function focusDialog(overlayId) {
+  const panel = $(overlayId).querySelector('[role="dialog"]');
+  if (panel) panel.focus();
+}
+
+// Keep Tab inside the open dialog — aria-modal promises focus never escapes.
+// The editor textarea owns Tab for indentation, so it is never trapped.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const overlay = openDialogOverlay();
+  if (!overlay) return;
+  if (document.activeElement === $("editor-ta")) return;
+  const panel = overlay.querySelector('[role="dialog"]');
+  const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
+    (el) => el.offsetParent !== null // display:none elements can't take focus
+  );
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  const escaped = !panel.contains(active);
+  if (e.shiftKey ? active === first || escaped : active === last || escaped) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+});
+
 /* ---------- wiring ---------- */
 
 $("refresh").addEventListener("click", refresh);
@@ -593,7 +669,7 @@ $("logs-overlay").addEventListener("click", (e) => { if (e.target === e.currentT
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (filesOpen()) closeFiles();
-  else closeLogs();
+  else if (logsOpen()) closeLogs();
 });
 
 refresh();

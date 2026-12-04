@@ -298,6 +298,14 @@ select:hover { color: var(--text); border-color: #33405e; }
   z-index: 50;
 }
 
+/* Dialog panels take programmatic focus when they open — the keyboard and
+   screen-reader entry point into the modal. A ring would just frame the
+   whole panel, so it is suppressed; app.js traps Tab inside the dialog. */
+.logs-panel:focus,
+.files-panel:focus {
+  outline: none;
+}
+
 .logs-panel {
   width: min(960px, calc(100vw - 48px));
   height: min(720px, calc(100vh - 72px));
