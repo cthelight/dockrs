@@ -233,10 +233,32 @@ function renderOverview() {
   // First paint: shimmering placeholders until the first refresh lands.
   if (!loadedOnce) return renderSkeletons();
   const grid = $("grid");
+  // Real cards take over from the skeletons on the first populated paint.
+  const first = grid.firstElementChild;
+  if (first && first.classList.contains("skeleton")) grid.textContent = "";
   const q = searchQuery.trim().toLowerCase();
   const visible = q ? stacks.filter((s) => s.name.toLowerCase().includes(q)) : stacks;
-  grid.innerHTML = "";
-  for (const s of visible) grid.appendChild(renderCard(s));
+
+  // Keyed reconciliation: cards live on across polls and are updated in
+  // place (see updateCard), so an unchanged card costs nothing and a
+  // changed one disturbs only the part that changed — hover, text
+  // selection, and focus survive the poll.
+  const existing = new Map();
+  for (const el of grid.children) existing.set(el.dataset.stack, el);
+  let prev = null;
+  for (const s of visible) {
+    let el = existing.get(s.name);
+    existing.delete(s.name);
+    if (!el) el = createCard(s);
+    updateCard(el, s);
+    if ((prev ? prev.nextSibling : grid.firstChild) !== el) {
+      grid.insertBefore(el, prev ? prev.nextSibling : grid.firstChild);
+    }
+    prev = el;
+  }
+  // Stacks that disappeared (or got filtered out) lose their cards.
+  for (const el of existing.values()) el.remove();
+
   $("empty").classList.toggle("hidden", stacks.length > 0);
   const noMatch = stacks.length > 0 && visible.length === 0;
   $("no-match").classList.toggle("hidden", !noMatch);
@@ -299,48 +321,67 @@ function stackState(s) {
   return { cls: "unknown", label: "unknown" };
 }
 
-function renderCard(s) {
+/* Cards are keyed by stack name and updated in place: each part's markup
+   is only rewritten when it changes, so a poll that changes nothing (the
+   common case) touches no DOM at all, and a poll that changes only the
+   usage row leaves buttons, hover state, and text selection undisturbed.
+   Clicks are delegated on the grid (see wiring), so updates never drop
+   listeners either. */
+const cardSigs = new WeakMap(); // card element → the last markup of each part
+
+function createCard(s) {
   const el = document.createElement("section");
   el.className = "card";
-  // Lets dialog focus management re-find the button that opened a dialog
-  // after polling re-renders the grid.
+  // Reconciliation key, and what restoreFocus searches through to find
+  // the card's action button after a dialog closes.
   el.dataset.stack = s.name;
-  const st = stackState(s);
-  el.classList.add(`state-${st.cls}`);
-  const services = s.services.length
-    ? s.services.map(renderService).join("")
-    : '<li class="svc"><span class="svc-name dim">no services discovered</span></li>';
-
   el.innerHTML = `
-    <div class="card-head">
-      <a class="stack-name" href="${stackHref(s.name)}" title="${esc(s.name)}">${esc(s.name)}</a>
-      <span class="pill pill-${st.cls}">${st.label}</span>
-    </div>
-    ${renderCardStats(s)}
-    <ul class="services">${services}</ul>
-    <div class="card-actions">
-      ${actionBtn(s, "start")}
-      ${actionBtn(s, "stop")}
-      ${actionBtn(s, "restart")}
-      ${actionBtn(s, "update")}
-      ${actionBtn(s, "logs")}
-      ${actionBtn(s, "files")}
-      ${actionBtn(s, "down")}
-    </div>`;
-
-  el.querySelectorAll("[data-act]").forEach((b) =>
-    b.addEventListener("click", () => onAction(s.name, b.dataset.act))
-  );
-  // The whole card opens the detail page — except clicks on its buttons or
-  // the name link (which navigate themselves), and while text is selected
-  // (copying a service name shouldn't trigger navigation).
-  el.addEventListener("click", (e) => {
-    if (e.target.closest("button, a")) return;
-    const sel = window.getSelection ? String(window.getSelection()) : "";
-    if (sel) return;
-    navigateStack(s.name);
-  });
+    <div class="card-head"></div>
+    <div class="card-stats hidden"></div>
+    <ul class="services"></ul>
+    <div class="card-actions"></div>`;
   return el;
+}
+
+function updateCard(el, s) {
+  const st = stackState(s);
+  const parts = {
+    cls: `state-${st.cls}`,
+    head:
+      `<a class="stack-name" href="${stackHref(s.name)}" title="${esc(s.name)}">${esc(s.name)}</a>` +
+      `<span class="pill pill-${st.cls}">${st.label}</span>`,
+    stats: renderCardStats(s),
+    services: s.services.length
+      ? s.services.map(renderService).join("")
+      : '<li class="svc"><span class="svc-name dim">no services discovered</span></li>',
+    actions: ["start", "stop", "restart", "update", "logs", "files", "down"]
+      .map((a) => actionBtn(s, a))
+      .join(""),
+  };
+  const prev = cardSigs.get(el);
+  if (prev) {
+    let changed = false;
+    for (const k in parts) {
+      if (prev[k] !== parts[k]) { changed = true; break; }
+    }
+    if (!changed) return; // nothing moved: keep the card exactly as it is
+  }
+  cardSigs.set(el, parts);
+  if (!prev || prev.cls !== parts.cls) {
+    el.classList.remove("state-running", "state-partial", "state-stopped", "state-unknown");
+    el.classList.add(parts.cls);
+  }
+  const head = el.querySelector(".card-head");
+  if (!prev || prev.head !== parts.head) head.innerHTML = parts.head;
+  const stats = el.querySelector(".card-stats");
+  if (!prev || prev.stats !== parts.stats) {
+    stats.innerHTML = parts.stats;
+    stats.classList.toggle("hidden", !parts.stats);
+  }
+  const services = el.querySelector(".services");
+  if (!prev || prev.services !== parts.services) services.innerHTML = parts.services;
+  const actions = el.querySelector(".card-actions");
+  if (!prev || prev.actions !== parts.actions) actions.innerHTML = parts.actions;
 }
 
 /* Overview-card usage row: CPU and memory totals across the stack's
@@ -439,10 +480,15 @@ function renderDetailService(sv) {
   return `<span class="svc-chip" title="${inner.title}">${inner.html}</span>`;
 }
 
+let detailServicesSig = null; // last markup of the detail service chips
+
 function renderDetailServices(s) {
-  $("detail-services").innerHTML = s.services.length
+  const html = s.services.length
     ? s.services.map(renderDetailService).join("")
     : '<span class="svc-none">no services discovered</span>';
+  if (detailServicesSig === html) return;
+  detailServicesSig = html;
+  $("detail-services").innerHTML = html;
 }
 
 /* Rebuild the log service picker only when the service list actually
@@ -468,39 +514,39 @@ function syncLogsServiceOptions(s) {
   }
 }
 
-/* The detail page's left sidebar: status dot + name per stack. */
+/* The detail page's left sidebar: status dot + name per stack. The list is
+   rebuilt only when its markup actually changes; clicks are delegated on
+   the container (see wiring), so the rebuild never drops listeners. */
+let sidebarSig = null;
+
 function renderSidebar() {
   const list = $("stack-list");
   const q = searchQuery.trim().toLowerCase();
   const visible = q ? stacks.filter((s) => s.name.toLowerCase().includes(q)) : stacks;
-  list.innerHTML = "";
+  let html;
   if (!visible.length) {
-    const note = document.createElement("div");
-    note.className = "side-note";
-    note.textContent = !loadedOnce
-      ? "loading…"
-      : stacks.length
-        ? "no matching stacks"
-        : "no stacks yet";
-    list.appendChild(note);
-    return;
+    html = `<div class="side-note">${
+      !loadedOnce ? "loading…" : stacks.length ? "no matching stacks" : "no stacks yet"
+    }</div>`;
+  } else {
+    html = visible
+      .map((s) => {
+        const st = stackState(s);
+        const active = s.name === route.stack ? " active" : "";
+        return (
+          `<button class="stack-item${active}" data-stack="${esc(s.name)}" title="${esc(s.name)}">` +
+          `<span class="sdot sdot-${st.cls}"></span><span class="sname">${esc(s.name)}</span></button>`
+        );
+      })
+      .join("");
   }
-  for (const s of visible) {
-    const st = stackState(s);
-    const item = document.createElement("button");
-    item.className = "stack-item" + (s.name === route.stack ? " active" : "");
-    item.title = s.name;
-    item.innerHTML = `<span class="sdot sdot-${st.cls}"></span><span class="sname">${esc(s.name)}</span>`;
-    item.addEventListener("click", () => {
-      if (s.name === route.stack) return;
-      if (!confirmLeaveDetail()) return;
-      navigateStack(s.name);
-    });
-    list.appendChild(item);
-  }
+  if (sidebarSig === html) return;
+  sidebarSig = html;
+  list.innerHTML = html;
 }
 
 const DETAIL_ACTIONS = ["start", "stop", "restart", "update", "down"];
+let actionsSig = null; // last markup of the detail action buttons
 
 function renderDetail() {
   renderSidebar();
@@ -518,13 +564,17 @@ function renderDetail() {
     pill.className = `pill pill-${st.cls}`;
     pill.textContent = st.label;
     const actions = $("detail-actions");
-    actions.innerHTML = DETAIL_ACTIONS.map((a) => actionBtn(s, a)).join("");
-    // Lets confirm-dialog focus management re-find the button after polling
-    // re-renders the actions.
+    // What restoreFocus searches through to find the detail button.
     actions.dataset.stack = s.name;
-    actions.querySelectorAll("[data-act]").forEach((b) =>
-      b.addEventListener("click", () => onAction(s.name, b.dataset.act))
-    );
+    // Rewritten only when the buttons' markup changes (state, busy
+    // spinner). Clicks are delegated on the container and the handler
+    // reads route.stack, so the buttons never need rebuilding to follow
+    // the current stack.
+    const actionsHtml = DETAIL_ACTIONS.map((a) => actionBtn(s, a)).join("");
+    if (actionsSig !== actionsHtml) {
+      actionsSig = actionsHtml;
+      actions.innerHTML = actionsHtml;
+    }
     renderDetailServices(s);
     syncLogsServiceOptions(s);
     // The stream may have been waiting for this stack to show up in polls.
@@ -1504,9 +1554,10 @@ function rememberFocus() {
   lastFocus = document.activeElement;
 }
 
-// Cards and detail actions are re-rendered on every poll, so the button that
-// opened a dialog is usually detached by close time; re-find the equivalent
-// visible button instead (grid button in overview, detail button in detail).
+// The button that opened a dialog may have been replaced since (an update
+// rewrites the part it lives in when its markup changes); re-find the
+// equivalent visible button instead (grid button in overview, detail button
+// in detail).
 function restoreFocus(stack, act) {
   let target = null;
   if (stack && act) {
@@ -1662,6 +1713,43 @@ function setPaneSplit(frac, persist) {
 
 $("refresh").addEventListener("click", refresh);
 $("banner-retry").addEventListener("click", refresh);
+
+/* Click delegation for the polled regions (cards, sidebar, detail actions):
+   their markup is rewritten in place only when it changes, and listeners
+   attached here survive every rewrite — nothing to re-attach, and a click
+   that lands mid-update can't be lost. */
+$("grid").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act]");
+  if (btn) {
+    const card = btn.closest(".card");
+    if (card && card.dataset.stack) onAction(card.dataset.stack, btn.dataset.act);
+    return;
+  }
+  // The whole card opens the detail page — except clicks on its buttons or
+  // the name link (which navigate themselves), and while text is selected
+  // (copying a service name shouldn't trigger navigation). Skeleton cards
+  // have no stack yet.
+  if (e.target.closest("button, a")) return;
+  const card = e.target.closest(".card");
+  if (!card || !card.dataset.stack) return;
+  const sel = window.getSelection ? String(window.getSelection()) : "";
+  if (sel) return;
+  navigateStack(card.dataset.stack);
+});
+
+$("stack-list").addEventListener("click", (e) => {
+  const item = e.target.closest(".stack-item");
+  if (!item) return;
+  const name = item.dataset.stack;
+  if (name === route.stack) return;
+  if (!confirmLeaveDetail()) return;
+  navigateStack(name);
+});
+
+$("detail-actions").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act]");
+  if (btn) onAction(route.stack, btn.dataset.act);
+});
 $("theme-toggle").addEventListener("click", () => {
   applyTheme(currentTheme() === "light" ? "dark" : "light", true);
   redrawUsage(); // charts read their colors from CSS variables
