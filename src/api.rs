@@ -5,12 +5,74 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::Json;
+use axum::Router;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::files::{self, FileRead};
 use crate::stacks;
+
+const INDEX_HTML: &str = include_str!("../static/index.html");
+const STYLE_CSS: &str = include_str!("../static/style.css");
+const APP_JS: &str = include_str!("../static/app.js");
+const HIGHLIGHT_JS: &str = include_str!("../static/highlight.js");
+
+/// Builds the full HTTP router, including the embedded static assets.
+pub fn router(state: Arc<AppState>) -> Router {
+    let index_html = INDEX_HTML;
+    let style_css = STYLE_CSS;
+    let app_js = APP_JS;
+    let highlight_js = HIGHLIGHT_JS;
+    Router::new()
+        .route(
+            "/",
+            get(move || async move {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    index_html.to_string(),
+                )
+            }),
+        )
+        .route(
+            "/style.css",
+            get(move || async move {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    style_css.to_string(),
+                )
+            }),
+        )
+        .route(
+            "/app.js",
+            get(move || async move {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    app_js.to_string(),
+                )
+            }),
+        )
+        .route(
+            "/highlight.js",
+            get(move || async move {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    highlight_js.to_string(),
+                )
+            }),
+        )
+        .route("/api/health", get(health))
+        .route("/api/stacks", get(list_stacks))
+        .route("/api/stacks/{name}/files", get(list_files))
+        .route(
+            "/api/stacks/{name}/file",
+            get(get_file).put(put_file),
+        )
+        .route("/api/stacks/{name}/logs", get(stack_logs_live))
+        .route("/api/stacks/{name}/{action}", post(stack_action))
+        .with_state(state)
+}
 
 pub struct AppState {
     pub stacks_dir: PathBuf,

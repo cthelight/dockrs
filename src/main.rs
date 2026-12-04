@@ -6,8 +6,6 @@ mod stacks;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::routing::{get, post};
-use axum::Router;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -51,59 +49,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let state = Arc::new(api::AppState::new(stacks_dir.clone(), compose));
-
-    let index_html = include_str!("../static/index.html");
-    let style_css = include_str!("../static/style.css");
-    let app_js = include_str!("../static/app.js");
-    let highlight_js = include_str!("../static/highlight.js");
-
-    let app = Router::new()
-        .route(
-            "/",
-            get(move || async move {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    index_html.to_string(),
-                )
-            }),
-        )
-        .route(
-            "/style.css",
-            get(move || async move {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    style_css.to_string(),
-                )
-            }),
-        )
-        .route(
-            "/app.js",
-            get(move || async move {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    app_js.to_string(),
-                )
-            }),
-        )
-        .route(
-            "/highlight.js",
-            get(move || async move {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    highlight_js.to_string(),
-                )
-            }),
-        )
-        .route("/api/health", get(api::health))
-        .route("/api/stacks", get(api::list_stacks))
-        .route("/api/stacks/{name}/files", get(api::list_files))
-        .route(
-            "/api/stacks/{name}/file",
-            get(api::get_file).put(api::put_file),
-        )
-        .route("/api/stacks/{name}/logs", get(api::stack_logs_live))
-        .route("/api/stacks/{name}/{action}", post(api::stack_action))
-        .with_state(state);
+    let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     tracing::info!("listening on http://{host}:{port}");
