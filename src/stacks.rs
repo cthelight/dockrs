@@ -268,6 +268,31 @@ impl Action {
             Self::Start => cmd.run(stack, &up_args, Duration::from_secs(180)).await,
             Self::Stop => cmd.run(stack, &["stop".to_string()], Duration::from_secs(180)).await,
             Self::Restart => {
+                // `docker compose restart` exits 0 having done nothing when
+                // the project has zero containers (never started), so the
+                // exit-code fallback below would never fire for such stacks.
+                // Probe for containers first (`ps -q --all` prints nothing
+                // and exits 0 when there are none); none → bring it up.
+                let probe = cmd
+                    .run(
+                        stack,
+                        &["ps".to_string(), "-q".to_string(), "--all".to_string()],
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                if probe.ok && probe.output.trim().is_empty() {
+                    let up = cmd.run(stack, &up_args, Duration::from_secs(180)).await?;
+                    return Ok(CommandOutput {
+                        ok: up.ok,
+                        code: up.code,
+                        output: format!(
+                            "restart:\n(no containers yet — nothing to restart)\n\n--- up -d ---\n{}",
+                            up.output
+                        ),
+                    });
+                }
+                // Containers exist (or the probe failed — let `restart`
+                // report whatever is actually wrong).
                 let r = cmd
                     .run(stack, &["restart".to_string()], Duration::from_secs(180))
                     .await?;

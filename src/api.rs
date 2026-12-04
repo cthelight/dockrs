@@ -698,10 +698,11 @@ mod tests {
     /// Writes a fake `docker compose` shell script: logs every invocation to
     /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
     /// dispatch sees the bare subcommand, then answers the subcommands
-    /// dockrs uses. The log path is baked into the script because edition
-    /// 2024 makes `env::set_var` unsafe and the script runs in its own
-    /// process anyway.
-    fn write_fake_compose(base: &Path, log_path: &Path) -> PathBuf {
+    /// dockrs uses. `ps -q --all` (the restart probe) prints container IDs
+    /// only while the `qfile` marker exists. The paths are baked into the
+    /// script because edition 2024 makes `env::set_var` unsafe and the
+    /// script runs in its own process anyway.
+    fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let script = bin_dir.join("fake-compose");
@@ -723,12 +724,22 @@ set -- $args
 case "${{1:-}}" in
   version) echo "Docker Compose version v9.9.9-fake" ;;
   config) printf 'web\ndb\n' ;;
-  ps) echo '[{{"Service":"web","State":"running"}},{{"Service":"db","State":"exited"}}]' ;;
+  ps)
+    if [ "${{2:-}}" = "-q" ]; then
+      # Restart probe: container IDs, but only if the marker file exists.
+      if [ -f '{qfile}' ]; then
+        printf 'fakectr1\nfakectr2\n'
+      fi
+    else
+      echo '[{{"Service":"web","State":"running"}},{{"Service":"db","State":"exited"}}]'
+    fi
+    ;;
   up|stop|restart|pull|down) echo "ok" ;;
   *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
 esac
 "#,
-                log = log_path.display()
+                log = log_path.display(),
+                qfile = qfile.display()
             ),
         )
         .unwrap();
@@ -744,6 +755,9 @@ esac
         router: Router,
         stack_dir: PathBuf,
         log_path: PathBuf,
+        /// Marker file the fake's `ps -q --all` probe checks to decide
+        /// whether the stack has containers.
+        qfile: PathBuf,
         _tmp: TempDir,
     }
 
@@ -757,7 +771,8 @@ esac
             std::fs::write(stack_dir.join("compose.yml"), compose_content).unwrap();
 
             let log_path = tmp.path().join("invocations.log");
-            let fake = write_fake_compose(tmp.path(), &log_path);
+            let qfile = tmp.path().join("has-containers");
+            let fake = write_fake_compose(tmp.path(), &log_path, &qfile);
 
             let cmd = stacks::ComposeCmd::new(
                 fake.to_str().unwrap(),
@@ -769,6 +784,7 @@ esac
                 router: router(Arc::clone(&state)),
                 stack_dir,
                 log_path,
+                qfile,
                 _tmp: tmp,
             }
         }
@@ -789,6 +805,52 @@ esac
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default()
         }
+
+        /// Creates the marker file that makes the fake's `ps -q --all`
+        /// probe report containers, as if the stack had been started.
+        fn mark_has_containers(&self) {
+            std::fs::write(&self.qfile, "1").unwrap();
+        }
+    }
+
+    /// Polls `GET /api/jobs/{id}` until the job reaches a terminal state.
+    /// The fake compose is instant, so the iteration bound only guards
+    /// against a regression that never completes. Returns the final job
+    /// JSON and its status; callers assert on the status.
+    async fn wait_for_job(h: &Harness, id: u64) -> (String, Value) {
+        let mut final_job = Value::Null;
+        let mut status_value = String::new();
+        for _ in 0..200 {
+            let uri = format!("/api/jobs/{id}");
+            let (status, _, body) = h.send(request(Method::GET, &uri, "", &[])).await;
+            assert_eq!(status, StatusCode::OK);
+            final_job = serde_json::from_slice(&body).unwrap();
+            status_value = final_job["status"].as_str().unwrap().to_string();
+            if status_value == "ok" || status_value == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        (status_value, final_job)
+    }
+
+    /// POSTs a stack action and waits for its job to finish OK; returns the
+    /// finished job JSON.
+    async fn run_action_ok(h: &Harness, action: &str) -> Value {
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                &format!("/api/stacks/faketest/{action}"),
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+        final_job
     }
 
     fn request(method: Method, uri: &str, body: &str, extra_headers: &[(&str, &str)]) -> Request<Body> {
@@ -889,21 +951,8 @@ esac
         assert_eq!(job["status"], "queued");
         let id = job["id"].as_u64().unwrap();
 
-        // Poll until the background task finishes (the fake is instant; the
-        // bound only guards against a regression that never completes).
-        let mut status_value = String::new();
-        let mut final_job = Value::Null;
-        for _ in 0..200 {
-            let uri = format!("/api/jobs/{id}");
-            let (status, _, body) = h.send(request(Method::GET, &uri, "", &[])).await;
-            assert_eq!(status, StatusCode::OK);
-            final_job = serde_json::from_slice(&body).unwrap();
-            status_value = final_job["status"].as_str().unwrap().to_string();
-            if status_value == "ok" || status_value == "failed" {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        // Poll until the background task finishes.
+        let (status_value, final_job) = wait_for_job(&h, id).await;
         assert_eq!(status_value, "ok", "job never finished: {final_job}");
         assert!(final_job["finished_ms"].as_u64().is_some());
         assert_eq!(final_job["output"], "ok");
@@ -926,6 +975,57 @@ esac
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert!(v["output"].as_str().unwrap().contains("unknown action"));
+    }
+
+    /// `docker compose restart` exits 0 doing nothing when the project has
+    /// no containers at all, so restart must probe first and `up -d` a
+    /// stack that has never been started.
+    #[tokio::test]
+    async fn restart_starts_a_stack_that_has_never_been_up() {
+        let h = Harness::new();
+        // No marker file: the fake's `ps -q --all` probe prints nothing.
+        let job = run_action_ok(&h, "restart").await;
+        let output = job["output"].as_str().unwrap();
+        assert!(
+            output.contains("nothing to restart"),
+            "unexpected output: {output}"
+        );
+        assert!(output.contains("up -d"), "unexpected output: {output}");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("ps -q --all")),
+            "expected a container probe, got {invocations:?}"
+        );
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.contains("up -d --remove-orphans")),
+            "expected a fallback `up -d`, got {invocations:?}"
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains(" restart")),
+            "restart must not run for a stack with no containers: {invocations:?}"
+        );
+    }
+
+    /// A stack that has containers takes the plain `restart` path.
+    #[tokio::test]
+    async fn restart_restarts_a_stack_with_containers() {
+        let h = Harness::new();
+        h.mark_has_containers();
+        let job = run_action_ok(&h, "restart").await;
+        assert_eq!(job["output"].as_str().unwrap(), "ok");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.contains(" restart")),
+            "expected a `restart` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains("up -d")),
+            "a stack with containers must not be brought up again: {invocations:?}"
+        );
     }
 
     #[tokio::test]
