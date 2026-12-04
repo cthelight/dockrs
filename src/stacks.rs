@@ -22,7 +22,9 @@ pub const COMPOSE_FILENAMES: &[&str] = &[
 /// A compose stack discovered on disk.
 #[derive(Debug, Clone)]
 pub struct Stack {
-    /// Stack (compose project) name: directory name, or file stem for top-level files.
+    /// Compose project name, normalized the way `docker compose` derives
+    /// default project names (lowercased, invalid characters dropped).
+    /// Derived from the directory name, or the file stem for top-level files.
     pub name: String,
     /// Working directory; relative paths in the compose file resolve against this.
     pub dir: PathBuf,
@@ -30,15 +32,42 @@ pub struct Stack {
     pub files: Vec<String>,
 }
 
+/// Normalizes a name for use as a compose project name (`--project-name`),
+/// mirroring how compose normalizes directory-derived names: lowercase,
+/// drop everything outside `[a-z0-9_-]`, strip leading separators so the
+/// name starts alphanumeric. Verified against the real thing:
+/// `My Stack!` → `mystack`, `!-foo` → `foo`, `_bar` → `bar`,
+/// `9lives` → `9lives`. An explicit `--project-name` that violates these
+/// rules is rejected by compose, so stacks with punctuation/uppercase in
+/// their directory names would otherwise be uncontrollable.
+fn normalize_project_name(raw: &str) -> String {
+    let lowered: String = raw.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let kept: String = lowered
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    // Compose requires the first character to be alphanumeric.
+    let start = kept.find(|c: char| c.is_ascii_alphanumeric()).unwrap_or(kept.len());
+    let name = &kept[start..];
+    if name.is_empty() {
+        return "stack".to_string(); // nothing usable left
+    }
+    name.to_string()
+}
+
 /// Scans `stacks_dir` for stacks: subdirectories containing a compose file,
-/// plus top-level `*.yml|yaml` files. Directories win name collisions.
+/// plus top-level `*.yml|yaml` files. Names are normalized to valid compose
+/// project names; stacks that normalize to the same name would control the
+/// same compose project, so only one is kept — directories win over loose
+/// files, and among directories the lexicographically first path wins
+/// (keeping discovery deterministic).
 pub fn discover(stacks_dir: &Path) -> Vec<Stack> {
     let entries = match std::fs::read_dir(stacks_dir) {
         Ok(e) => e,
         Err(_) => return Vec::new(),
     };
 
-    let mut stacks: Vec<Stack> = Vec::new();
+    let mut dirs: Vec<Stack> = Vec::new();
     let mut loose: Vec<Stack> = Vec::new();
 
     for entry in entries.flatten() {
@@ -57,8 +86,8 @@ pub fn discover(stacks_dir: &Path) -> Vec<Stack> {
             if files.is_empty() {
                 continue;
             }
-            stacks.push(Stack {
-                name: file_name,
+            dirs.push(Stack {
+                name: normalize_project_name(&file_name),
                 dir: path,
                 files,
             });
@@ -71,21 +100,25 @@ pub fn discover(stacks_dir: &Path) -> Vec<Stack> {
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
-            let name = rel
+            let stem = rel
                 .split_once('.')
                 .map(|(s, _)| s.to_string())
                 .unwrap_or(rel.clone());
             loose.push(Stack {
-                name,
+                name: normalize_project_name(&stem),
                 dir: stacks_dir.to_path_buf(),
                 files: vec![rel],
             });
         }
     }
 
-    let mut taken: BTreeMap<String, ()> = stacks.iter().map(|s| (s.name.clone(), ())).collect();
-    for s in loose {
-        if taken.insert(s.name.clone(), ()).is_none() {
+    // One stack per normalized project name; directories first so they win
+    // collisions, sorted by path so the winner is deterministic.
+    dirs.sort_by(|a, b| a.dir.cmp(&b.dir));
+    let mut taken = std::collections::BTreeSet::new();
+    let mut stacks: Vec<Stack> = Vec::new();
+    for s in dirs.into_iter().chain(loose) {
+        if taken.insert(s.name.clone()) {
             stacks.push(s);
         }
     }
@@ -577,6 +610,46 @@ fn encode_lines(lines: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_project_name_matches_compose() {
+        // Cases verified against `docker compose config` on this host.
+        assert_eq!(normalize_project_name("example"), "example");
+        assert_eq!(normalize_project_name("My Stack!"), "mystack");
+        assert_eq!(normalize_project_name("!-foo"), "foo");
+        assert_eq!(normalize_project_name("_bar"), "bar");
+        assert_eq!(normalize_project_name("9lives"), "9lives");
+        assert_eq!(normalize_project_name("my_app-2"), "my_app-2");
+        // Non-ASCII is dropped, like compose.
+        assert_eq!(normalize_project_name("Ünicode"), "nicode");
+        // Nothing usable left → deterministic fallback.
+        assert_eq!(normalize_project_name("!!!"), "stack");
+        assert_eq!(normalize_project_name(""), "stack");
+    }
+
+    #[test]
+    fn discover_normalizes_and_dedupes_names() {
+        let dir = std::env::temp_dir().join(format!("dockrs-discover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Directory with characters compose would reject in --project-name.
+        std::fs::create_dir_all(dir.join("My Stack")).unwrap();
+        std::fs::write(dir.join("My Stack/compose.yml"), "services: {}\n").unwrap();
+        // Collides with the directory after normalization; dir must win.
+        std::fs::write(dir.join("mystack.yml"), "services: {}\n").unwrap();
+        // Normal loose stack.
+        std::fs::create_dir_all(dir.join("api")).unwrap();
+        std::fs::write(dir.join("api/compose.yml"), "services: {}\n").unwrap();
+
+        let stacks = discover(&dir);
+        let names: Vec<&str> = stacks.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["api", "mystack"]);
+        // The directory won the collision.
+        let m = stacks.iter().find(|s| s.name == "mystack").unwrap();
+        assert!(m.dir.ends_with("My Stack"), "got {:?}", m.dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_ps_array() {

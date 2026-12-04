@@ -40,10 +40,13 @@ The scanner looks in `DOCKRS_STACKS_DIR` for:
   `docker-compose.yml`, or `docker-compose.yaml` — stack name = directory name
 - top-level `stacks/<name>.yml` / `.yaml` files — stack name = file stem
 
-`.env` files in a stack directory are picked up by compose as usual.
-Stacks are re-scanned on every request, so dropping in a new directory works
-with no restart. A stack is always run with an explicit `--project-name`, so
-multiple compose files never collide.
+Stack names are normalized to valid compose project names the same way
+compose normalizes directory-derived ones (lowercased, punctuation dropped:
+`My Stack` → `mystack`), and stacks that normalize identically are deduped
+(directories win). `.env` files in a stack directory are picked up by
+compose as usual. Stacks are re-scanned on every request, so dropping in a
+new directory works with no restart. A stack is always run with an explicit
+`--project-name`, so multiple compose files never collide.
 
 ## Actions
 
