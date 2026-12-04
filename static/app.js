@@ -131,7 +131,7 @@ function enterDetail(name) {
   logLines = [];
   logQueue = [];
   logPendingNew = 0;
-  $("logs-body").textContent = "";
+  clearLogsDom();
   updateLogsCount();
   updateJumpBtn();
   resetEditor();
@@ -748,7 +748,7 @@ function startLogStream() {
   logLines = [];
   logFollow = true;
   logPendingNew = 0;
-  $("logs-body").textContent = "";
+  clearLogsDom();
   updateLogsCount();
   updateJumpBtn();
   const params = new URLSearchParams({ tail: $("logs-tail").value });
@@ -763,7 +763,7 @@ function startLogStream() {
     if (opened) {
       logLines = [];
       logPendingNew = 0;
-      $("logs-body").textContent = "";
+      clearLogsDom();
       updateLogsCount();
     }
     opened = true;
@@ -820,6 +820,33 @@ function stopLogStream() {
 let logQueue = [];
 let logFlushPending = false;
 
+/* The log body is one persistent Text node. New lines are appended with
+   appendData — O(new lines) — instead of `textContent +=`, which re-reads
+   and rewrites the whole body on every flush. The DOM copy is bounded like
+   the line buffer: once it grows past the cap plus a headroom, it is
+   rebuilt from the (trimmed) buffer, so a long session's DOM stays small
+   instead of growing forever. */
+let logDomText = null; // the Text node inside #logs-body
+let logDomLines = 0;   // lines currently in the DOM
+
+/* The log body element, with the persistent Text node (re)armed. */
+function logsBody() {
+  const body = $("logs-body");
+  if (!logDomText || !logDomText.isConnected) {
+    body.textContent = "";
+    logDomText = document.createTextNode("");
+    body.appendChild(logDomText);
+    logDomLines = 0;
+  }
+  return body;
+}
+
+function clearLogsDom() {
+  $("logs-body").textContent = "";
+  logDomText = null;
+  logDomLines = 0;
+}
+
 function appendLog(line) {
   logQueue.push(line);
   if (logFlushPending) return;
@@ -838,10 +865,15 @@ function flushLogs() {
   }
   const visible = lines.filter(matchesLogFilter);
   if (visible.length) {
-    const body = $("logs-body");
+    const body = logsBody();
     if (logFollow) {
-      body.textContent += visible.join("\n") + "\n";
-      body.scrollTop = body.scrollHeight;
+      logDomText.appendData(visible.join("\n") + "\n");
+      logDomLines += visible.length;
+      if (logDomLines > MAX_LOG_LINES + 500) {
+        rerenderLogs(); // bound the DOM: rebuild from the trimmed buffer
+      } else {
+        body.scrollTop = body.scrollHeight;
+      }
     } else {
       // Paused: keep the DOM untouched so the reading position never jumps;
       // the jump button offers the accumulated count instead.
@@ -861,11 +893,13 @@ function matchesLogFilter(line) {
 }
 
 /* Rebuild the visible text from the line buffer (filter change, or resuming
-   the follow after a pause buffered new lines out of sight). */
+   the follow after a pause buffered new lines out of sight). Also the trim
+   path: rebuilding from the capped buffer keeps the DOM bounded. */
 function rerenderLogs() {
   const visible = logLines.filter(matchesLogFilter);
-  const body = $("logs-body");
-  body.textContent = visible.length ? visible.join("\n") + "\n" : "";
+  const body = logsBody();
+  logDomText.data = visible.length ? visible.join("\n") + "\n" : "";
+  logDomLines = visible.length;
   if (logFollow) body.scrollTop = body.scrollHeight;
   updateLogsCount();
 }
@@ -1785,7 +1819,7 @@ $("logs-clear").addEventListener("click", () => {
   logLines = [];
   logQueue = [];
   logPendingNew = 0;
-  $("logs-body").textContent = "";
+  clearLogsDom();
   updateLogsCount();
   updateJumpBtn();
 });
