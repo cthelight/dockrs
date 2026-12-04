@@ -298,7 +298,7 @@ function flushLogs() {
 const COMPOSE_NAMES = new Set(["compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"]);
 
 let filesStack = null;
-let currentFile = null; // { path, isText, size, content }
+let currentFile = null; // { path, isText, size, mtimeMs, content }
 let editing = false;
 let dirty = false;
 let fileLoadSeq = 0; // guards against out-of-order responses
@@ -392,7 +392,7 @@ async function selectFile(path) {
     showNotice(`“${path}” does not look like a text file — nothing to preview or edit.`, "binary");
     return;
   }
-  currentFile = { path, isText: true, size: d.size, content: d.content };
+  currentFile = { path, isText: true, size: d.size, mtimeMs: d.mtime_ms, content: d.content };
   $("files-meta").textContent = fmtSize(d.size);
   $("files-edit").disabled = false;
   hideNotice();
@@ -479,18 +479,28 @@ async function saveCurrent() {
     const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/file`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: currentFile.path, content }),
+      // Send the mtime we loaded the file with: if it changed on disk since,
+      // the server rejects the save instead of clobbering someone else's edit.
+      body: JSON.stringify({ path: currentFile.path, content, mtime_ms: currentFile.mtimeMs }),
     });
     const d = r.data || {};
     if (r.status < 300 && d.ok) {
       toast(`Saved “${currentFile.path}”`, "ok");
       currentFile.content = content;
       currentFile.size = d.size || content.length;
+      currentFile.mtimeMs = d.mtime_ms; // new baseline for the next save
       setDirty(false);
       setEditing(false);
       renderEditor(content);
       $("files-meta").textContent = fmtSize(currentFile.size);
       loadFileList(); // refresh sizes in the sidebar
+    } else if (d.code === "mtime_conflict") {
+      // Keep the edits in the textarea; the user decides what to do.
+      toast(
+        `“${currentFile.path}” changed on disk`,
+        "error",
+        "Reload the file to see the new version (your edits are still in the editor)."
+      );
     } else {
       toast(`Save failed`, "error", d.error || `HTTP ${r.status}`);
     }

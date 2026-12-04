@@ -77,10 +77,13 @@ The **Files** button opens a browser for everything in the stack's directory:
 - files that don't look like text (NUL bytes / invalid UTF-8) are flagged
   `binary`, can't be previewed, and **cannot be overwritten** by the editor
 - saves are atomic (temp file + rename) and preserve file permissions
+- saves use **optimistic locking**: the editor sends the file's mtime with
+  the save, and the server rejects (409) a save whose mtime no longer
+  matches — so an edit made elsewhere on disk is never silently clobbered
 - paths are sandboxed to the stack directory: `..`, absolute paths, and
   symlinks escaping the directory are rejected
-- files are capped at 1 MiB for editing; recursive listing is capped at
-  depth 6 / 500 entries
+- files are capped at 1 MiB for editing (request bodies at 4 MiB); recursive
+  listing is capped at depth 6 / 500 entries
 
 ## API
 
@@ -91,8 +94,9 @@ POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
 GET  /api/stacks/{name}/files                        (list, flags binary)
-GET  /api/stacks/{name}/file?path=<rel>              (read for editor)
-PUT  /api/stacks/{name}/file                         (save; body {path, content})
+GET  /api/stacks/{name}/file?path=<rel>              (read; includes mtime_ms)
+PUT  /api/stacks/{name}/file                    (save; body {path, content, mtime_ms?};
+                                                 409 code=mtime_conflict if stale)
 ```
 
 ## Security

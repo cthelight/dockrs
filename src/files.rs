@@ -40,6 +40,10 @@ pub struct BadRequest(pub String);
 #[derive(Debug)]
 pub struct Conflict(pub String);
 
+/// The file changed on disk since the client loaded it. → 409
+#[derive(Debug)]
+pub struct MtimeConflict(pub String);
+
 impl std::fmt::Display for FileNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -61,6 +65,24 @@ impl std::fmt::Display for Conflict {
 }
 impl std::error::Error for Conflict {}
 
+impl std::fmt::Display for MtimeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for MtimeConflict {}
+
+/// File mtime in milliseconds since the UNIX epoch (0 if unavailable).
+/// Milliseconds, not nanoseconds, so the value survives a JSON round-trip
+/// through JavaScript without losing precision.
+fn mtime_ms(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Serialize)]
 pub struct FileEntry {
     /// Slash-separated path relative to the stack directory.
@@ -72,7 +94,9 @@ pub struct FileEntry {
 /// Result of reading a file for the editor.
 #[derive(Debug)]
 pub enum FileRead {
-    Text { content: String, size: u64 },
+    /// `mtime_ms` is the file's modification time, so the client can send it
+    /// back on save for optimistic locking.
+    Text { content: String, size: u64, mtime_ms: u64 },
     /// Exists but does not look like text (NUL bytes / invalid UTF-8).
     Binary { size: u64 },
     TooLarge { size: u64 },
@@ -210,6 +234,7 @@ pub fn read_file(stack_dir: &Path, rel_path_str: &str) -> Result<FileRead> {
         Ok(content) if !content.contains('\0') => Ok(FileRead::Text {
             content,
             size: meta.len(),
+            mtime_ms: mtime_ms(&meta),
         }),
         _ => Ok(FileRead::Binary { size: meta.len() }),
     }
@@ -217,7 +242,17 @@ pub fn read_file(stack_dir: &Path, rel_path_str: &str) -> Result<FileRead> {
 
 /// Saves `content` to `rel_path` atomically (temp file + rename), preserving
 /// the original file's permissions. Refuses to clobber binary files.
-pub fn write_file(stack_dir: &Path, rel_path_str: &str, content: &str) -> Result<u64> {
+///
+/// If `expect_mtime_ms` is `Some`, the save fails with [`MtimeConflict`] when
+/// the file's mtime differs — optimistic locking so a concurrent edit isn't
+/// silently overwritten. `None` skips the check. Returns `(size, mtime_ms)`
+/// so the client can refresh its baseline after saving.
+pub fn write_file(
+    stack_dir: &Path,
+    rel_path_str: &str,
+    content: &str,
+    expect_mtime_ms: Option<u64>,
+) -> Result<(u64, u64)> {
     if content.len() as u64 > MAX_EDIT_BYTES {
         return Err(BadRequest(format!(
             "content exceeds the {} KiB editor limit",
@@ -229,6 +264,16 @@ pub fn write_file(stack_dir: &Path, rel_path_str: &str, content: &str) -> Result
         return Err(BadRequest("content contains NUL bytes".into()).into());
     }
     let path = safe_join(stack_dir, rel_path_str)?;
+    let before = fs::metadata(&path).with_context(|| format!("failed to stat `{rel_path_str}`"))?;
+    if let Some(expected) = expect_mtime_ms {
+        let actual = mtime_ms(&before);
+        if actual != expected {
+            return Err(MtimeConflict(format!(
+                "`{rel_path_str}` changed on disk since it was loaded — reload before saving"
+            ))
+            .into());
+        }
+    }
     if !looks_text(&path) {
         return Err(Conflict(format!(
             "refusing to overwrite `{rel_path_str}` — it does not look like a text file"
@@ -256,7 +301,8 @@ pub fn write_file(stack_dir: &Path, rel_path_str: &str, content: &str) -> Result
         let _ = fs::remove_file(&tmp);
         return Err(anyhow::Error::new(e).context(format!("failed to save `{rel_path_str}`")));
     }
-    Ok(content.len() as u64)
+    let after = fs::metadata(&path).with_context(|| format!("failed to stat `{rel_path_str}`"))?;
+    Ok((content.len() as u64, mtime_ms(&after)))
 }
 
 #[cfg(test)]
@@ -333,7 +379,7 @@ mod tests {
     fn write_is_atomic_and_preserves_content() {
         let dir = tmpdir("write");
         fs::write(dir.join("f.yml"), "old: 1\n").unwrap();
-        let n = write_file(&dir, "f.yml", "new: 2\n").unwrap();
+        let (n, _mtime) = write_file(&dir, "f.yml", "new: 2\n", None).unwrap();
         assert_eq!(n, 7);
         assert_eq!(fs::read_to_string(dir.join("f.yml")).unwrap(), "new: 2\n");
         // no temp files left behind
@@ -351,7 +397,7 @@ mod tests {
     fn write_refuses_binary_targets() {
         let dir = tmpdir("wbin");
         fs::write(dir.join("b.bin"), [0u8, 1]).unwrap();
-        assert!(write_file(&dir, "b.bin", "text").is_err());
+        assert!(write_file(&dir, "b.bin", "text", None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -360,7 +406,28 @@ mod tests {
         // Invalid UTF-8 but no NUL bytes: the 8KB sniff alone would pass it.
         let dir = tmpdir("wbin2");
         fs::write(dir.join("b2.bin"), [0xff, 0xfe, 0xfd, 0xa0]).unwrap();
-        assert!(write_file(&dir, "b2.bin", "text").is_err());
+        assert!(write_file(&dir, "b2.bin", "text", None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_checks_mtime_when_requested() {
+        let dir = tmpdir("mtime");
+        fs::write(dir.join("f.yml"), "v: 1\n").unwrap();
+        let FileRead::Text { mtime_ms, .. } = read_file(&dir, "f.yml").unwrap() else {
+            panic!("expected text");
+        };
+
+        // Matching mtime → save succeeds and reports the new mtime.
+        let (size, new_mtime) = write_file(&dir, "f.yml", "v: 2\n", Some(mtime_ms)).unwrap();
+        assert_eq!(size, 5);
+        assert!(new_mtime > 0);
+
+        // Stale mtime → MtimeConflict, and the file is left untouched.
+        let e = write_file(&dir, "f.yml", "v: 3\n", Some(mtime_ms.wrapping_sub(1))).unwrap_err();
+        assert!(e.downcast_ref::<MtimeConflict>().is_some(), "got: {e}");
+        assert_eq!(fs::read_to_string(dir.join("f.yml")).unwrap(), "v: 2\n");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -376,9 +443,9 @@ mod tests {
         // malformed / escaping paths → BadRequest
         assert!(safe_join(&dir, "../evil").unwrap_err().downcast_ref::<BadRequest>().is_some());
         assert!(safe_join(&dir, "/etc/passwd").unwrap_err().downcast_ref::<BadRequest>().is_some());
-        assert!(write_file(&dir, "f.txt", "a\0b").unwrap_err().downcast_ref::<BadRequest>().is_some());
+        assert!(write_file(&dir, "f.txt", "a\0b", None).unwrap_err().downcast_ref::<BadRequest>().is_some());
         // binary target → Conflict
-        let e = write_file(&dir, "b.bin", "text").unwrap_err();
+        let e = write_file(&dir, "b.bin", "text", None).unwrap_err();
         assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
         // unrelated failures stay untyped (→ 500)
         let e = read_file(&dir.join("nonexistent-stack"), "f.txt").unwrap_err();

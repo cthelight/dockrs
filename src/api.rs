@@ -21,6 +21,9 @@ const STYLE_CSS: &str = include_str!("../static/style.css");
 const APP_JS: &str = include_str!("../static/app.js");
 const HIGHLIGHT_JS: &str = include_str!("../static/highlight.js");
 
+/// Request body cap (see the DefaultBodyLimit layer in `router`).
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// Builds the full HTTP router, including the embedded static assets.
 pub fn router(state: Arc<AppState>) -> Router {
     let index_html = INDEX_HTML;
@@ -74,6 +77,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
+        // Cap request bodies: the editor accepts 1 MiB of content, and JSON
+        // escaping can roughly double that; 4 MiB bounds memory use without
+        // affecting legitimate saves.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn(require_dockrs_header))
         .with_state(state)
 }
@@ -380,6 +387,15 @@ fn json_err(status: StatusCode, msg: String) -> Response {
 /// Maps a `files` error to a precise status via its marker type; anything
 /// untyped is an unexpected I/O failure and becomes a 500.
 fn files_error(e: anyhow::Error) -> Response {
+    // Stale-mtime conflicts get a machine-readable code so the client can
+    // offer a reload instead of a generic error.
+    if let Some(m) = e.downcast_ref::<files::MtimeConflict>() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "code": "mtime_conflict", "error": m.to_string() })),
+        )
+            .into_response();
+    }
     let status = if e.downcast_ref::<files::FileNotFound>().is_some() {
         StatusCode::NOT_FOUND
     } else if e.downcast_ref::<files::Conflict>().is_some() {
@@ -424,9 +440,16 @@ pub async fn get_file(
         return json_err(StatusCode::BAD_REQUEST, "missing `path` parameter".into());
     };
     match files::read_file(&stack.dir, rel) {
-        Ok(FileRead::Text { content, size }) => (
+        Ok(FileRead::Text { content, size, mtime_ms }) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "path": rel, "is_text": true, "size": size, "content": content })),
+            Json(json!({
+                "ok": true,
+                "path": rel,
+                "is_text": true,
+                "size": size,
+                "mtime_ms": mtime_ms,
+                "content": content,
+            })),
         )
             .into_response(),
         Ok(FileRead::Binary { size }) => (
@@ -450,9 +473,14 @@ pub async fn get_file(
 pub struct PutFile {
     pub path: String,
     pub content: String,
+    /// Mtime (ms) from the corresponding GET; if set and the file changed
+    /// since, the save is rejected with 409 `mtime_conflict`. `None` (old
+    /// clients) skips the check.
+    pub mtime_ms: Option<u64>,
 }
 
-/// PUT /api/stacks/{name}/file — save edited content. Body: {path, content}.
+/// PUT /api/stacks/{name}/file — save edited content.
+/// Body: {path, content, mtime_ms?}.
 pub async fn put_file(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -461,8 +489,12 @@ pub async fn put_file(
     let Some(stack) = state.find_stack(&name) else {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     };
-    match files::write_file(&stack.dir, &body.path, &body.content) {
-        Ok(size) => (StatusCode::OK, Json(json!({ "ok": true, "size": size }))).into_response(),
+    match files::write_file(&stack.dir, &body.path, &body.content, body.mtime_ms) {
+        Ok((size, mtime_ms)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "size": size, "mtime_ms": mtime_ms })),
+        )
+            .into_response(),
         Err(e) => files_error(e),
     }
 }
