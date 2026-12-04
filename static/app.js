@@ -350,10 +350,12 @@ function createCard(s) {
 
 function updateCard(el, s) {
   const st = stackState(s);
-  // The card's pill is its at-a-glance health readout: always how many
-  // containers are up ("2/3 up"), colored by state. (The detail page's pill
-  // keeps the full state words.)
-  const upLabel = s.state === "unknown" ? "unknown" : `${s.running}/${s.containers} up`;
+  // The card's pill is its at-a-glance health readout: how many containers
+  // are up ("2/3 up") while any are running, colored by state. A fully
+  // stopped stack ("0/0 up") reads as noise, so it falls back to the state
+  // word instead. (The detail page's pill keeps the full state words.)
+  const upLabel =
+    s.running > 0 ? `${s.running}/${s.containers} up` : st.label;
   const parts = {
     cls: `state-${st.cls}`,
     head:
