@@ -1044,8 +1044,11 @@ body.detail-mode main {
 
 .editor-host { position: relative; flex: 1; min-height: 0; }
 
-/* Read-only view: the <pre> scrolls on its own. */
-.editor-host.view .editor-hl { overflow: auto; }
+/* Read-only view: the <pre> scrolls on its own. It must take pointer
+   events here — with pointer-events: none (as in edit mode, where clicks
+   pass through to the textarea) wheel/touch scrolling never reaches it.
+   app.js mirrors its scrollTop onto the gutter. */
+.editor-host.view .editor-hl { overflow: auto; pointer-events: auto; }
 .editor-host.view .editor-ta { display: none; }
 
 /* Line-number gutter. Its width + right padding is exactly the left
