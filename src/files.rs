@@ -1,0 +1,311 @@
+//! File browsing/editing inside a stack's directory.
+//!
+//! All paths are relative to the stack directory and resolved safely:
+//! only plain relative components are accepted and the final path must
+//! canonicalize to somewhere inside the (canonicalized) stack directory,
+//! so `..` and symlink escapes are rejected.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde::Serialize;
+
+/// Largest file the editor will load or save.
+pub const MAX_EDIT_BYTES: u64 = 1024 * 1024;
+/// Bytes sniffed when deciding text vs. binary.
+const SNIFF_BYTES: usize = 8192;
+/// Guards against pathological trees.
+const MAX_LIST_DEPTH: usize = 6;
+const MAX_LIST_ENTRIES: usize = 500;
+
+#[derive(Debug, Serialize)]
+pub struct FileEntry {
+    /// Slash-separated path relative to the stack directory.
+    pub path: String,
+    pub size: u64,
+    pub is_text: bool,
+}
+
+/// Result of reading a file for the editor.
+#[derive(Debug)]
+pub enum FileRead {
+    Text { content: String, size: u64 },
+    /// Exists but does not look like text (NUL bytes / invalid UTF-8).
+    Binary { size: u64 },
+    TooLarge { size: u64 },
+}
+
+/// Lists all files under `stack_dir` (recursively, hidden entries skipped),
+/// sorted by path. Binary files are flagged, not omitted.
+pub fn list_files(stack_dir: &Path) -> Result<Vec<FileEntry>> {
+    let root = stack_dir
+        .canonicalize()
+        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
+    let mut out = Vec::new();
+    walk(&root, &root, 0, &mut out)?;
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> Result<()> {
+    if depth > MAX_LIST_DEPTH || out.len() >= MAX_LIST_ENTRIES {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(()),
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            subdirs.push(path);
+        } else if ft.is_file() {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(FileEntry {
+                path: rel_path(root, &path),
+                size,
+                is_text: sniff_text(&path),
+            });
+        }
+    }
+    for s in subdirs {
+        walk(root, &s, depth + 1, out)?;
+    }
+    Ok(())
+}
+
+fn rel_path(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Heuristic: text if the first bytes contain no NUL (classic `file`(1) check).
+fn sniff_text(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; SNIFF_BYTES];
+    match f.read(&mut buf) {
+        Ok(0) => true, // empty file
+        Ok(n) => !buf[..n].contains(&0),
+        Err(_) => false,
+    }
+}
+
+/// Stricter check used before overwriting: the whole file (up to the edit
+/// limit) must be valid UTF-8 without NUL bytes.
+fn looks_text(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > MAX_EDIT_BYTES {
+        return sniff_text(path);
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    String::from_utf8(bytes).map(|s| !s.contains('\0')).unwrap_or(false)
+}
+
+/// Resolves `rel_path` inside `stack_dir`, rejecting traversal and symlink
+/// escapes. The file must already exist.
+fn safe_join(stack_dir: &Path, rel_path_str: &str) -> Result<PathBuf> {
+    let p = Path::new(rel_path_str);
+    if p.as_os_str().is_empty() {
+        return Err(anyhow!("empty path"));
+    }
+    if p.is_absolute() {
+        return Err(anyhow!("absolute paths are not allowed"));
+    }
+    for c in p.components() {
+        if !matches!(c, Component::Normal(_)) {
+            return Err(anyhow!("invalid path `{rel_path_str}`"));
+        }
+    }
+    let root = stack_dir.canonicalize().with_context(|| {
+        format!("stack directory {}", stack_dir.display())
+    })?;
+    // canonicalize resolves symlinks, so the prefix check below also
+    // rejects symlinks pointing outside the stack directory.
+    let canon = stack_dir
+        .join(p)
+        .canonicalize()
+        .with_context(|| format!("`{rel_path_str}` not found in this stack"))?;
+    if !canon.starts_with(&root) {
+        return Err(anyhow!("path escapes the stack directory"));
+    }
+    Ok(canon)
+}
+
+pub fn read_file(stack_dir: &Path, rel_path_str: &str) -> Result<FileRead> {
+    let path = safe_join(stack_dir, rel_path_str)?;
+    let meta = fs::metadata(&path).with_context(|| format!("failed to stat `{rel_path_str}`"))?;
+    if !meta.is_file() {
+        return Err(anyhow!("`{rel_path_str}` is not a file"));
+    }
+    if meta.len() > MAX_EDIT_BYTES {
+        return Ok(FileRead::TooLarge { size: meta.len() });
+    }
+    let bytes = fs::read(&path).with_context(|| format!("failed to read `{rel_path_str}`"))?;
+    match String::from_utf8(bytes) {
+        Ok(content) if !content.contains('\0') => Ok(FileRead::Text {
+            content,
+            size: meta.len(),
+        }),
+        _ => Ok(FileRead::Binary { size: meta.len() }),
+    }
+}
+
+/// Saves `content` to `rel_path` atomically (temp file + rename), preserving
+/// the original file's permissions. Refuses to clobber binary files.
+pub fn write_file(stack_dir: &Path, rel_path_str: &str, content: &str) -> Result<u64> {
+    if content.len() as u64 > MAX_EDIT_BYTES {
+        return Err(anyhow!(
+            "content exceeds the {} KiB editor limit",
+            MAX_EDIT_BYTES / 1024
+        ));
+    }
+    if content.contains('\0') {
+        return Err(anyhow!("content contains NUL bytes"));
+    }
+    let path = safe_join(stack_dir, rel_path_str)?;
+    if !looks_text(&path) {
+        return Err(anyhow!(
+            "refusing to overwrite `{rel_path_str}` — it does not look like a text file"
+        ));
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("`{rel_path_str}` has no parent directory"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".dockrs-tmp-{}-{}.{}",
+        std::process::id(),
+        nonce,
+        rel_path_str.replace('/', "-")
+    ));
+    fs::write(&tmp, content).with_context(|| format!("failed to write `{rel_path_str}`"))?;
+    if let Ok(m) = fs::metadata(&path) {
+        let _ = fs::set_permissions(&tmp, m.permissions());
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow::Error::new(e).context(format!("failed to save `{rel_path_str}`")));
+    }
+    Ok(content.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("dockrs-files-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn lists_files_with_text_flags() {
+        let dir = tmpdir("list");
+        fs::write(dir.join("compose.yml"), "services:\n").unwrap();
+        fs::create_dir_all(dir.join("conf")).unwrap();
+        fs::write(dir.join("conf/app.conf"), "a = 1\n").unwrap();
+        fs::write(dir.join("blob.bin"), [0u8, 1, 2, 0, 3]).unwrap();
+        fs::write(dir.join(".hidden"), "x").unwrap();
+
+        let files = list_files(&dir).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["blob.bin", "compose.yml", "conf/app.conf"]);
+        assert!(!files[0].is_text);
+        assert!(files[1].is_text && files[2].is_text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_detects_binary_and_text() {
+        let dir = tmpdir("read");
+        fs::write(dir.join("ok.yml"), "key: value\n").unwrap();
+        fs::write(dir.join("bad.bin"), [0u8, 65, 0]).unwrap();
+
+        match read_file(&dir, "ok.yml").unwrap() {
+            FileRead::Text { content, .. } => assert_eq!(content, "key: value\n"),
+            other => panic!("expected text, got {other:?}"),
+        }
+        assert!(matches!(read_file(&dir, "bad.bin").unwrap(), FileRead::Binary { .. }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_traversal_and_escapes() {
+        let dir = tmpdir("safe");
+        fs::write(dir.join("f.txt"), "x").unwrap();
+        assert!(safe_join(&dir, "../evil").is_err());
+        assert!(safe_join(&dir, "..").is_err());
+        assert!(safe_join(&dir, "/etc/passwd").is_err());
+        assert!(safe_join(&dir, "a/../../b").is_err());
+
+        // symlink pointing outside the stack dir
+        let outside = tmpdir("safe-outside");
+        fs::write(outside.join("secret.txt"), "s").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).unwrap();
+        #[cfg(unix)]
+        assert!(safe_join(&dir, "link.txt").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn write_is_atomic_and_preserves_content() {
+        let dir = tmpdir("write");
+        fs::write(dir.join("f.yml"), "old: 1\n").unwrap();
+        let n = write_file(&dir, "f.yml", "new: 2\n").unwrap();
+        assert_eq!(n, 7);
+        assert_eq!(fs::read_to_string(dir.join("f.yml")).unwrap(), "new: 2\n");
+        // no temp files left behind
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".dockrs-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_refuses_binary_targets() {
+        let dir = tmpdir("wbin");
+        fs::write(dir.join("b.bin"), [0u8, 1]).unwrap();
+        assert!(write_file(&dir, "b.bin", "text").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_refuses_non_utf8_without_nul() {
+        // Invalid UTF-8 but no NUL bytes: the 8KB sniff alone would pass it.
+        let dir = tmpdir("wbin2");
+        fs::write(dir.join("b2.bin"), [0xff, 0xfe, 0xfd, 0xa0]).unwrap();
+        assert!(write_file(&dir, "b2.bin", "text").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

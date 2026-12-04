@@ -7,7 +7,9 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
+use serde_json::json;
 
+use crate::files::{self, FileRead};
 use crate::stacks;
 
 pub struct AppState {
@@ -179,4 +181,95 @@ pub async fn stack_logs_live(
     headers.insert(header::CACHE_CONTROL, "no-cache, no-transform".parse().unwrap());
     headers.insert(header::CONNECTION, "keep-alive".parse().unwrap());
     (headers, body).into_response()
+}
+
+/* ---------- file browsing / editing ---------- */
+
+fn json_err(status: StatusCode, msg: String) -> Response {
+    (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+}
+
+/// GET /api/stacks/{name}/files — list files in the stack directory.
+pub async fn list_files(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    match files::list_files(&stack.dir) {
+        Ok(list) => (StatusCode::OK, Json(json!({ "ok": true, "files": list }))).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct FileQuery {
+    pub path: Option<String>,
+}
+
+/// GET /api/stacks/{name}/file?path=… — read one file for the editor.
+pub async fn get_file(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    let Some(rel) = q.path.as_deref().filter(|p| !p.is_empty()) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing `path` parameter".into());
+    };
+    match files::read_file(&stack.dir, rel) {
+        Ok(FileRead::Text { content, size }) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "path": rel, "is_text": true, "size": size, "content": content })),
+        )
+            .into_response(),
+        Ok(FileRead::Binary { size }) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "path": rel, "is_text": false, "size": size })),
+        )
+            .into_response(),
+        Ok(FileRead::TooLarge { size }) => json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "`{rel}` is {} — larger than the {} KiB editor limit",
+                human_size(size),
+                files::MAX_EDIT_BYTES / 1024
+            ),
+        ),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct PutFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// PUT /api/stacks/{name}/file — save edited content. Body: {path, content}.
+pub async fn put_file(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<PutFile>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    match files::write_file(&stack.dir, &body.path, &body.content) {
+        Ok(size) => (StatusCode::OK, Json(json!({ "ok": true, "size": size }))).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+fn human_size(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+    }
 }

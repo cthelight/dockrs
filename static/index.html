@@ -70,7 +70,40 @@
   </div>
 </div>
 
+<div id="files-overlay" class="overlay hidden">
+  <div class="files-panel" role="dialog" aria-modal="true" aria-label="Stack files">
+    <div class="files-head">
+      <div class="files-title-wrap">
+        <span class="files-label">files</span>
+        <span class="files-title" id="files-title"></span>
+        <span class="dirty-dot hidden" id="files-dirty" title="Unsaved changes">●</span>
+      </div>
+      <div class="files-actions">
+        <span class="files-meta" id="files-meta"></span>
+        <button class="btn" id="files-edit" title="Edit this file" disabled>
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+          Edit
+        </button>
+        <button class="btn primary hidden" id="files-save" title="Save (Ctrl/Cmd+S)">Save</button>
+        <button class="btn hidden" id="files-cancel" title="Discard changes">Cancel</button>
+        <button class="btn close" id="files-close" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+    <div class="files-main">
+      <aside class="files-list" id="files-list" aria-label="Files in stack directory"></aside>
+      <div class="files-editor">
+        <div class="editor-host" id="editor-host">
+          <pre class="editor-hl" id="editor-hl" aria-hidden="true"></pre>
+          <textarea class="editor-ta hidden" id="editor-ta" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File content"></textarea>
+        </div>
+        <div class="files-notice hidden" id="files-notice"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toasts" class="toasts"></div>
+<script src="/highlight.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

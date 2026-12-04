@@ -1,8 +1,9 @@
 # dockrs
 
 A small Rust web app for managing a set of docker compose stacks from a
-browser: **start, stop, restart, update, down, and live logs**. No auth, no
-build step — the UI is plain HTML/CSS/JS embedded in the binary.
+browser: **start, stop, restart, update, down, live logs, and a built-in
+file editor** for the stack directories. No auth, no build step — the UI is
+plain HTML/CSS/JS embedded in the binary.
 
 The server shells out to `docker compose` (falls back to a standalone
 `docker-compose` binary), so you get full compose semantics for free.
@@ -57,6 +58,24 @@ multiple compose files never collide.
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
 per-service filtering and an initial tail.
 
+## File editor
+
+The **Files** button opens a browser for everything in the stack's directory:
+
+- selecting a stack defaults to a **read-only, syntax-highlighted render of
+  its compose file** — hit **Edit** to start editing (Tab indents,
+  Ctrl/Cmd+S saves, unsaved changes are guarded)
+- compose/YAML files and `.env*` files are syntax highlighted (keys, strings,
+  numbers, comments, `${VAR}` interpolation, block scalars, anchors) by a
+  tiny built-in highlighter — no external libraries
+- files that don't look like text (NUL bytes / invalid UTF-8) are flagged
+  `binary`, can't be previewed, and **cannot be overwritten** by the editor
+- saves are atomic (temp file + rename) and preserve file permissions
+- paths are sandboxed to the stack directory: `..`, absolute paths, and
+  symlinks escaping the directory are rejected
+- files are capped at 1 MiB for editing; recursive listing is capped at
+  depth 6 / 500 entries
+
 ## API
 
 ```
@@ -64,6 +83,9 @@ GET  /api/health
 GET  /api/stacks
 POST /api/stacks/{name}/{start|stop|restart|update|down}
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
+GET  /api/stacks/{name}/files                        (list, flags binary)
+GET  /api/stacks/{name}/file?path=<rel>              (read for editor)
+PUT  /api/stacks/{name}/file                         (save; body {path, content})
 ```
 
 ## Security
@@ -85,4 +107,4 @@ the daemon, effectively your host). Keep it on a trusted network, or set
 - [ ] Per-service actions (start/stop/restart a single service)
 - [ ] Container exec / terminal
 - [ ] Scale controls (`docker compose up -d --scale svc=N`)
-- [ ] Per-stack compose file viewer
+- [ ] File manager operations: create, rename, delete files in a stack dir

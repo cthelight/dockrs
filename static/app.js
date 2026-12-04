@@ -102,6 +102,10 @@ function renderCard(s) {
         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         Logs
       </button>
+      <button class="btn" data-act="files" title="Browse & edit stack files">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+        Files
+      </button>
     </div>`;
 
   el.querySelectorAll("[data-act]").forEach((b) =>
@@ -135,6 +139,7 @@ function renderService(sv) {
 
 async function onAction(name, act) {
   if (act === "logs") return openLogs(name);
+  if (act === "files") return openFiles(name);
   const key = name + "|" + act;
   if (busy.has(key)) return;
   busy.add(key);
@@ -231,6 +236,263 @@ function appendLog(line) {
   if (logsAtBottom) body.scrollTop = body.scrollHeight;
 }
 
+/* ---------- file browser / editor ---------- */
+
+const COMPOSE_NAMES = new Set(["compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"]);
+
+let filesStack = null;
+let currentFile = null; // { path, isText, size, content }
+let editing = false;
+let dirty = false;
+let fileLoadSeq = 0; // guards against out-of-order responses
+
+function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function filesOpen() {
+  return !$("files-overlay").classList.contains("hidden");
+}
+
+async function openFiles(name) {
+  filesStack = name;
+  currentFile = null;
+  setEditing(false);
+  setDirty(false);
+  $("files-title").textContent = name;
+  $("files-meta").textContent = "";
+  $("files-overlay").classList.remove("hidden");
+  await loadFileList();
+}
+
+async function loadFileList() {
+  const listEl = $("files-list");
+  listEl.innerHTML = '<div class="file-item"><span class="file-path">loading…</span></div>';
+  const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/files`);
+  const d = r.data || {};
+  if (!r.data || !d.ok || !Array.isArray(d.files)) {
+    listEl.innerHTML = "";
+    showNotice(d.error || `could not list files (HTTP ${r.status})`);
+    return;
+  }
+  if (!d.files.length) {
+    listEl.innerHTML = "";
+    showNotice("This stack directory is empty.");
+    return;
+  }
+  listEl.innerHTML = "";
+  for (const f of d.files) {
+    const base = f.path.split("/").pop();
+    const item = document.createElement("button");
+    item.className = "file-item" + (f.is_text ? "" : " binary");
+    item.dataset.path = f.path;
+    item.title = f.is_text ? f.path : `${f.path} — does not look like a text file`;
+    item.innerHTML =
+      `<span class="file-path">${esc(base)}${COMPOSE_NAMES.has(base.toLowerCase()) ? " ★" : ""}</span>` +
+      `<span class="file-size">${f.is_text ? fmtSize(f.size) : "binary"}</span>`;
+    item.addEventListener("click", () => selectFile(f.path));
+    listEl.appendChild(item);
+  }
+  markActiveFile();
+  // Default selection: the stack's compose file, else the first text file.
+  const compose = d.files.find((f) => COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase()));
+  const target = compose || d.files.find((f) => f.is_text);
+  if (target) await selectFile(target.path);
+  else showNotice("No text files found in this stack directory.");
+}
+
+function markActiveFile() {
+  document.querySelectorAll("#files-list .file-item").forEach((el) => {
+    el.classList.toggle("active", Boolean(currentFile) && el.dataset.path === currentFile.path);
+  });
+}
+
+async function selectFile(path) {
+  if (editing && dirty && !confirm("Discard unsaved changes?")) return;
+  setEditing(false);
+  setDirty(false);
+  markActiveFileTemp(path);
+  const seq = ++fileLoadSeq;
+  const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/file?path=${encodeURIComponent(path)}`);
+  if (seq !== fileLoadSeq || !filesOpen()) return; // superseded
+  const d = r.data || {};
+  if (!d.ok) {
+    currentFile = null;
+    markActiveFile();
+    showNotice(d.error || `HTTP ${r.status}`);
+    return;
+  }
+  $("files-title").textContent = `${filesStack} / ${path}`;
+  if (!d.is_text) {
+    currentFile = { path, isText: false, size: d.size, content: null };
+    $("files-meta").textContent = fmtSize(d.size);
+    $("files-edit").disabled = true;
+    showNotice(`“${path}” does not look like a text file — nothing to preview or edit.`, "binary");
+    return;
+  }
+  currentFile = { path, isText: true, size: d.size, content: d.content };
+  $("files-meta").textContent = fmtSize(d.size);
+  $("files-edit").disabled = false;
+  hideNotice();
+  renderEditor(d.content);
+  setViewMode();
+}
+
+function markActiveFileTemp(path) {
+  document.querySelectorAll("#files-list .file-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.path === path);
+  });
+}
+
+function renderEditor(text) {
+  const lang = DOCKRS_HL.langFor(currentFile ? currentFile.path : "");
+  // Trailing newline keeps <pre> and <textarea> the same height when the
+  // content ends with "\n".
+  $("editor-hl").innerHTML = DOCKRS_HL.highlight(text, lang) + "\n";
+}
+
+function showNotice(msg, kind) {
+  const el = $("files-notice");
+  const icon =
+    kind === "binary"
+      ? '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 9v4m0 4h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M13 2v7h7"/></svg>';
+  el.innerHTML = `<div><div class="notice-icon">${icon}</div><div>${esc(msg)}</div></div>`;
+  el.classList.remove("hidden");
+  $("editor-host").classList.add("hidden");
+}
+
+function hideNotice() {
+  $("files-notice").classList.add("hidden");
+  $("editor-host").classList.remove("hidden");
+}
+
+/* ----- view / edit modes ----- */
+
+function setViewMode() {
+  editing = false;
+  $("editor-host").classList.add("view");
+  $("editor-ta").classList.add("hidden");
+  $("files-edit").classList.remove("hidden");
+  $("files-save").classList.add("hidden");
+  $("files-cancel").classList.add("hidden");
+  $("files-edit").disabled = !currentFile || !currentFile.isText;
+}
+
+function setEditing(on) {
+  editing = on;
+  if (on) {
+    $("editor-host").classList.remove("view");
+    $("editor-ta").classList.remove("hidden");
+    $("files-edit").classList.add("hidden");
+    $("files-save").classList.remove("hidden");
+    $("files-cancel").classList.remove("hidden");
+    setTimeout(() => $("editor-ta").focus(), 0);
+  } else {
+    setViewMode();
+  }
+}
+
+function setDirty(d) {
+  dirty = d;
+  $("files-dirty").classList.toggle("hidden", !d);
+}
+
+async function saveCurrent() {
+  if (!editing || !currentFile || !currentFile.isText) return;
+  const content = $("editor-ta").value;
+  const saveBtn = $("files-save");
+  saveBtn.disabled = true;
+  try {
+    const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/file`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: currentFile.path, content }),
+    });
+    const d = r.data || {};
+    if (r.status < 300 && d.ok) {
+      toast(`Saved “${currentFile.path}”`, "ok");
+      currentFile.content = content;
+      currentFile.size = d.size || content.length;
+      setDirty(false);
+      setEditing(false);
+      renderEditor(content);
+      $("files-meta").textContent = fmtSize(currentFile.size);
+      loadFileList(); // refresh sizes in the sidebar
+    } else {
+      toast(`Save failed`, "error", d.error || `HTTP ${r.status}`);
+    }
+  } catch (e) {
+    toast("Save failed", "error", String(e));
+  } finally {
+    saveBtn.disabled = false;
+  }
+}
+
+function closeFiles() {
+  if (editing && dirty && !confirm("Discard unsaved changes?")) return;
+  filesStack = null;
+  currentFile = null;
+  setEditing(false);
+  setDirty(false);
+  fileLoadSeq++;
+  $("files-overlay").classList.add("hidden");
+}
+
+/* ----- editor wiring ----- */
+
+(function initEditor() {
+  const ta = $("editor-ta");
+  const hl = $("editor-hl");
+
+  ta.addEventListener("input", () => {
+    if (!currentFile) return;
+    setDirty(ta.value !== currentFile.content);
+    renderEditor(ta.value);
+  });
+
+  ta.addEventListener("scroll", () => {
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
+  });
+
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const { selectionStart: s, selectionEnd: en, value } = ta;
+      ta.value = value.slice(0, s) + "  " + value.slice(en);
+      ta.selectionStart = ta.selectionEnd = s + 2;
+      ta.dispatchEvent(new Event("input"));
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveCurrent();
+    }
+  });
+
+  $("files-edit").addEventListener("click", () => {
+    if (currentFile && currentFile.isText) {
+      ta.value = currentFile.content;
+      setDirty(false);
+      renderEditor(ta.value);
+      setEditing(true);
+    }
+  });
+  $("files-save").addEventListener("click", saveCurrent);
+  $("files-cancel").addEventListener("click", () => {
+    if (!currentFile) return;
+    ta.value = currentFile.content;
+    setDirty(false);
+    renderEditor(ta.value);
+    setEditing(false);
+  });
+  $("files-close").addEventListener("click", closeFiles);
+  $("files-overlay").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeFiles();
+  });
+})();
+
 /* ---------- wiring ---------- */
 
 $("refresh").addEventListener("click", refresh);
@@ -240,7 +502,11 @@ $("logs-copy").addEventListener("click", () => navigator.clipboard.writeText($("
 $("logs-tail").addEventListener("change", startLogStream);
 $("logs-service").addEventListener("change", (e) => { logsService = e.target.value || null; startLogStream(); });
 $("logs-overlay").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeLogs(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLogs(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (filesOpen()) closeFiles();
+  else closeLogs();
+});
 
 refresh();
 setInterval(refresh, POLL_MS);

@@ -1,5 +1,6 @@
 mod ansi;
 mod api;
+mod files;
 mod stacks;
 
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
     let index_html = include_str!("../static/index.html");
     let style_css = include_str!("../static/style.css");
     let app_js = include_str!("../static/app.js");
+    let highlight_js = include_str!("../static/highlight.js");
 
     let app = Router::new()
         .route(
@@ -83,8 +85,22 @@ async fn main() -> anyhow::Result<()> {
                 )
             }),
         )
+        .route(
+            "/highlight.js",
+            get(move || async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    highlight_js.to_string(),
+                )
+            }),
+        )
         .route("/api/health", get(api::health))
         .route("/api/stacks", get(api::list_stacks))
+        .route("/api/stacks/{name}/files", get(api::list_files))
+        .route(
+            "/api/stacks/{name}/file",
+            get(api::get_file).put(api::put_file),
+        )
         .route("/api/stacks/{name}/logs", get(api::stack_logs_live))
         .route("/api/stacks/{name}/{action}", post(api::stack_action))
         .with_state(state);

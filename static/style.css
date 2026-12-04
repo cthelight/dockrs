@@ -380,6 +380,181 @@ select:hover { color: var(--text); border-color: #33405e; }
   word-break: break-word;
 }
 
+/* ---------- files overlay ---------- */
+
+.files-panel {
+  width: min(1200px, calc(100vw - 48px));
+  height: min(780px, calc(100vh - 72px));
+  background: #0a0d13;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+}
+
+.files-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.files-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+
+.files-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--text-faint);
+}
+
+.files-title {
+  font-weight: 650;
+  font-family: var(--mono);
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dirty-dot { color: var(--amber); font-size: 13px; line-height: 1; }
+
+.files-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.files-meta { color: var(--text-faint); font-size: 12px; font-family: var(--mono); }
+
+.files-main { flex: 1; display: flex; min-height: 0; }
+
+.files-list {
+  width: 250px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  overflow: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+.file-item:hover { background: #1a2233; color: var(--text); }
+
+.file-item.active {
+  background: var(--accent-soft);
+  border-color: rgba(79, 140, 255, 0.3);
+  color: var(--accent);
+}
+
+.file-item.binary { color: var(--text-faint); font-style: italic; }
+
+.file-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-size { color: var(--text-faint); font-size: 10.5px; flex-shrink: 0; }
+
+.file-item.active .file-size { color: var(--accent); opacity: 0.7; }
+
+.files-editor { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+
+.editor-host { position: relative; flex: 1; min-height: 0; }
+
+/* Read-only view: the <pre> scrolls on its own. */
+.editor-host.view .editor-hl { overflow: auto; }
+.editor-host.view .editor-ta { display: none; }
+
+/* Edit mode: transparent textarea on top of the highlighted <pre>,
+   kept pixel-identical (same font metrics, padding, wrapping) so the
+   caret lines up with the colored text underneath. */
+.editor-hl,
+.editor-ta {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 14px 16px;
+  border: 0;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  tab-size: 2;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.editor-hl { pointer-events: none; color: #c7d0dd; overflow: hidden; }
+
+.editor-ta {
+  background: transparent;
+  color: transparent;
+  caret-color: #e6ebf2;
+  resize: none;
+  outline: none;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+}
+
+.editor-ta::selection { background: rgba(79, 140, 255, 0.35); color: transparent; }
+
+.files-notice {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 13.5px;
+  background: #0a0d13;
+}
+
+.files-notice .notice-icon {
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 14px;
+  border-radius: 18px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+  color: var(--text-faint);
+}
+
+/* syntax token colors */
+.tk-com { color: #5b6678; font-style: italic; }
+.tk-key { color: #79aaff; }
+.tk-str { color: #3ddc84; }
+.tk-num { color: #ffb454; }
+.tk-const { color: #c792ea; }
+.tk-anchor { color: #c792ea; }
+.tk-interp { color: #f78c6c; }
+.tk-punct { color: #8b96a8; }
+
 /* ---------- toasts ---------- */
 
 .toasts {
