@@ -69,6 +69,10 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(api::AppState::new(stacks_dir.clone(), compose));
     // Pick up a Docker install that happened after startup without a restart.
     api::spawn_compose_reprobe(state.clone());
+    // Background usage collector: samples `compose stats` for every stack
+    // and keeps a short history, so status/stats requests stay instant
+    // instead of spawning the (slow) stats command per poll.
+    api::spawn_stats_collector(state.clone());
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;

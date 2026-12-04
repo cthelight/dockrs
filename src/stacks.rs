@@ -401,9 +401,10 @@ pub struct StackStatus {
     pub services: Vec<ServiceStatus>,
     pub running: u32,
     pub containers: u32,
-    /// Per-container CPU/memory usage, fetched only while something is
-    /// running (empty otherwise). Feeds the overview cards' usage row; the
-    /// detail page's usage charts poll the dedicated stats endpoint instead.
+    /// Per-container CPU/memory usage, overlaid from the background
+    /// collector's cache (empty when it has no fresh sample). Feeds the
+    /// overview cards' usage row; the detail page's usage charts use the
+    /// stats endpoint, which serves the collector's sample history.
     pub stats: Vec<ContainerStats>,
 }
 
@@ -617,17 +618,14 @@ pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
     v
 }
 
-/// Status of a stack for the UI. `defined` may carry a cached list of
-/// service names (from `docker compose config --services`, see
-/// [`compose_fingerprint`]); when `Some`, the config call is skipped.
-/// Returns the status plus the freshly computed service list to cache —
-/// `Some` only when the config call succeeded; failed calls are not cached
-/// so a transient error doesn't stick around until the file changes.
 /// Live per-container CPU/memory usage for a stack, via
 /// `docker compose stats --no-stream --format json` (needs compose ≥ v2.21).
 /// `Err` when compose could not be run at all or exited non-zero — older
 /// compose versions reject the `--format` flag, and callers degrade
 /// gracefully instead of failing the whole request.
+///
+/// Only the background usage collector calls this: a stats run takes a
+/// second or two, so it must never sit on a request's critical path.
 pub async fn stack_stats(cmd: &ComposeCmd, stack: &Stack) -> Result<Vec<ContainerStats>> {
     let args = [
         "stats".to_string(),
@@ -644,6 +642,16 @@ pub async fn stack_stats(cmd: &ComposeCmd, stack: &Stack) -> Result<Vec<Containe
     Ok(parse_stats(&out.stdout))
 }
 
+/// Status of a stack for the UI. `defined` may carry a cached list of
+/// service names (from `docker compose config --services`, see
+/// [`compose_fingerprint`]); when `Some`, the config call is skipped.
+/// Returns the status plus the freshly computed service list to cache —
+/// `Some` only when the config call succeeded; failed calls are not cached
+/// so a transient error doesn't stick around until the file changes.
+///
+/// Usage is deliberately *not* part of this: the slow `compose stats` run
+/// belongs to the background collector (see `api::collect_usage`), and the
+/// list endpoint overlays its cached sample onto the status.
 pub async fn stack_status(
     cmd: &ComposeCmd,
     stack: &Stack,
@@ -700,23 +708,15 @@ pub async fn stack_status(
         StackState::Partial
     };
 
-    // Usage row for the overview card: one extra `compose stats` spawn,
-    // only while something is running, and a failure here (older compose,
-    // daemon hiccup) simply leaves the row empty — the status itself is
-    // still valid.
-    let stats = if running > 0 {
-        stack_stats(cmd, stack).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
     let status = StackStatus {
         name: stack.name.clone(),
         state,
         services,
         running,
         containers: total,
-        stats,
+        // Filled in by the list endpoint from the collector's cache; see
+        // the field docs and `stack_status`'s own.
+        stats: Vec::new(),
     };
     (status, to_cache)
 }

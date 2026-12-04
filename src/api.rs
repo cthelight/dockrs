@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,6 +151,101 @@ pub fn spawn_compose_reprobe(state: Arc<AppState>) {
     });
 }
 
+/// One collector pass: runs `compose stats` for every discovered stack
+/// concurrently and merges the results into the cache. A failed stack
+/// keeps its previous samples (they age out of the window on their own)
+/// and records the error; stacks that disappeared are dropped. Public so
+/// tests can drive a pass instead of waiting on the background ticker.
+pub async fn collect_usage(state: &Arc<AppState>) {
+    let Some(cmd) = state.compose() else {
+        return; // compose missing; the re-probe task re-enables sampling
+    };
+    let found = stacks::discover(&state.stacks_dir);
+    let mut handles = Vec::with_capacity(found.len());
+    for stack in &found {
+        let cmd = cmd.clone();
+        let stack = stack.clone();
+        handles.push(tokio::spawn(async move {
+            let name = stack.name.clone();
+            (name, stacks::stack_stats(&cmd, &stack).await)
+        }));
+    }
+
+    // Awaited before the lock is taken: a `MutexGuard` held across an
+    // await would make the future !Send (and stall every reader).
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            results.push(r);
+        }
+    }
+
+    let now = now_ms();
+    let cutoff = now.saturating_sub(STATS_WINDOW_MS);
+    let mut cache = state
+        .stats_cache
+        .lock()
+        .expect("stats cache mutex poisoned");
+    for (name, result) in results {
+        let entry = cache.entry(name).or_default();
+        match result {
+            Ok(rows) => {
+                entry.error = None;
+                entry.history.push_back(UsageSample { t: now, rows });
+            }
+            Err(e) => entry.error = Some(e.to_string()),
+        }
+        while entry.history.front().is_some_and(|s| s.t < cutoff) {
+            entry.history.pop_front();
+        }
+    }
+    let seen: std::collections::BTreeSet<String> =
+        found.iter().map(|s| s.name.clone()).collect();
+    cache.retain(|name, _| seen.contains(name));
+}
+
+/// Snapshot of one stack's usage window for the API: only samples still
+/// inside `STATS_WINDOW_MS`, so a collector that died or keeps failing
+/// empties the view on its own. Synchronous so the guard never crosses an
+/// await. `None` when the stack was never sampled.
+fn cached_usage(state: &AppState, name: &str) -> Option<UsageView> {
+    let cache = state
+        .stats_cache
+        .lock()
+        .expect("stats cache mutex poisoned");
+    let entry = cache.get(name)?;
+    let cutoff = now_ms().saturating_sub(STATS_WINDOW_MS);
+    let history: Vec<UsageSample> = entry
+        .history
+        .iter()
+        .filter(|s| s.t >= cutoff)
+        .cloned()
+        .collect();
+    let latest = history.last().map(|s| s.rows.clone()).unwrap_or_default();
+    Some(UsageView {
+        history,
+        latest,
+        error: entry.error.clone(),
+    })
+}
+
+/// Spawns the background usage collector: every `STATS_COLLECT_MS` it
+/// samples `compose stats` for all stacks and keeps a short per-stack
+/// history that the API serves. The first tick fires immediately, so the
+/// cache is warm moments after startup; later ticks that fall behind are
+/// delayed, never piled up.
+pub fn spawn_stats_collector(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_millis(STATS_COLLECT_MS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            collect_usage(&state).await;
+        }
+    });
+}
+
 /// Mutating requests must carry a custom `x-dockrs` header. Cross-site HTML
 /// forms can only issue "simple" requests — no custom headers, and adding
 /// one would trigger a CORS preflight this server never answers — so this
@@ -207,6 +302,45 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// How often the background collector samples container usage. The
+/// `compose stats` run itself takes a second or two, so a tick that falls
+/// behind is delayed rather than piled up; clients read whatever the
+/// collector last saw.
+const STATS_COLLECT_MS: u64 = 2000;
+
+/// Sliding window of usage samples kept per stack. Matches the client's
+/// chart window, so a client that opens the Usage tab mid-session sees the
+/// recent past instead of a chart that fills up over two minutes.
+const STATS_WINDOW_MS: u64 = 120_000;
+
+/// One usage sample: when it was taken and the per-container rows.
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageSample {
+    /// Milliseconds since the UNIX epoch, on the server's clock.
+    pub t: u64,
+    pub rows: Vec<stacks::ContainerStats>,
+}
+
+/// Background-collected usage state for one stack.
+#[derive(Debug, Default)]
+struct StatsEntry {
+    /// Samples within `STATS_WINDOW_MS`, oldest first.
+    history: VecDeque<UsageSample>,
+    /// Most recent collection error (e.g. compose too old for
+    /// `--format json`); cleared on success. The stats endpoint reports it
+    /// only when there is no history to show.
+    error: Option<String>,
+}
+
+/// What the API serves for one stack: the window's samples, the latest
+/// rows (empty when the window is empty), and the last collection error.
+#[derive(Debug)]
+struct UsageView {
+    history: Vec<UsageSample>,
+    latest: Vec<stacks::ContainerStats>,
+    error: Option<String>,
+}
+
 pub struct AppState {
     pub stacks_dir: PathBuf,
     compose: Mutex<Option<stacks::ComposeCmd>>,
@@ -220,6 +354,12 @@ pub struct AppState {
     /// config spawn while the fingerprint (compose file paths + mtimes)
     /// is unchanged — see `stacks::compose_fingerprint`.
     defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, Vec<String>)>>,
+    /// Per-stack usage history gathered by the background collector
+    /// (`spawn_stats_collector`): stack name → recent samples. Status and
+    /// stats requests read from here and never spawn `compose stats`
+    /// themselves — a stats run takes a second or two and must not sit on
+    /// a request's critical path.
+    stats_cache: Mutex<HashMap<String, StatsEntry>>,
 }
 
 impl AppState {
@@ -231,6 +371,7 @@ impl AppState {
             jobs: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(0),
             defined_cache: Mutex::new(HashMap::new()),
+            stats_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -399,34 +540,61 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     }
     state.update_defined_cache(fresh, &seen);
 
+    // Overlay the collector's latest sample: a cache read is instant, so
+    // the status poll never waits on `compose stats` (which takes a second
+    // or two per stack). Empty until the collector has a fresh sample.
+    for status in &mut out {
+        if let Some(view) = cached_usage(&state, &status.name) {
+            status.stats = view.latest;
+        }
+    }
+
     (StatusCode::OK, Json(out)).into_response()
 }
 
-/// GET /api/stacks/{name}/stats — one-shot per-container CPU/memory usage,
-/// polled by the detail page's usage charts. Backed by
-/// `docker compose stats --no-stream --format json` (compose ≥ v2.21);
-/// older compose fails here and the UI just shows no data.
+/// GET /api/stacks/{name}/stats — the stack's usage window from the
+/// background collector's cache: the latest per-container rows plus the
+/// full sample history, so a client that opens the Usage tab (or
+/// reconnects) immediately sees the recent past. Never spawns compose.
+/// A stack the collector cannot sample at all (older compose rejecting
+/// `--format json`) reports the error once there is no history to show.
 pub async fn stack_stats_live(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Response {
-    let Some(stack) = state.find_stack(&name) else {
+    if state.find_stack(&name).is_none() {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
-    };
-    let Some(cmd) = state.compose() else {
+    }
+    if state.compose().is_none() {
         return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "docker compose not found on this host".into(),
         );
-    };
-    match stacks::stack_stats(&cmd, &stack).await {
-        Ok(containers) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "containers": containers })),
-        )
-            .into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+    let Some(view) = cached_usage(&state, &name) else {
+        // Not sampled yet (the collector's first tick is in flight):
+        // empty rather than an error — the client shows no data for a
+        // moment and the next poll picks the samples up.
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "containers": [], "history": [] })),
+        )
+            .into_response();
+    };
+    if view.history.is_empty()
+        && let Some(err) = view.error
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "containers": view.latest,
+            "history": view.history,
+        })),
+    )
+        .into_response()
 }
 
 /// POST /api/stacks/{name}/{action} — start a stack action as a background
@@ -818,6 +986,7 @@ esac
     /// `stacks/faketest/compose.yml`, `bin/fake-compose`, `invocations.log`.
     /// The binary and log live outside `stacks/` so discovery never sees them.
     struct Harness {
+        state: Arc<AppState>,
         router: Router,
         stack_dir: PathBuf,
         log_path: PathBuf,
@@ -851,6 +1020,7 @@ esac
             );
             let state = Arc::new(AppState::new(stacks_dir, Some(cmd)));
             Harness {
+                state: Arc::clone(&state),
                 router: router(Arc::clone(&state)),
                 stack_dir,
                 log_path,
@@ -858,6 +1028,13 @@ esac
                 sfile,
                 _tmp: tmp,
             }
+        }
+
+        /// One background-collector pass (`compose stats` for every stack
+        /// into the cache). Tests drive the collector directly instead of
+        /// waiting on the background ticker.
+        async fn collect(&self) {
+            collect_usage(&self.state).await;
         }
 
         /// One request through a clone of the router; returns the response
@@ -1163,8 +1340,25 @@ esac
         assert_eq!(services[1]["running"], 0);
         assert_eq!(services[1]["states"], json!(["exited"]));
 
-        // Usage row: the fake's `stats` reports the running container.
-        let stats = s["stats"].as_array().unwrap();
+        // Usage row: empty until the collector has a sample — the status
+        // poll itself must never spawn the slow `compose stats`.
+        assert_eq!(s["stats"].as_array().unwrap().len(), 0);
+        let invocations = h.invocations();
+        assert!(
+            !invocations
+                .iter()
+                .any(|i| i.ends_with("stats --no-stream --format json")),
+            "the status poll must not run stats: {invocations:?}"
+        );
+
+        // One collector pass, then poll again: the usage row comes from
+        // the cache, `config` stays cached, and `stats` ran only inside
+        // the collector.
+        h.collect().await;
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let stats = v[0]["stats"].as_array().unwrap();
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0]["name"], "faketest-web-1");
         assert!((stats[0]["cpu_pct"].as_f64().unwrap() - 1.5).abs() < 1e-9);
@@ -1172,11 +1366,6 @@ esac
         assert_eq!(stats[0]["mem_limit"], 2 * 1024 * 1024 * 1024i64);
         assert!((stats[0]["mem_pct"].as_f64().unwrap() - 0.49).abs() < 1e-9);
 
-        // Second poll: the compose files are unchanged, so the service list
-        // comes from the fingerprint cache and only `ps` (plus `stats`, since
-        // something is running) runs again.
-        let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
-        assert_eq!(status, StatusCode::OK);
         let invocations = h.invocations();
         assert_eq!(
             invocations
@@ -1199,14 +1388,28 @@ esac
                 .iter()
                 .filter(|i| i.ends_with("stats --no-stream --format json"))
                 .count(),
-            2,
-            "stats should run on every poll while something runs: {invocations:?}"
+            1,
+            "stats should run only inside the collector: {invocations:?}"
         );
     }
 
     #[tokio::test]
     async fn stats_endpoint_returns_container_usage() {
         let h = Harness::new();
+        // Before the collector's first pass there is no data yet — empty,
+        // not an error.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["containers"].as_array().unwrap().len(), 0);
+        assert_eq!(v["history"].as_array().unwrap().len(), 0);
+
+        // One collector pass: the endpoint serves the latest rows plus the
+        // sample history that seeds the client's charts.
+        h.collect().await;
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
             .await;
@@ -1220,11 +1423,41 @@ esac
         assert_eq!(containers[0]["mem_used"], 10 * 1024 * 1024i64);
         assert_eq!(containers[0]["mem_limit"], 2 * 1024 * 1024 * 1024i64);
         assert!((containers[0]["mem_pct"].as_f64().unwrap() - 0.49).abs() < 1e-9);
+        let history = v["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0]["t"].as_u64().unwrap() > 0);
+        assert_eq!(history[0]["rows"][0]["name"], "faketest-web-1");
 
-        // An older compose that rejects `--format json` exits non-zero: the
-        // endpoint reports the failure instead of crashing or hanging.
-        std::fs::write(&h.sfile, "1").unwrap();
+        // Samples accumulate across passes — a client connecting later
+        // sees the whole window, not just the newest sample.
+        h.collect().await;
         let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["history"].as_array().unwrap().len(), 2);
+
+        // A failing later pass keeps the previous samples (they age out of
+        // the window on their own) and records the error; with history to
+        // show, the endpoint keeps serving it.
+        std::fs::write(&h.sfile, "1").unwrap();
+        h.collect().await;
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["history"].as_array().unwrap().len(), 2);
+
+        // A compose that rejects `--format json` from the start never has
+        // history: the endpoint reports the failure instead of crashing or
+        // hanging.
+        let h2 = Harness::new();
+        std::fs::write(&h2.sfile, "1").unwrap();
+        h2.collect().await;
+        let (status, _, body) = h2
             .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
             .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
