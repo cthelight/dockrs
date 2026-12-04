@@ -75,7 +75,7 @@ impl std::error::Error for MtimeConflict {}
 /// File mtime in milliseconds since the UNIX epoch (0 if unavailable).
 /// Milliseconds, not nanoseconds, so the value survives a JSON round-trip
 /// through JavaScript without losing precision.
-fn mtime_ms(meta: &fs::Metadata) -> u64 {
+pub(crate) fn mtime_ms(meta: &fs::Metadata) -> u64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

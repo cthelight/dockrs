@@ -48,6 +48,14 @@ compose as usual. Stacks are re-scanned on every request, so dropping in a
 new directory works with no restart. A stack is always run with an explicit
 `--project-name`, so multiple compose files never collide.
 
+`GET /api/stacks` runs `docker compose ps` per stack on every poll, but the
+service list from `docker compose config --services` is cached per compose
+file (keyed by each file's path + mtime): while the compose files are
+unchanged, status polls skip the config call entirely. Editing a compose
+file invalidates the cache automatically — service names can't change via
+`.env` (compose doesn't interpolate variable names), and profiles live in
+the compose file itself, so the mtime covers every way the list can change.
+
 ## Actions
 
 | Button  | Command                                             |

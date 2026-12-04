@@ -387,30 +387,69 @@ fn field<'a>(o: &'a serde_json::Value, a: &str, b: &str) -> Option<&'a str> {
         .or_else(|| o.get(b).and_then(|v| v.as_str()))
 }
 
-pub async fn stack_status(cmd: &ComposeCmd, stack: &Stack) -> StackStatus {
-    let cfg_args = ["config".to_string(), "--services".to_string()];
+/// Compose-file fingerprint: each file's relative path and mtime in ms,
+/// sorted. Unchanged fingerprint ⇒ a cached `config --services` list is
+/// still valid.
+pub type Fingerprint = Vec<(String, u64)>;
+
+/// Cheap fingerprint of a stack's compose file(s). When unchanged, the
+/// `config --services` result computed for it is still valid and can be
+/// reused instead of spawning another compose process on every status poll.
+pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
+    let mut v: Fingerprint = stack
+        .files
+        .iter()
+        .map(|f| {
+            let mtime = std::fs::metadata(stack.dir.join(f))
+                .ok()
+                .map(|m| crate::files::mtime_ms(&m))
+                .unwrap_or(0);
+            (f.clone(), mtime)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Status of a stack for the UI. `defined` may carry a cached list of
+/// service names (from `docker compose config --services`, see
+/// [`compose_fingerprint`]); when `Some`, the config call is skipped.
+/// Returns the status plus the freshly computed service list to cache —
+/// `Some` only when the config call succeeded; failed calls are not cached
+/// so a transient error doesn't stick around until the file changes.
+pub async fn stack_status(
+    cmd: &ComposeCmd,
+    stack: &Stack,
+    defined: Option<Vec<String>>,
+) -> (StackStatus, Option<Vec<String>>) {
     let ps_args = [
         "ps".to_string(),
         "--all".to_string(),
         "--format".to_string(),
         "json".to_string(),
     ];
-    let (cfg, ps) = tokio::join!(
-        cmd.run(stack, &cfg_args, Duration::from_secs(15)),
-        cmd.run(stack, &ps_args, Duration::from_secs(15)),
-    );
 
-    let mut defined: Vec<String> = Vec::new();
-    if let Ok(out) = cfg
-        && out.ok
-    {
-        defined = out
-            .output
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-    }
+    let (defined, to_cache) = match defined {
+        Some(d) => (d, None),
+        None => {
+            let cfg_args = ["config".to_string(), "--services".to_string()];
+            let cfg = cmd.run(stack, &cfg_args, Duration::from_secs(15)).await;
+            let computed = match cfg {
+                Ok(o) if o.ok => Some(
+                    o.output
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<String>>(),
+                ),
+                _ => None,
+            };
+            let defined = computed.clone().unwrap_or_default();
+            (defined, computed)
+        }
+    };
+
+    let ps = cmd.run(stack, &ps_args, Duration::from_secs(15)).await;
     let containers = parse_ps(ps.as_ref().map(|o| o.output.as_str()).unwrap_or(""));
 
     let mut services: Vec<ServiceStatus> = Vec::new();
@@ -440,13 +479,14 @@ pub async fn stack_status(cmd: &ComposeCmd, stack: &Stack) -> StackStatus {
         StackState::Partial
     };
 
-    StackStatus {
+    let status = StackStatus {
         name: stack.name.clone(),
         state,
         services,
         running,
         containers: total,
-    }
+    };
+    (status, to_cache)
 }
 
 fn slot(
@@ -647,6 +687,42 @@ mod tests {
         // The directory won the collision.
         let m = stacks.iter().find(|s| s.name == "mystack").unwrap();
         assert!(m.dir.ends_with("My Stack"), "got {:?}", m.dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_fingerprint_tracks_file_changes() {
+        let dir = std::env::temp_dir().join(format!("dockrs-fingerprint-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stack = Stack {
+            name: "fp".into(),
+            dir: dir.clone(),
+            files: vec!["compose.yml".into(), "compose.override.yml".into()],
+        };
+        std::fs::write(dir.join("compose.yml"), "services: {}\n").unwrap();
+        std::fs::write(dir.join("compose.override.yml"), "services: {}\n").unwrap();
+
+        let fp = compose_fingerprint(&stack);
+        // Sorted by path, mtime recorded for both files.
+        assert_eq!(fp.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["compose.override.yml", "compose.yml"]);
+        assert!(fp.iter().all(|(_, m)| *m > 0));
+
+        // Pinning one file's mtime changes the fingerprint (deterministic,
+        // unlike rewriting, which can land in the same millisecond).
+        let file = std::fs::OpenOptions::new().write(true).open(dir.join("compose.yml")).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        drop(file);
+        let fp2 = compose_fingerprint(&stack);
+        assert_ne!(fp2, fp);
+        assert_eq!(fp2.iter().find(|(f, _)| f == "compose.yml").unwrap().1, 1_000_000);
+
+        // A missing file fingerprints as mtime 0, distinct from a real file.
+        std::fs::remove_file(dir.join("compose.override.yml")).unwrap();
+        let fp3 = compose_fingerprint(&stack);
+        assert_eq!(fp3.iter().find(|(f, _)| f == "compose.override.yml").unwrap().1, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

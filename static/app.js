@@ -39,7 +39,13 @@ async function api(path, opts) {
   return { status: res.status, data };
 }
 
+let refreshing = false;
 async function refresh() {
+  // Overlapping polls (slow response past the interval, or a visibility
+  // change landing mid-request) would duplicate work and can render out of
+  // order; skip instead of queueing.
+  if (refreshing) return;
+  refreshing = true;
   try {
     const [h, r] = await Promise.all([api("/api/health"), api("/api/stacks")]);
     composeAvailable = Boolean(h.data && h.data.compose);
@@ -49,6 +55,8 @@ async function refresh() {
     composeAvailable = false;
     stacks = [];
     lastUpdated = null;
+  } finally {
+    refreshing = false;
   }
   render();
 }
@@ -589,5 +597,12 @@ document.addEventListener("keydown", (e) => {
 });
 
 refresh();
-setInterval(refresh, POLL_MS);
+// Pause polling while the tab is hidden (browsers throttle its timers
+// anyway) and catch up as soon as it becomes visible again.
+setInterval(() => {
+  if (!document.hidden) refresh();
+}, POLL_MS);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
 setInterval(updateMeta, 1000);

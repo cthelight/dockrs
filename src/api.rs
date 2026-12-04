@@ -146,6 +146,11 @@ pub struct AppState {
     /// Background stack actions, polled via `GET /api/jobs/{id}`.
     jobs: Mutex<HashMap<u64, Job>>,
     next_job_id: AtomicU64,
+    /// Per-stack cache of `compose config --services` results: stack name →
+    /// (compose-file fingerprint, service names). Status polls skip the
+    /// config spawn while the fingerprint (compose file paths + mtimes)
+    /// is unchanged — see `stacks::compose_fingerprint`.
+    defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, Vec<String>)>>,
 }
 
 impl AppState {
@@ -156,6 +161,7 @@ impl AppState {
             locks: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(0),
+            defined_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -211,6 +217,46 @@ impl AppState {
     fn get_job(&self, id: u64) -> Option<Job> {
         self.jobs.lock().expect("jobs mutex poisoned").get(&id).cloned()
     }
+
+    /// Snapshot of the cached `compose config --services` lists for the
+    /// given stacks: each stack paired with its compose-file fingerprint
+    /// and the cached service list (if the fingerprint still matches).
+    /// A cache hit lets the status poll skip the `compose config` spawn.
+    ///
+    /// Synchronous on purpose: `MutexGuard` is `!Send`, and even a dropped
+    /// one makes an async fn's future `!Send` (rustc treats it as possibly
+    /// used across awaits), so guards must never enter a handler's state.
+    fn cached_defined(
+        &self,
+        found: &[stacks::Stack],
+    ) -> Vec<(stacks::Stack, stacks::Fingerprint, Option<Vec<String>>)> {
+        let cache = self.defined_cache.lock().expect("defined_cache mutex poisoned");
+        found
+            .iter()
+            .map(|s| {
+                let fp = stacks::compose_fingerprint(s);
+                let defined = cache
+                    .get(&s.name)
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, d)| d.clone());
+                (s.clone(), fp, defined)
+            })
+            .collect()
+    }
+
+    /// Record freshly computed service lists and drop entries for stacks
+    /// that are no longer discovered.
+    fn update_defined_cache(
+        &self,
+        fresh: Vec<(String, stacks::Fingerprint, Vec<String>)>,
+        seen: &std::collections::BTreeSet<String>,
+    ) {
+        let mut cache = self.defined_cache.lock().expect("defined_cache mutex poisoned");
+        for (name, fp, defined) in fresh {
+            cache.insert(name, (fp, defined));
+        }
+        cache.retain(|name, _| seen.contains(name));
+    }
 }
 
 #[derive(Serialize)]
@@ -235,17 +281,35 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
         return (StatusCode::SERVICE_UNAVAILABLE, Json(Vec::<stacks::StackStatus>::new())).into_response();
     };
     let found = stacks::discover(&state.stacks_dir);
-    let mut handles = Vec::with_capacity(found.len());
-    for stack in found {
+
+    // Attach cached service lists (skips `compose config` while the compose
+    // files are unchanged); the cache guard lives in a sync helper so the
+    // handler's future stays Send.
+    let tasks = state.cached_defined(&found);
+
+    let mut handles = Vec::with_capacity(tasks.len());
+    for (stack, fp, defined) in tasks {
         let cmd = cmd.clone();
-        handles.push(tokio::spawn(async move { stacks::stack_status(&cmd, &stack).await }));
+        handles.push(tokio::spawn(async move {
+            let (status, to_cache) = stacks::stack_status(&cmd, &stack, defined).await;
+            (stack.name, fp, status, to_cache)
+        }));
     }
+
     let mut out = Vec::new();
+    let mut fresh = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for h in handles {
-        if let Ok(s) = h.await {
-            out.push(s);
+        if let Ok((name, fp, status, to_cache)) = h.await {
+            seen.insert(name.clone());
+            if let Some(defined) = to_cache {
+                fresh.push((name, fp, defined));
+            }
+            out.push(status);
         }
     }
+    state.update_defined_cache(fresh, &seen);
+
     (StatusCode::OK, Json(out)).into_response()
 }
 
