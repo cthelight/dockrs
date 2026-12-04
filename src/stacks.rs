@@ -100,10 +100,11 @@ pub fn discover(stacks_dir: &Path) -> Vec<Stack> {
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
-            let stem = rel
-                .split_once('.')
-                .map(|(s, _)| s.to_string())
-                .unwrap_or(rel.clone());
+            // `file_stem` strips only the final extension, so a dotted
+            // stem like `api.v2` survives; normalization then drops the
+            // dot exactly as compose does for a directory of that name
+            // (`api.v2` → project `apiv2`, verified against compose).
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
             loose.push(Stack {
                 name: normalize_project_name(&stem),
                 dir: stacks_dir.to_path_buf(),
@@ -699,6 +700,9 @@ mod tests {
         assert_eq!(normalize_project_name("my_app-2"), "my_app-2");
         // Non-ASCII is dropped, like compose.
         assert_eq!(normalize_project_name("Ünicode"), "nicode");
+        // Dots are not valid in project names; compose drops them
+        // (directory `api.v2` → project `apiv2`, verified on this host).
+        assert_eq!(normalize_project_name("api.v2"), "apiv2");
         // Nothing usable left → deterministic fallback.
         assert_eq!(normalize_project_name("!!!"), "stack");
         assert_eq!(normalize_project_name(""), "stack");
@@ -717,10 +721,15 @@ mod tests {
         // Normal loose stack.
         std::fs::create_dir_all(dir.join("api")).unwrap();
         std::fs::write(dir.join("api/compose.yml"), "services: {}\n").unwrap();
+        // Loose file with a dotted stem: the whole stem `api.v2` must
+        // survive truncation-at-the-first-dot and normalize to `apiv2`.
+        std::fs::write(dir.join("api.v2.yml"), "services: {}\n").unwrap();
 
         let stacks = discover(&dir);
         let names: Vec<&str> = stacks.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["api", "mystack"]);
+        assert_eq!(names, ["api", "apiv2", "mystack"]);
+        let v2 = stacks.iter().find(|s| s.name == "apiv2").unwrap();
+        assert_eq!(v2.files, ["api.v2.yml"]);
         // The directory won the collision.
         let m = stacks.iter().find(|s| s.name == "mystack").unwrap();
         assert!(m.dir.ends_with("My Stack"), "got {:?}", m.dir);
