@@ -26,6 +26,10 @@ cargo run
 # open http://localhost:8080
 ```
 
+`cargo run` builds in debug mode, where the UI is served straight from
+`static/` on disk — edit those files and reload, no recompile needed. Release
+builds (`cargo build --release`) embed them into the binary instead.
+
 ## Configuration (env vars)
 
 | Variable          | Default | Meaning                                          |

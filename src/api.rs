@@ -10,49 +10,45 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use rust_embed::RustEmbed;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::files::{self, FileRead};
 use crate::stacks;
 
-const INDEX_HTML: &str = include_str!("../static/index.html");
-const STYLE_CSS: &str = include_str!("../static/style.css");
-const APP_JS: &str = include_str!("../static/app.js");
-const HIGHLIGHT_JS: &str = include_str!("../static/highlight.js");
+/// The web client's static files (`static/` in the crate root), served by the
+/// router below. With rust-embed's default behaviour, debug builds read them
+/// from disk on every request — so editing `static/` needs no recompile —
+/// while release builds embed them into the binary.
+#[derive(RustEmbed)]
+#[folder = "static/"]
+struct Assets;
 
 /// Request body cap (see the DefaultBodyLimit layer in `router`).
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Deterministic 64-bit FNV-1a hash of the content, used to build an asset
-/// ETag. Computed once at router construction and stable across runs, so an
-/// unchanged asset keeps the same ETag after a restart (no needless refetch).
-fn content_etag(content: &str) -> String {
+/// ETag. Derived from the bytes actually served, so an unchanged asset keeps
+/// the same ETag across runs and restarts (no needless refetch), and in debug
+/// builds the ETag tracks on-disk edits automatically.
+fn content_etag(content: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in content.bytes() {
-        hash ^= u64::from(b);
+    for b in content {
+        hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("\"dockrs-{hash:016x}\"")
 }
 
-/// Promotes a runtime-computed ETag to `&'static str`. The router is built
-/// once and the ETag lives for the process lifetime, so this one-time
-/// allocation is effectively static data — and a `&'static str` is `Copy`,
-/// which keeps the handler closures simple to write.
-fn static_etag(content: &str) -> &'static str {
-    Box::leak(content_etag(content).into_boxed_str())
-}
-
-/// Serves an embedded static asset with conditional-GET support: browsers send
+/// Serves a static asset with conditional-GET support: browsers send
 /// `If-None-Match` on reload, and a matching ETag (or `*`) gets a 304 with no
 /// body, so unchanged assets cost almost nothing on repeated loads.
-async fn serve_asset(
-    headers: &HeaderMap,
-    content: &'static str,
-    mime: &str,
-    etag: &str,
-) -> Response {
+fn serve_asset(headers: &HeaderMap, path: &str, mime: &str) -> Response {
+    let Some(file) = Assets::get(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let etag = content_etag(&file.data);
     let unchanged = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -60,57 +56,53 @@ async fn serve_asset(
     if unchanged {
         return StatusCode::NOT_MODIFIED.into_response();
     }
+    // In debug the data is an owned `Vec` read from disk, so `into_owned` is
+    // a no-op move; in release it's a borrowed static slice, so this copies it
+    // into a `Vec`. The assets are a few tens of KiB at most, so the copy is
+    // negligible.
+    let body = file.data.into_owned();
     (
         [
             (header::CONTENT_TYPE, mime),
-            (header::ETAG, etag),
+            (header::ETAG, etag.as_str()),
             // Revalidate on every load so the client code can never drift from
             // the server; a matching ETag turns the check into a bodiless 304.
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        content,
+        body,
     )
         .into_response()
 }
 
-/// Builds the full HTTP router, including the embedded static assets.
+/// Builds the full HTTP router, including the static assets. The assets come
+/// from `static/` via rust-embed: read from disk per request in debug builds
+/// (so client edits need no recompile) and embedded into the binary in
+/// release. ETags are content hashes, so browsers can revalidate cheaply and
+/// always run the client that matches the server.
 pub fn router(state: Arc<AppState>) -> Router {
-    // ETags are content hashes computed once; they change only when the
-    // embedded assets change (i.e. on rebuild), so browsers can revalidate
-    // cheaply and always run the client that matches the server.
-    let etag_index = static_etag(INDEX_HTML);
-    let etag_style = static_etag(STYLE_CSS);
-    let etag_app = static_etag(APP_JS);
-    let etag_highlight = static_etag(HIGHLIGHT_JS);
     Router::new()
         .route(
             "/",
-            get(move |headers: HeaderMap| async move {
-                serve_asset(&headers, INDEX_HTML, "text/html; charset=utf-8", etag_index).await
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "index.html", "text/html; charset=utf-8")
             }),
         )
         .route(
             "/style.css",
-            get(move |headers: HeaderMap| async move {
-                serve_asset(&headers, STYLE_CSS, "text/css; charset=utf-8", etag_style).await
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "style.css", "text/css; charset=utf-8")
             }),
         )
         .route(
             "/app.js",
-            get(move |headers: HeaderMap| async move {
-                serve_asset(&headers, APP_JS, "text/javascript; charset=utf-8", etag_app).await
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "app.js", "text/javascript; charset=utf-8")
             }),
         )
         .route(
             "/highlight.js",
-            get(move |headers: HeaderMap| async move {
-                serve_asset(
-                    &headers,
-                    HIGHLIGHT_JS,
-                    "text/javascript; charset=utf-8",
-                    etag_highlight,
-                )
-                .await
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "highlight.js", "text/javascript; charset=utf-8")
             }),
         )
         .route("/api/health", get(health))
