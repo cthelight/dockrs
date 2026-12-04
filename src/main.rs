@@ -14,7 +14,9 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
-    let host = std::env::var("DOCKRS_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    // Local-only by default: the app has no auth, so exposing it should be
+    // an explicit choice.
+    let host = std::env::var("DOCKRS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port: u16 = std::env::var("DOCKRS_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -23,10 +25,9 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("DOCKRS_STACKS_DIR").unwrap_or_else(|_| "stacks".to_string()),
     );
 
-    if host == "0.0.0.0" {
+    if !host.starts_with("127.") && host != "::1" && host != "localhost" {
         tracing::warn!(
-            "binding to 0.0.0.0 with no auth — anyone on your network can control Docker. \
-             set DOCKRS_HOST=127.0.0.1 for local-only use"
+            "binding to {host} with no auth — anyone who can reach this port can control Docker"
         );
     }
 

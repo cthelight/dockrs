@@ -29,7 +29,11 @@ function esc(s) {
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const headers = new Headers(opts && opts.headers);
+  // Mutating endpoints require this custom header (CSRF protection);
+  // cross-site forms can't set it.
+  headers.set("x-dockrs", "1");
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
   const ct = res.headers.get("content-type") || "";
   const data = ct.includes("application/json") ? await res.json() : await res.text();
   return { status: res.status, data };

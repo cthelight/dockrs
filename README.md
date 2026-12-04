@@ -27,7 +27,7 @@ cargo run
 
 | Variable          | Default | Meaning                                          |
 |-------------------|---------|--------------------------------------------------|
-| `DOCKRS_HOST`     | `0.0.0.0` | Bind address. Use `127.0.0.1` for local-only.  |
+| `DOCKRS_HOST`     | `127.0.0.1` | Bind address. Local-only by default; set `0.0.0.0` to expose (no auth!). |
 | `DOCKRS_PORT`     | `8080`  | Port                                             |
 | `DOCKRS_STACKS_DIR` | `stacks` | Directory scanned for stacks                   |
 | `RUST_LOG`        | `info`  | e.g. `RUST_LOG=dockrs=debug,info`                |
@@ -99,8 +99,11 @@ PUT  /api/stacks/{name}/file                         (save; body {path, content}
 
 There is **no authentication by design**. The app talks to the Docker daemon
 directly, so anyone who can reach it can control your containers (and, via
-the daemon, effectively your host). Keep it on a trusted network, or set
-`DOCKRS_HOST=127.0.0.1`.
+the daemon, effectively your host). It therefore binds to `127.0.0.1` by
+default; set `DOCKRS_HOST=0.0.0.0` only on a trusted network or behind your
+own auth proxy. Mutating API calls additionally require a custom `x-dockrs`
+header, which blocks classic CSRF from other websites (the bundled UI sets
+it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
 
 ## Roadmap
 

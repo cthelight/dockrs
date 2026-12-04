@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
@@ -73,7 +74,25 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
+        .layer(axum::middleware::from_fn(require_dockrs_header))
         .with_state(state)
+}
+
+/// Mutating requests must carry a custom `x-dockrs` header. Cross-site HTML
+/// forms can only issue "simple" requests — no custom headers, and adding
+/// one would trigger a CORS preflight this server never answers — so this
+/// blocks classic CSRF without cookies or tokens (the app has no auth by
+/// design). The bundled client sets the header on every request.
+async fn require_dockrs_header(req: Request, next: Next) -> Response {
+    let mutating = matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
+    if mutating && !req.headers().contains_key("x-dockrs") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "missing x-dockrs header" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Maximum number of finished jobs kept for polling; older ones are evicted.
