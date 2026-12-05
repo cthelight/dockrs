@@ -8,6 +8,7 @@
 #   make push-docs       publish DOCKERHUB.md as the Docker Hub repo description
 #                        (reuses the `docker login` credential; needs curl + jq)
 #   make dev             build for this machine's arch only, load into docker
+#   make check           verify locally: fmt, clippy, tests, release build
 #   make login           docker login (needed once before `make push`)
 #   make clean           remove dist/
 #
@@ -82,6 +83,7 @@ help:
 	@echo "  make push      build all platforms and push (needs: make login)"
 	@echo "  make push-docs publish DOCKERHUB.md as the Hub repo description"
 	@echo "  make dev       build+load for this machine only (fast iteration)"
+	@echo "  make check     verify locally: fmt, clippy, tests, release build"
 	@echo "  make clean     remove $(DIST)/"
 	@echo ""
 	@echo "override any setting on the command line, e.g.:"
@@ -152,6 +154,18 @@ push: builder
 dev:
 	docker buildx build --platform $(NATIVE) --load \
 		--tag $(IMAGE):dev .
+
+# Local verification — everything a change should pass before it ships.
+# The release check is the point: debug builds compile out the
+# #[cfg(not(debug_assertions))] paths (the asset ETag cache, for one), so
+# only a release-mode check proves they still build — debug-only runs are
+# blind to them, which once let a release-only break go unnoticed.
+.PHONY: check
+check:
+	cargo fmt -- --check
+	cargo clippy --all-targets -- -D warnings
+	cargo test
+	cargo check --release
 
 .PHONY: login
 login:
