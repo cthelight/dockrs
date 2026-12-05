@@ -325,6 +325,20 @@
   </div>
 </div>
 
+<!-- Stack-level terminal entry: which container to attach to? Only shown
+     when the stack has more than one attachable service — a single running
+     service short-circuits straight into the terminal dialog. -->
+<div id="term-svc-overlay" class="overlay hidden">
+  <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="term-svc-title" tabindex="-1">
+    <h2 id="term-svc-title">Terminal</h2>
+    <p class="add-hint">Which service&rsquo;s container do you want to attach to?</p>
+    <div id="term-svc-list" class="term-suggest" role="group" aria-label="Services with running containers"></div>
+    <div class="confirm-actions">
+      <button class="btn" id="term-svc-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
 <!-- Interactive terminal: one dialog, two stages. The pick stage asks which
      shell to run — the server probes the running container and offers the
      shells that exist there, while the field always accepts a manual path.

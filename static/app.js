@@ -7,7 +7,7 @@ const POLL_MS = 2000;
 // Health (compose presence + version) changes about as often as a Docker
 // install does — it gets its own slow timer, not every stack poll.
 const HEALTH_POLL_MS = 30000;
-const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update: "Update", build: "Build", down: "Down", logs: "Logs", files: "Files" };
+const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update: "Update", build: "Build", down: "Down", logs: "Logs", files: "Files", term: "Terminal" };
 const ACTION_TITLES = {
   start: "up -d (create + start)",
   stop: "stop containers",
@@ -219,6 +219,7 @@ function leaveDetail() {
   // A terminal session belongs to this page's service — never carry one
   // across stacks. (The overlay blocks navigation while it's open; this
   // is the belt to those suspenders.)
+  if (termSvcOpen()) closeTermSvcPicker();
   if (termOpen()) closeTerm();
 }
 
@@ -569,6 +570,23 @@ function svcTermBtn(s, sv) {
   return `<button class="svc-act" data-sact="term" data-svc="${esc(sv.name)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}</button>`;
 }
 
+/* The detail page's stack-level Terminal button — the discoverable way
+   into the terminal. Not a compose action (no job, no compose CLI): it
+   opens the terminal flow, which asks which service when the stack has a
+   choice and goes straight in when there is exactly one. Services count
+   exactly as they do on the chips (defined, something running). */
+function detailTermBtn(s) {
+  const svc = attachableServices(s);
+  const disabled = apiFailed || svc.length === 0;
+  const title =
+    svc.length === 1
+      ? `open a terminal in ${svc[0].name}'s container`
+      : svc.length > 1
+        ? "open a terminal in one of the stack's running containers"
+        : "no running containers — nothing to attach to";
+  return `<button class="btn" data-act="term" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}${ACTION_LABELS.term}</button>`;
+}
+
 /* Status word colors for single-state services. */
 const SVC_STATE_CLASS = {
   running: "st-ok", healthy: "st-ok",
@@ -712,11 +730,13 @@ function renderDetail() {
     // reads route.stack, so the buttons never need rebuilding to follow
     // the current stack. Build only makes sense on a stack that actually
     // defines a `build:` section — an image-only stack's Build would be a
-    // compose no-op, so the button is left off entirely.
-    const actionsHtml = DETAIL_ACTIONS
-      .filter((a) => a !== "build" || s.buildable)
-      .map((a) => actionBtn(s, a))
-      .join("");
+    // compose no-op, so the button is left off entirely. The Terminal
+    // button rides along at the end: same bar, but not a compose action —
+    // it opens the terminal flow (see openTermFlow).
+    const actionsHtml =
+      DETAIL_ACTIONS.filter((a) => a !== "build" || s.buildable)
+        .map((a) => actionBtn(s, a))
+        .join("") + detailTermBtn(s);
     if (actionsSig !== actionsHtml) {
       actionsSig = actionsHtml;
       actions.innerHTML = actionsHtml;
@@ -938,7 +958,7 @@ function confirmOpen() {
 function syncModalScroll() {
   document.body.classList.toggle(
     "modal-open",
-    confirmOpen() || addOpen() || helpOpen() || termOpen()
+    confirmOpen() || addOpen() || helpOpen() || termSvcOpen() || termOpen()
   );
 }
 
@@ -1481,6 +1501,67 @@ function termTheme() {
 // Re-skin a running terminal after a theme toggle (no-op otherwise).
 function retintTerminal() {
   if (term) term.options.theme = termTheme();
+}
+
+/* ----- stack-level entry: which service? ----- */
+
+/* Services of `s` whose container can be attached to — the same gating as
+   the chip's terminal button: defined in compose and something running.
+   (Server reachability is the callers' concern: the button disables on
+   apiFailed, the dialog reports a probe failure inline.) */
+function attachableServices(s) {
+  return (s && s.services ? s.services : []).filter((sv) => sv.running > 0 && sv.defined);
+}
+
+function termSvcOpen() {
+  return !$("term-svc-overlay").classList.contains("hidden");
+}
+
+let termSvcStack = null; // stack the open picker belongs to
+
+/* The detail page's Terminal button: one attachable service short-circuits
+   straight into the terminal dialog; several opens the picker; none (a
+   stale click on a just-disabled button) reports instead of opening a
+   dialog that has nothing to attach to. */
+function openTermFlow(stack) {
+  const svc = attachableServices(stacks.find((x) => x.name === stack));
+  if (svc.length === 0) {
+    toast(`No running containers in “${stack}” — nothing to attach to`, "error");
+    return;
+  }
+  if (svc.length === 1) return openTermDialog(stack, svc[0].name);
+  openTermSvcPicker(stack);
+}
+
+function openTermSvcPicker(stack) {
+  const svc = attachableServices(stacks.find((x) => x.name === stack));
+  // The state may have moved between the render and the click: re-check
+  // and take the short-circuit path if the choice has disappeared.
+  if (svc.length === 0) {
+    toast(`No running containers in “${stack}” — nothing to attach to`, "error");
+    return;
+  }
+  if (svc.length === 1) return openTermDialog(stack, svc[0].name);
+  termSvcStack = stack;
+  $("term-svc-title").textContent = `Terminal — ${stack}`;
+  $("term-svc-list").innerHTML = svc
+    .map(
+      (sv) =>
+        `<button type="button" class="term-chip" data-tsvc="${esc(sv.name)}">${esc(sv.name)}</button>`
+    )
+    .join("");
+  $("term-svc-overlay").classList.remove("hidden");
+  syncModalScroll();
+  rememberFocus();
+  focusDialog("term-svc-overlay");
+}
+
+function closeTermSvcPicker() {
+  if (!termSvcOpen()) return;
+  termSvcStack = null;
+  $("term-svc-overlay").classList.add("hidden");
+  syncModalScroll();
+  restoreFocus(null, null);
 }
 
 /* ----- pick stage ----- */
@@ -2945,9 +3026,11 @@ document.addEventListener("keydown", (e) => {
           ? $("rename-overlay")
           : helpOpen()
             ? $("help-overlay")
-            : termOpen()
-              ? $("term-overlay")
-              : null;
+            : termSvcOpen()
+              ? $("term-svc-overlay")
+              : termOpen()
+                ? $("term-overlay")
+                : null;
   if (!overlay) return;
   const panel = dialogPanel(overlay);
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
@@ -2980,6 +3063,7 @@ document.addEventListener("keydown", (e) => {
     else if (newFileOpen()) closeNewFileDialog();
     else if (renameOpen()) closeRenameDialog();
     else if (helpOpen()) closeHelp();
+    else if (termSvcOpen()) closeTermSvcPicker();
     else if (termOpen()) {
       // In the run stage Esc belongs to the terminal (shells and pagers
       // use it); only the pick stage treats it as "close the dialog".
@@ -2992,7 +3076,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || termOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || termSvcOpen() || termOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -3129,7 +3213,11 @@ $("stack-list").addEventListener("click", async (e) => {
 
 $("detail-actions").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
-  if (btn) onAction(route.stack, btn.dataset.act);
+  if (!btn) return;
+  // The terminal is not an action: it opens the flow (picker when the
+  // stack has a choice, straight into the dialog when it doesn't).
+  if (btn.dataset.act === "term") return openTermFlow(route.stack);
+  onAction(route.stack, btn.dataset.act);
 });
 /* Per-service action buttons live in the detail page's service chips.
    Delegated like every polled region: the chips are rewritten in place
@@ -3223,6 +3311,20 @@ $("help-open").addEventListener("click", openHelp);
 $("help-close").addEventListener("click", closeHelp);
 $("help-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeHelp();
+});
+
+// The stack-level picker: a pill names the service to attach to — it
+// closes the picker and opens the terminal dialog for that service.
+$("term-svc-cancel").addEventListener("click", closeTermSvcPicker);
+$("term-svc-overlay").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeTermSvcPicker();
+});
+$("term-svc-list").addEventListener("click", (e) => {
+  const chip = e.target.closest(".term-chip");
+  if (!chip || !termSvcStack) return;
+  const stack = termSvcStack;
+  closeTermSvcPicker();
+  openTermDialog(stack, chip.dataset.tsvc);
 });
 
 $("term-pick-cancel").addEventListener("click", closeTerm);
