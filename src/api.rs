@@ -140,7 +140,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stacks", get(list_stacks).post(create_stack))
         .route(
             "/api/stacks/{name}/files",
-            get(list_files).post(create_file_entry),
+            get(list_files)
+                .post(create_file_entry)
+                .patch(rename_file_entry)
+                .delete(delete_file_entry),
         )
         .route("/api/stacks/{name}/file", get(get_file).put(put_file))
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
@@ -1586,6 +1589,62 @@ pub async fn create_file_entry(
             Json(json!({ "ok": true, "path": entry.path, "is_dir": entry.is_dir })),
         )
             .into_response(),
+        Err(e) => files_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct RenameFile {
+    pub from: String,
+    pub to: String,
+}
+
+/// PATCH /api/stacks/{name}/files — rename (or move) an entry inside a
+/// stack's directory. Body: {from, to}.
+///
+/// Missing parent directories of the target are created; an existing
+/// target is a 409, never overwritten (see [`files::rename_entry`]).
+pub async fn rename_file_entry(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<RenameFile>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    let dir = stack.dir;
+    let RenameFile { from, to } = body;
+    let renamed = blocking_files(move || files::rename_entry(&dir, &from, &to)).await;
+    match renamed {
+        Ok(r) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "from": r.from, "to": r.to, "is_dir": r.is_dir })),
+        )
+            .into_response(),
+        Err(e) => files_error(e),
+    }
+}
+
+/// DELETE /api/stacks/{name}/files?path=… — delete one entry: a file, or
+/// a directory that is empty (409 otherwise — recursive deletion is never
+/// offered). Returns the deleted path.
+pub async fn delete_file_entry(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    let Some(rel) = q.path.as_deref().filter(|p| !p.is_empty()) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing `path` parameter".into());
+    };
+    let rel = rel.to_string();
+    let dir = stack.dir;
+    // The clone feeds the blocking task; `rel` stays here for the response.
+    let rel_io = rel.clone();
+    match blocking_files(move || files::delete_entry(&dir, &rel_io)).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "path": rel }))).into_response(),
         Err(e) => files_error(e),
     }
 }
@@ -3656,6 +3715,207 @@ esac
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!h.stack_dir.join("x.txt").exists());
+    }
+
+    /// A PATCH with a JSON body, carrying the `Content-Type` the bundled
+    /// client sends (the `Json` extractor rejects bodies without it).
+    fn patch_json(uri: &str, body: &str, extra: &[(&str, &str)]) -> Request<Body> {
+        let mut headers = vec![("content-type", "application/json")];
+        headers.extend_from_slice(extra);
+        request(Method::PATCH, uri, body, &headers)
+    }
+
+    #[tokio::test]
+    async fn rename_file_entry_roundtrip() {
+        let h = Harness::new();
+        // Create a file, then rename it into a new subdirectory.
+        let body = json!({"name": "app.conf"});
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let body = json!({"from": "app.conf", "to": "conf.d/app.conf"});
+        let (status, _, body) = h
+            .send(patch_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["from"], "app.conf");
+        assert_eq!(v["to"], "conf.d/app.conf");
+        assert_eq!(v["is_dir"], false);
+        assert!(!h.stack_dir.join("app.conf").exists());
+        assert!(h.stack_dir.join("conf.d/app.conf").is_file());
+
+        // A collision is a 409 and a missing source a 404; an escaping
+        // target a 400 — none touches the disk.
+        let body = json!({"from": "conf.d/app.conf", "to": "compose.yml"});
+        let (status, _, _) = h
+            .send(patch_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let body = json!({"from": "nope.txt", "to": "x.txt"});
+        let (status, _, _) = h
+            .send(patch_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body = json!({"from": "conf.d/app.conf", "to": "../escape.txt"});
+        let (status, _, _) = h
+            .send(patch_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!h.stack_dir.parent().unwrap().join("escape.txt").exists());
+
+        // The listing follows the rename: new path present, old one gone.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let files = v["files"].as_array().unwrap();
+        assert!(files.iter().any(|f| f["path"] == "conf.d/app.conf"));
+        assert!(!files.iter().any(|f| f["path"] == "app.conf"));
+    }
+
+    #[tokio::test]
+    async fn delete_file_entry_roundtrip() {
+        let h = Harness::new();
+        // Create a file and delete it through the API.
+        let body = json!({"name": "gone.txt"});
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _, body) = h
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/faketest/files?path=gone.txt",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["path"], "gone.txt");
+        assert!(!h.stack_dir.join("gone.txt").exists());
+        // The listing no longer shows it.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "gone.txt")
+        );
+
+        // A directory is deleted only once empty.
+        for name in ["data/", "data/keep.txt"] {
+            let body = json!({"name": name});
+            let (status, _, _) = h
+                .send(post_json(
+                    "/api/stacks/faketest/files",
+                    &body.to_string(),
+                    CSRF,
+                ))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "creating `{name}`");
+        }
+        let (status, _, body) = h
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/faketest/files?path=data",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("not empty"));
+        assert!(h.stack_dir.join("data/keep.txt").is_file());
+        let (status, _, _) = h
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/faketest/files?path=data/keep.txt",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = h
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/faketest/files?path=data",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!h.stack_dir.join("data").exists());
+
+        // Guards: missing `path` is a 400, unknown stack a 404, and the
+        // CSRF gate applies like every mutating route.
+        let (status, _, _) = h
+            .send(request(Method::DELETE, "/api/stacks/faketest/files", "", CSRF))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = h
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/nope/files?path=x",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body = json!({"name": "keepme.txt"});
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _, _) = h
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/faketest/files?path=keepme.txt",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(h.stack_dir.join("keepme.txt").is_file());
     }
 
     #[tokio::test]

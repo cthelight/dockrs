@@ -421,50 +421,36 @@ pub struct CreatedEntry {
     pub is_dir: bool,
 }
 
-/// Creates a new empty file — or a directory, when `name` ends in `/` —
-/// inside `stack_dir`, making parent directories as needed.
-///
-/// Safety follows [`safe_join`]: only plain relative components are
-/// accepted (no `..`, no absolute paths), and every existing intermediate
-/// directory is checked to be a real directory rather than a symlink, so
-/// creation can never follow a link out of the stack directory. An entry
-/// already at the target path (a symlink included — creating through it
-/// would follow the link) is a [`Conflict`], never overwritten.
-pub fn create_entry(stack_dir: &Path, name: &str) -> Result<CreatedEntry> {
-    // A trailing slash means "make a directory"; repeated slashes carry
-    // the same intent ("a/b//" is still "a/b/").
-    let is_dir = name.ends_with('/');
-    let trimmed = name.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(BadRequest("empty path".into()).into());
-    }
-    let p = Path::new(trimmed);
+/// Validates a relative entry path and flattens it to owned components:
+/// rejects empty paths, absolute paths, and anything with a non-`Normal`
+/// component (`..`, a leading `/` or `.`) — the same rule [`safe_join`]
+/// enforces. Interior `.` and repeated slashes are normalized away by
+/// `Path`, exactly as in [`safe_join`], so `a/./b` reads as `a/b`.
+fn checked_components(name: &str) -> Result<Vec<String>> {
+    let p = Path::new(name);
     if p.is_absolute() {
         return Err(BadRequest("absolute paths are not allowed".into()).into());
     }
-    // Same component rule as safe_join: plain relative names only.
+    let mut comps = Vec::new();
     for c in p.components() {
-        if !matches!(c, Component::Normal(_)) {
-            return Err(BadRequest(format!("invalid path `{name}`")).into());
+        match c {
+            Component::Normal(s) => comps.push(s.to_string_lossy().into_owned()),
+            // RootDir, CurDir, ParentDir: traversal or nonsense.
+            _ => return Err(BadRequest(format!("invalid path `{name}`")).into()),
         }
     }
-    let root = stack_dir
-        .canonicalize()
-        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
+    if comps.is_empty() {
+        return Err(BadRequest("empty path".into()).into());
+    }
+    Ok(comps)
+}
 
-    // Flatten to owned components (validated above, so every one is
-    // Normal) and walk the parents, creating directories as needed. Each
-    // existing level must be a real directory: a symlink is refused even
-    // when it points back inside the stack, matching safe_join's
-    // no-symlinks rule.
-    let comps: Vec<String> = p
-        .components()
-        .map(|c| match c {
-            Component::Normal(s) => s.to_string_lossy().into_owned(),
-            _ => unreachable!("components validated above"),
-        })
-        .collect();
-    let mut cur = root.clone();
+/// Resolves the parent directory of the last component of `comps` under
+/// `root`, creating missing levels as needed. Each existing level must be
+/// a real directory: a symlink is refused even when it points back inside
+/// the stack, matching [`safe_join`]'s no-symlinks rule.
+fn creating_parent(root: &Path, comps: &[String]) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
     for part in &comps[..comps.len() - 1] {
         cur = cur.join(part);
         match fs::symlink_metadata(&cur) {
@@ -478,8 +464,47 @@ pub fn create_entry(stack_dir: &Path, name: &str) -> Result<CreatedEntry> {
             }
         }
     }
+    Ok(cur)
+}
 
-    let target = cur.join(&comps[comps.len() - 1]);
+/// Like [`creating_parent`], but for operations on an entry that must
+/// already exist: every parent level must exist and be a real directory
+/// (no symlinks). A missing or wrong-type level means the entry itself
+/// does not exist, so the whole path is a [`FileNotFound`].
+fn existing_parent(root: &Path, comps: &[String], name: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for part in &comps[..comps.len() - 1] {
+        cur = cur.join(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            _ => {
+                return Err(FileNotFound(format!("`{name}` not found in this stack")).into());
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Creates a new empty file — or a directory, when `name` ends in `/` —
+/// inside `stack_dir`, making parent directories as needed.
+///
+/// Safety follows [`safe_join`]: only plain relative components are
+/// accepted (no `..`, no absolute paths), and every existing intermediate
+/// directory is checked to be a real directory rather than a symlink, so
+/// creation can never follow a link out of the stack directory. An entry
+/// already at the target path (a symlink included — creating through it
+/// would follow the link) is a [`Conflict`], never overwritten.
+pub fn create_entry(stack_dir: &Path, name: &str) -> Result<CreatedEntry> {
+    // A trailing slash means "make a directory"; repeated slashes carry
+    // the same intent ("a/b//" is still "a/b/").
+    let is_dir = name.ends_with('/');
+    let comps = checked_components(name)?;
+    let root = stack_dir
+        .canonicalize()
+        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
+    let parent = creating_parent(&root, &comps)?;
+
+    let target = parent.join(&comps[comps.len() - 1]);
     // symlink_metadata, not metadata: a symlink at the target counts as
     // existing — creating "through" it would follow the link.
     if fs::symlink_metadata(&target).is_ok() {
@@ -501,6 +526,103 @@ pub fn create_entry(stack_dir: &Path, name: &str) -> Result<CreatedEntry> {
         path: comps.join("/"),
         is_dir,
     })
+}
+
+/// Result of [`rename_entry`]: the old and new normalized paths
+/// (slash-separated, relative to the stack directory) and the entry's kind.
+#[derive(Debug)]
+pub struct RenamedEntry {
+    pub from: String,
+    pub to: String,
+    pub is_dir: bool,
+}
+
+/// Renames (or moves) an entry inside `stack_dir`; missing parent
+/// directories of the target are created, so `app.conf` can move into a
+/// new `conf.d/` in one step. Directories move with their contents.
+///
+/// Safety follows [`safe_join`]: only plain relative components on either
+/// side, and every existing intermediate directory must be a real
+/// directory rather than a symlink. The source must exist and must not
+/// itself be a symlink; an entry already at the target (a symlink
+/// included) is a [`Conflict`] — rename never overwrites.
+pub fn rename_entry(stack_dir: &Path, from: &str, to: &str) -> Result<RenamedEntry> {
+    let from_comps = checked_components(from)?;
+    let to_comps = checked_components(to)?;
+    let root = stack_dir
+        .canonicalize()
+        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
+
+    let src_parent = existing_parent(&root, &from_comps, from)?;
+    let src = src_parent.join(&from_comps[from_comps.len() - 1]);
+    // symlink_metadata, not metadata: a symlink source is refused rather
+    // than moved — the no-symlinks rule keeps the model simple, and the
+    // file list never shows one anyway.
+    let src_meta = fs::symlink_metadata(&src).map_err(|_| {
+        anyhow::Error::new(FileNotFound(format!("`{from}` not found in this stack")))
+    })?;
+    if src_meta.file_type().is_symlink() {
+        return Err(BadRequest(format!("`{from}` is a symlink")).into());
+    }
+    let is_dir = src_meta.is_dir();
+
+    let dst_parent = creating_parent(&root, &to_comps)?;
+    let dst = dst_parent.join(&to_comps[to_comps.len() - 1]);
+    // Moving a directory under itself would fail at the OS level with an
+    // opaque EINVAL; refuse it up front with a clear message. Component-
+    // wise starts_with, so "a" → "ab" is not caught by this.
+    if is_dir && dst.starts_with(&src) {
+        return Err(BadRequest(format!("`{from}` cannot be moved into itself")).into());
+    }
+    if fs::symlink_metadata(&dst).is_ok() {
+        return Err(Conflict(format!("`{to}` already exists in this stack")).into());
+    }
+    fs::rename(&src, &dst).with_context(|| format!("failed to rename `{from}` to `{to}`"))?;
+    Ok(RenamedEntry {
+        from: from_comps.join("/"),
+        to: to_comps.join("/"),
+        is_dir,
+    })
+}
+
+/// Deletes an entry — a file, or a directory that is empty — from
+/// `stack_dir`.
+///
+/// Safety follows [`safe_join`]: only plain relative components, and no
+/// symlinks at any level, the entry itself included (unlinking a link is
+/// safe, but the rule keeps the model uniform). A non-empty directory is
+/// a [`Conflict`]: recursive deletion is never offered, so one slip can't
+/// take a stack's data with it.
+pub fn delete_entry(stack_dir: &Path, name: &str) -> Result<()> {
+    let comps = checked_components(name)?;
+    let root = stack_dir
+        .canonicalize()
+        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
+    let parent = existing_parent(&root, &comps, name)?;
+    let target = parent.join(&comps[comps.len() - 1]);
+    let meta = fs::symlink_metadata(&target).map_err(|_| {
+        anyhow::Error::new(FileNotFound(format!("`{name}` not found in this stack")))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(BadRequest(format!("`{name}` is a symlink")).into());
+    }
+    if meta.is_dir() {
+        match fs::remove_dir(&target) {
+            Ok(()) => Ok(()),
+            // remove_dir fails on a non-empty directory: that is the
+            // refusal, mapped to a precise status — the contents stay.
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(Conflict(
+                format!("`{name}` is not empty — delete its files first"),
+            )
+            .into()),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete `{name}`"))),
+        }
+    } else if meta.is_file() {
+        fs::remove_file(&target).with_context(|| format!("failed to delete `{name}`"))?;
+        Ok(())
+    } else {
+        Err(BadRequest(format!("`{name}` is not a file or directory")).into())
+    }
 }
 
 #[cfg(test)]
@@ -824,6 +946,150 @@ mod tests {
         fs::write(dir.join("f.txt"), "x").unwrap();
         let e = create_entry(&dir, "f.txt/child").unwrap_err();
         assert!(e.downcast_ref::<BadRequest>().is_some(), "got: {e}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn rename_moves_files_dirs_and_creates_parents() {
+        let dir = tmpdir("rename");
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        // A plain rename within the directory; the reported paths are
+        // normalized.
+        let r = rename_entry(&dir, "a.txt", "b.txt").unwrap();
+        assert_eq!(r.from, "a.txt");
+        assert_eq!(r.to, "b.txt");
+        assert!(!r.is_dir);
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "x");
+        // Missing parents of the target are created; a directory (with
+        // its contents) moves across directories in one step.
+        fs::create_dir(dir.join("old")).unwrap();
+        fs::write(dir.join("old/inner.txt"), "y").unwrap();
+        let r = rename_entry(&dir, "old", "deep/new/old").unwrap();
+        assert!(r.is_dir);
+        assert_eq!(r.to, "deep/new/old");
+        assert_eq!(fs::read_to_string(dir.join("deep/new/old/inner.txt")).unwrap(), "y");
+        assert!(!dir.join("old").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_rejects_unsafe_paths_and_overwrites() {
+        let dir = tmpdir("rename-bad");
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        fs::write(dir.join("keep.txt"), "k").unwrap();
+        for (from, to) in [
+            ("", "x"),
+            ("a.txt", ""),
+            ("../evil", "x"),
+            ("a.txt", "../evil"),
+            ("/etc/passwd", "x"),
+            ("a.txt", "/tmp/x"),
+        ] {
+            let e = rename_entry(&dir, from, to).unwrap_err();
+            assert!(
+                e.downcast_ref::<BadRequest>().is_some(),
+                "`{from}` → `{to}` → {e}"
+            );
+        }
+        // The target existing is a conflict, a missing source a 404 —
+        // neither touches the disk.
+        let e = rename_entry(&dir, "a.txt", "keep.txt").unwrap_err();
+        assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
+        let e = rename_entry(&dir, "nope.txt", "x").unwrap_err();
+        assert!(e.downcast_ref::<FileNotFound>().is_some(), "got: {e}");
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(dir.join("keep.txt")).unwrap(), "k");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_symlinks_and_self_moves() {
+        let dir = tmpdir("rename-links");
+        let outside = tmpdir("rename-links-out");
+        #[cfg(unix)]
+        {
+            // A symlink source is refused, not moved.
+            std::os::unix::fs::symlink(outside.join("f.txt"), dir.join("link.txt")).unwrap();
+            let e = rename_entry(&dir, "link.txt", "moved.txt").unwrap_err();
+            assert!(e.downcast_ref::<BadRequest>().is_some(), "got: {e}");
+            // A symlinked parent directory blocks the source path.
+            std::os::unix::fs::symlink(&outside, dir.join("dirlink")).unwrap();
+            let e = rename_entry(&dir, "dirlink/inside.txt", "x").unwrap_err();
+            assert!(e.downcast_ref::<FileNotFound>().is_some(), "got: {e}");
+            // A symlink at the target counts as existing: conflict.
+            std::os::unix::fs::symlink(outside.join("f.txt"), dir.join("taken.txt")).unwrap();
+            fs::write(dir.join("a.txt"), "x").unwrap();
+            let e = rename_entry(&dir, "a.txt", "taken.txt").unwrap_err();
+            assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
+            assert!(dir.join("a.txt").is_file());
+        }
+        // Moving a directory under itself is refused, not an OS-level EINVAL.
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/inner.txt"), "y").unwrap();
+        let e = rename_entry(&dir, "d", "d/inner").unwrap_err();
+        assert!(e.downcast_ref::<BadRequest>().is_some(), "got: {e}");
+        assert_eq!(fs::read_to_string(dir.join("d/inner.txt")).unwrap(), "y");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn delete_removes_files_and_empty_dirs() {
+        let dir = tmpdir("delete");
+        fs::write(dir.join("f.txt"), "x").unwrap();
+        fs::create_dir(dir.join("empty")).unwrap();
+        fs::create_dir_all(dir.join("full")).unwrap();
+        fs::write(dir.join("full/inner.txt"), "y").unwrap();
+        delete_entry(&dir, "f.txt").unwrap();
+        assert!(!dir.join("f.txt").exists());
+        delete_entry(&dir, "empty").unwrap();
+        assert!(!dir.join("empty").exists());
+        // A non-empty directory is refused, never wiped: the contents
+        // stay until they are deleted one by one.
+        let e = delete_entry(&dir, "full").unwrap_err();
+        assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
+        assert!(dir.join("full/inner.txt").is_file());
+        delete_entry(&dir, "full/inner.txt").unwrap();
+        delete_entry(&dir, "full").unwrap();
+        assert!(!dir.join("full").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_rejects_unsafe_names_and_missing() {
+        let dir = tmpdir("delete-bad");
+        fs::write(dir.join("f.txt"), "x").unwrap();
+        // Traversal and absolute paths are 400s; missing entries (and a
+        // file standing in for a parent directory) are 404s.
+        for (bad, want_not_found) in [
+            ("", false),
+            ("/", false),
+            ("../evil", false),
+            ("/etc/passwd", false),
+            ("nope.txt", true),
+            ("f.txt/child", true),
+        ] {
+            let e = delete_entry(&dir, bad).unwrap_err();
+            let is_nf = e.downcast_ref::<FileNotFound>().is_some();
+            assert_eq!(is_nf, want_not_found, "`{bad}` → {e}");
+            assert!(
+                is_nf || e.downcast_ref::<BadRequest>().is_some(),
+                "`{bad}` → {e}"
+            );
+        }
+        // A symlink source is refused even though unlinking it would be
+        // safe: the no-symlinks rule stays uniform.
+        let outside = tmpdir("delete-bad-out");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).unwrap();
+            let e = delete_entry(&dir, "link.txt").unwrap_err();
+            assert!(e.downcast_ref::<BadRequest>().is_some(), "got: {e}");
+            assert!(dir.join("link.txt").symlink_metadata().is_ok());
+        }
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "x");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }
