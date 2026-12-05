@@ -17,6 +17,17 @@ const ACTION_TITLES = {
   down: "stop & remove containers (volumes kept) — asks to confirm",
 };
 
+/* Per-service actions on the detail page: the same verbs as the stack-level
+   buttons, scoped to one service (the server never touches dependencies or
+   the rest of the stack). Rendered as small ghost icon buttons inside each
+   service chip; the overview cards stay quiet. */
+const SVC_ACTIONS = ["start", "stop", "restart"];
+const SVC_ACTION_TITLES = {
+  start: "start this service (up -d, dependencies untouched)",
+  stop: "stop this service",
+  restart: "restart this service (starts it if it isn't running)",
+};
+
 /* The hammer, shared by the Build action button and the small marker on
    buildable service rows (same icon, two sizes). */
 const HAMMER_PATHS = '<path d="m15 12-8.373 8.373a1 1 0 1 1-3-3L12 9"/><path d="m18 15 4-4"/><path d="m21.5 11.5-1.914-1.914A2 2 0 0 1 19 8.172V7l-2.26-2.26a6 6 0 0 0-4.202-1.756L9 2.96l.92.82A6.18 6.18 0 0 1 12 8.4V10l2 2h1.172a2 2 0 0 1 1.414.586L18.5 14.5"/>';
@@ -521,6 +532,25 @@ function actionBtn(s, act) {
   return `<button class="${cls}" data-act="${act}" ${disabled ? "disabled" : ""} title="${esc(ACTION_TITLES[act] || act)}">${spin}${icon}${ACTION_LABELS[act]}</button>`;
 }
 
+/* One per-service action button inside a detail-page service chip: ghost
+   icon-only (the chip is the subject; the buttons stay quiet until hover).
+   The disabled logic mirrors the stack buttons — start is pointless when
+   every container of the service is up, stop when none is running, restart
+   always works (the server brings a service up when it has no containers).
+   Services the compose file doesn't define can't act, so they're disabled
+   too. The busy spinner replaces the icon: the button is 20 px wide and
+   has no room for both. */
+function svcActBtn(s, sv, act) {
+  const key = `${s.name}|${sv.name}|${act}`;
+  let disabled = false;
+  if (act === "start") disabled = sv.containers > 0 && sv.running === sv.containers;
+  if (act === "stop") disabled = sv.running === 0;
+  if (!sv.defined || composeAvailable === false || apiFailed) disabled = true;
+  const glyph = busy.has(key) ? '<span class="spin"></span>' : ACT_ICONS[act] || "";
+  const title = `${SVC_ACTION_TITLES[act] || act} — ${sv.name}`;
+  return `<button class="svc-act" data-sact="${act}" data-svc="${esc(sv.name)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${glyph}</button>`;
+}
+
 /* Status word colors for single-state services. */
 const SVC_STATE_CLASS = {
   running: "st-ok", healthy: "st-ok",
@@ -560,17 +590,23 @@ function renderService(sv) {
   return `<li class="svc" title="${inner.title}">${inner.html}</li>`;
 }
 
-/* Service chip for the detail page's strip above the panes. */
-function renderDetailService(sv) {
+/* Service chip for the detail page's strip above the panes: the card's row
+   condensed, plus the per-service action buttons — the detail page is the
+   control surface; the overview cards stay a readout. */
+function renderDetailService(s, sv) {
   const inner = serviceInner(sv);
-  return `<span class="svc-chip" title="${inner.title}">${inner.html}</span>`;
+  const acts = SVC_ACTIONS.map((a) => svcActBtn(s, sv, a)).join("");
+  return (
+    `<span class="svc-chip" title="${inner.title}">${inner.html}` +
+    `<span class="svc-acts">${acts}</span></span>`
+  );
 }
 
 let detailServicesSig = null; // last markup of the detail service chips
 
 function renderDetailServices(s) {
   const html = s.services.length
-    ? s.services.map(renderDetailService).join("")
+    ? s.services.map((sv) => renderDetailService(s, sv)).join("")
     : '<span class="svc-none">no services discovered</span>';
   if (detailServicesSig === html) return;
   detailServicesSig = html;
@@ -710,13 +746,26 @@ function renderDetail() {
       ? "Can't reach the dockrs server — retrying automatically."
       : "Fetching the stack list."
     : "It may have been removed, or its directory has no compose file.";
-}async function onAction(name, act) {
+}
+
+/* Strip titles (progress and failure): "Restart web" for a per-service
+   job, "Restart" for a stack-level one — the service is part of the name
+   so a per-service job is distinguishable at a glance. */
+function actionLabel(act, svc) {
+  const base = ACTION_LABELS[act] || act || "Action";
+  return svc ? `${base} ${svc}` : base;
+}
+
+async function onAction(name, act, svc) {
   // The card's Logs/Files buttons just open the stack's detail page —
   // both panes live there now.
   if (act === "logs" || act === "files") return navigateStack(name);
-  const key = name + "|" + act;
+  // Busy keys: per-service actions carry the service so a stack-level and
+  // a per-service action on the same stack spin independently.
+  const key = svc ? `${name}|${svc}|${act}` : `${name}|${act}`;
   if (busy.has(key)) return;
   // Down removes containers: never do that on a single stray click.
+  // (Down is stack-only; per-service actions never confirm.)
   if (act === "down") {
     const ok = await askConfirm({
       title: `Take down “${name}”?`,
@@ -729,8 +778,14 @@ function renderDetail() {
   busy.add(key);
   render();
   const label = ACTION_LABELS[act] || act;
+  // Per-service actions name the service in toasts and errors: the user
+  // clicked a chip, and the stack is the page they're already on.
+  const subject = svc || name;
+  const url = svc
+    ? `/api/stacks/${encodeURIComponent(name)}/services/${encodeURIComponent(svc)}/${act}`
+    : `/api/stacks/${encodeURIComponent(name)}/${act}`;
   try {
-    const r = await api(`/api/stacks/${encodeURIComponent(name)}/${act}`, { method: "POST" });
+    const r = await api(url, { method: "POST" });
     const d = r.data || {};
     if (r.status !== 202 || !d.id) {
       throw new Error(d.output || d.error || `HTTP ${r.status}`);
@@ -739,12 +794,12 @@ function renderDetail() {
     if (job.status === "ok") {
       // Successes carry the job output too: a build log is just as useful
       // to read (and copy) after a clean build as after a broken one.
-      toast(`${label} “${name}” — ok`, "ok", job.output || "");
+      toast(`${label} “${subject}” — ok`, "ok", job.output || "");
     } else {
-      toast(`${label} “${name}” failed`, "error", job.output || "action failed");
+      toast(`${label} “${subject}” failed`, "error", job.output || "action failed");
     }
   } catch (e) {
-    toast(`${label} “${name}” failed`, "error", String(e.message || e));
+    toast(`${label} “${subject}” failed`, "error", String(e.message || e));
   } finally {
     busy.delete(key);
     refresh();
@@ -1323,7 +1378,7 @@ function renderActionFailures() {
     badge.textContent = "failed";
     const title = document.createElement("span");
     // The badge carries the "failed" meaning; the title names the action.
-    title.textContent = ACTION_LABELS[f.action] || f.action || "Action";
+    title.textContent = actionLabel(f.action, f.service);
     const when = document.createElement("span");
     when.className = "log-failure-when";
     when.textContent = ago(new Date(f.finished_ms || f.created_ms || Date.now()));
@@ -1467,7 +1522,7 @@ function renderActionProgress() {
     const title = document.createElement("span");
     title.className = "jprogress-action";
     // The badge/spinner carries the state meaning; the title names the action.
-    title.textContent = ACTION_LABELS[j.action] || j.action || "Action";
+    title.textContent = actionLabel(j.action, j.service);
     const elapsed = document.createElement("span");
     elapsed.className = "jprogress-elapsed";
     elapsed.dataset.created = String(j.created_ms);
@@ -2621,6 +2676,13 @@ $("stack-list").addEventListener("click", async (e) => {
 $("detail-actions").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
   if (btn) onAction(route.stack, btn.dataset.act);
+});
+/* Per-service action buttons live in the detail page's service chips.
+   Delegated like every polled region: the chips are rewritten in place
+   when their markup changes, and this listener survives every rewrite. */
+$("detail-services").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-sact]");
+  if (btn) onAction(route.stack, btn.dataset.sact, btn.dataset.svc);
 });
 $("theme-toggle").addEventListener("click", () => {
   applyTheme(currentTheme() === "light" ? "dark" : "light", true);

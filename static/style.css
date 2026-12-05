@@ -1046,6 +1046,49 @@ body.detail-mode main {
 
 .svc-chip .svc-name { flex: none; }
 
+/* Per-service action buttons inside the detail page's chips: ghost
+   icon-buttons — the chip is the subject, so the buttons stay quiet
+   (faint, no border) until hover. */
+.svc-acts {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: 2px;
+}
+
+.svc-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+
+.svc-act:hover:not(:disabled) { background: var(--bg-soft); color: var(--text); }
+.svc-act:disabled { opacity: 0.35; cursor: default; }
+
+/* The shared action icons carry 13 px width/height attributes; CSS wins
+   over the attributes, so the chip renders them one size smaller. */
+.svc-act svg { width: 11px; height: 11px; }
+
+/* The busy spinner: the `.btn .spin` rule is scoped to .btn buttons, so
+   the chip buttons get their own copy (one size smaller). It replaces
+   the icon while the job runs — the button has no room for both. */
+.svc-act .spin {
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--spin-track);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: rot 0.7s linear infinite;
+}
+
 .svc-none { color: var(--text-faint); font-size: 12.5px; font-style: italic; }
 
 /* Logs above files, divided by a draggable handle; each pane scrolls
