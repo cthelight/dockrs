@@ -9,7 +9,7 @@ This repository's container image runs **dockrs + docker compose and nothing els
 - **Scratch image, ~50 MB** — no base OS layer at all.
 - **Everything statically linked** — dockrs is built against musl; the compose binary is upstream's static Go build (sha256-verified at image build time). Nothing is dlopen'd, so there are no runtime library surprises.
 - **No shell inside** — the Docker `HEALTHCHECK` uses dockrs's own built-in probe (`dockrs health`, a one-shot HTTP GET to `/api/health`), so no curl/shell needs to be added just for health checks.
-- **Fast by design** — background collectors sample `compose ps` / `compose stats` every 2 s, so the UI polls in-memory state instead of spawning compose processes per request.
+- **Fast by design** — background collectors read live state and usage straight from the Docker Engine API, so the UI polls in-memory state instead of spawning compose processes per request. With no browser open, the collectors back off to near-zero activity.
 - **Single binary server** — the UI (HTML/CSS/JS) is embedded in the binary at compile time; there are no asset files to mount.
 
 ## Quick start
@@ -46,7 +46,7 @@ services:
 | --- | --- |
 | `/stacks` | Your compose projects (one dir per stack). Mount it; changes are picked up live. |
 
-The Docker socket is **not** baked in — mount `/var/run/docker.sock` yourself (see Quick start). dockrs drives compose exclusively through that socket.
+The Docker socket is **not** baked in — mount `/var/run/docker.sock` yourself (see Quick start). dockrs talks to the daemon through it twice over: natively (Engine API) for live status and usage, and through `docker compose` for stack mapping and actions.
 
 ## Environment variables
 
@@ -55,6 +55,8 @@ The Docker socket is **not** baked in — mount `/var/run/docker.sock` yourself 
 | `DOCKRS_HOST` | `127.0.0.1` (image sets `0.0.0.0`) | Bind address. |
 | `DOCKRS_PORT` | `8080` | Listen port. |
 | `DOCKRS_STACKS_DIR` | `stacks` (image sets `/stacks`) | Directory scanned for stacks. |
+| `DOCKER_HOST` | unset (local socket) | Engine API endpoint, honored like the Docker CLI (`unix://`, `tcp://`). `ssh://` targets are not supported. |
+| `DOCKER_CONTEXT` | unset | Docker context to use, honored like the CLI. |
 | `RUST_LOG` | `info` | Log filter (tracing-subscriber syntax). |
 
 ## Health check
@@ -108,7 +110,9 @@ makes no host changes at all: it only builds Docker objects and writes
 artifacts under `dist/`.
 
 To pin a different compose version, edit `COMPOSE_VERSION` in the Dockerfile
-(or build with `--build-arg COMPOSE_VERSION=...`).
+(or build with `--build-arg COMPOSE_VERSION=...`). The compose binary is used
+only for stack mapping and actions — live status and usage come from the
+Engine API — so its version does not affect what the UI shows.
 
 The build itself is multi-stage: `rust:1-alpine` (running on the build
 machine's own architecture) compiles dockrs statically against musl for each
@@ -119,15 +123,26 @@ statically linked executables plus the empty `/stacks` mount point.
 
 ## How it works
 
+Live data never touches compose: status and usage come straight from the
+Docker Engine API over the mounted socket — one container list per tick,
+plus one-shot stats for the running containers. `docker compose` is invoked
+only to map containers to stacks (`config --services`, cached until the
+compose files change) and to run real actions (start/stop/restart/update/
+down, log streaming). When no client has hit the API for a few seconds the
+collectors back off — status sampling slows to every 10 s and usage
+sampling stops — so an unattended dockrs stays nearly silent; the first
+request brings full-rate sampling back within a tick.
+
 ```
 ┌─────────────────────────── scratch image ───────────────────────────┐
 │                                                                     │
 │  /dockrs ────────────── static Rust binary (musl)                   │
 │    ├── axum HTTP server + embedded UI                               │
-│    ├── background collectors: compose ps / stats every 2 s          │
+│    ├── background collectors: Engine API status + usage             │
 │    └── `dockrs health` subcommand (container HEALTHCHECK)           │
 │                                                                     │
 │  /docker-compose ────── static Go binary (sha256-verified)          │
+│    (stack → service mapping and actions only)                       │
 │                                                                     │
 │  /stacks ─────────────── mount point for your compose projects      │
 └─────────────────────────────────────────────────────────────────────┘

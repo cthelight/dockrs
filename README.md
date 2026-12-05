@@ -5,8 +5,10 @@ browser: **start, stop, restart, update, down, live logs, live CPU/memory
 charts, and a built-in file editor** for the stack directories. No auth, no
 build step — the UI is plain HTML/CSS/JS embedded in the binary.
 
-The server shells out to `docker compose` (falls back to a standalone
-`docker-compose` binary), so you get full compose semantics for free.
+The server drives `docker compose` (falls back to a standalone
+`docker-compose` binary) for stack mapping and actions, and reads live
+state and usage straight from the Docker Engine API — full compose
+semantics without a compose process per poll.
 Note: `build:` services have no dedicated build flow in v1 (see roadmap).
 If no compose is found at startup the UI still loads (with actions disabled)
 and dockrs keeps re-checking in the background, so installing Docker later
@@ -37,6 +39,7 @@ builds (`cargo build --release`) embed them into the binary instead.
 | `DOCKRS_HOST`     | `127.0.0.1` | Bind address. Local-only by default; set `0.0.0.0` to expose (no auth!). |
 | `DOCKRS_PORT`     | `8080`  | Port                                             |
 | `DOCKRS_STACKS_DIR` | `stacks` | Directory scanned for stacks                   |
+| `DOCKER_HOST`     | unset (local socket) | Engine API endpoint, honored like the Docker CLI (`unix://`, `tcp://`); `ssh://` targets are not supported. |
 | `RUST_LOG`        | `info`  | e.g. `RUST_LOG=dockrs=debug,info`                |
 
 ## Adding stacks
@@ -55,36 +58,42 @@ compose as usual. Stacks are re-scanned on every request, so dropping in a
 new directory works with no restart. A stack is always run with an explicit
 `--project-name`, so multiple compose files never collide.
 
-Stack status is sampled by a **background collector** too: a task runs
-`docker compose ps` for every stack every 2s, so `GET /api/stacks` answers
-from memory (~0.5 ms) instead of spawning a compose process per stack per
-poll. The cache is self-healing — a stack that was never sampled, had its
-compose files edited, or whose entry aged out is sampled inline, and every
-action resamples its stack before the job finishes, so the client's
-post-job refresh sees the new state immediately. The service list from
-`docker compose config --services` is cached per compose file (keyed by
+Stack status is sampled by a **background collector** too: one Docker
+Engine API container list every 2s covers every stack, so `GET /api/stacks`
+answers from memory (~0.5 ms) instead of spawning a compose process per
+stack per poll. Compose is only consulted for the stack→service mapping
+(`docker compose config --services`), cached per compose file (keyed by
 each file's path + mtime): while the compose files are unchanged, status
-polls skip the config call entirely. Both calls parse stdout only —
-compose's stderr diagnostics (warnings, `time=…` log lines) can't leak into
-the service list. Editing a compose file invalidates the caches
-automatically — service names can't change via
+polls skip the config call entirely. The config output is filtered to real
+service names only — compose's stderr diagnostics (warnings, `time=…` log
+lines) can't leak into the service list. Editing a compose file invalidates
+the caches automatically — service names can't change via
 `.env` (compose doesn't interpolate variable names), and profiles live in
 the compose file itself, so the mtime covers every way the list can change.
+The cache is self-healing — a stack that was never sampled, had its
+compose files edited, or whose entry aged out is sampled inline, and every
+action resamples its stack before the job finishes, so the client's
+post-job refresh sees the new state immediately.
 
 Container usage is sampled by a **background collector**, not on request
-paths: a task runs `docker compose stats` for every stack every 2s and
-keeps a 2-minute sliding window of samples per stack, so the status and
-stats endpoints answer from memory (about a millisecond) no matter how
-slow `compose stats` is on the host. A client that opens (or reconnects
-to) the Usage tab immediately sees the recent past instead of a chart
-that fills up over two minutes.
+paths: one-shot Engine API stats for every running container, kept as a
+2-minute sliding window of samples per stack, so the status and stats
+endpoints answer from memory (about a millisecond) no matter how busy the
+daemon is. CPU% is computed from the daemon's own CPU counters across
+consecutive samples. A client that opens (or reconnects to) the Usage tab
+immediately sees the recent past instead of a chart that fills up over two
+minutes.
+
+Both collectors back off when nobody is watching: with no API request for
+a few seconds, status sampling slows to every 10s and usage sampling stops
+entirely; the first request resumes full-rate sampling within a tick.
 
 ## UI
 
 - **Overview** — a card grid, one card per stack, with a per-stack state
   pill, per-service status, and a live **CPU / memory usage row** (the
-  background collector's latest sample, so cards never wait on
-  `docker compose stats`); **Down** asks for confirmation before removing
+  background collector's latest sample, so cards never wait on the
+  daemon); **Down** asks for confirmation before removing
   containers
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
@@ -94,12 +103,11 @@ that fills up over two minutes.
   `Esc` (or the "all stacks" link) goes back to the overview
 - **Usage charts** — the logs pane carries a **Usage** tab: per-container
   **CPU and memory charts** over a sliding 2-minute window. The server
-  samples `docker compose stats --format json` in the background (every 2s,
-  needs compose **v2.21+**) and keeps the window, so the tab just reads the
-  cached history — it opens full even mid-session, and every client shares
-  one sampling rate instead of each poll spawning compose. With an older
-  compose the app degrades gracefully — cards and charts just stay empty
-  instead of failing
+  samples the Docker Engine API in the background (every 2s) and keeps the
+  window, so the tab just reads the cached history — it opens full even
+  mid-session, and every client shares one sampling rate instead of each
+  poll spawning compose. With the daemon unreachable the app degrades
+  gracefully — cards and charts just stay empty instead of failing
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
@@ -187,9 +195,8 @@ it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
       images are only (re)built as a side effect of **Update**
       (`up -d --build`). Add an explicit build step and build progress in
       the UI.
-- [ ] Deployment as a `FROM scratch` Docker image bundling the static
-      `docker compose` binary (verified: v5.8.1 is a single 32 MB static
-      binary; total image would be ~45 MB)
+- [x] Deployment as a `FROM scratch` Docker image bundling the static
+      `docker compose` binary (shipped — see `Dockerfile` and `DOCKERHUB.md`)
 - [ ] Per-service actions (start/stop/restart a single service)
 - [ ] Container exec / terminal
 - [ ] Scale controls (`docker compose up -d --scale svc=N`)
