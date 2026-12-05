@@ -111,7 +111,8 @@ entirely; the first request resumes full-rate sampling within a tick.
   stacks" link) goes back to the overview
 - **Interactive terminal** — two ways in: the **Terminal** button in the
   detail page's action bar (asks which service to attach to when the
-  stack has several running containers; goes straight in when there is
+  stack has several running containers — one card per service, labelled
+  with the image it resolves to — and goes straight in when there is
   only one), or the small terminal button on a running service's chip.
   Either way the dialog first probes the container and suggests the
   shells that actually exist in it (a manual path is always accepted),
@@ -185,9 +186,10 @@ stack-level actions, these run as jobs and their failures land in the same
 progress / failure strips.
 
 Every **running** service also has an interactive terminal, reachable
-through the stack's action bar (**Terminal** — it asks which service to
-attach to when the stack has a choice, and goes straight in when there is
-exactly one running container) or through the small prompt icon on a
+through the stack's action bar (**Terminal** — when the stack has a
+choice it asks which service to attach to, one card per running service
+labelled with the image it resolves to, and goes straight in when there
+is exactly one running container) or through the small prompt icon on a
 running service's chip. It never touches compose: the server execs into
 the service's running container over the Docker Engine API and bridges
 the shell's TTY to the browser over a WebSocket. Opening the dialog asks
