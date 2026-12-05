@@ -100,6 +100,9 @@ pub(crate) fn mtime_ms(meta: &fs::Metadata) -> u64 {
 pub struct FileEntry {
     /// Slash-separated path relative to the stack directory.
     pub path: String,
+    /// Directories are listed too (the UI draws them as tree nodes, empty
+    /// ones included); for those, size and is_text are meaningless.
+    pub is_dir: bool,
     pub size: u64,
     pub is_text: bool,
 }
@@ -123,10 +126,12 @@ pub enum FileRead {
     },
 }
 
-/// Lists all files under `stack_dir` (recursively, sorted by path). Hidden
-/// entries are skipped except `.env` / `.env.*` files, which compose reads
-/// for interpolation and users need to edit. Binary files are flagged, not
-/// omitted.
+/// Lists all files and directories under `stack_dir` (recursively, sorted
+/// by path; a directory always precedes its contents). Hidden entries are
+/// skipped except `.env` / `.env.*` files, which compose reads for
+/// interpolation and users need to edit. Binary files are flagged, not
+/// omitted. Empty directories are included — the UI shows them as tree
+/// nodes.
 pub fn list_files(stack_dir: &Path) -> Result<Vec<FileEntry>> {
     let root = stack_dir
         .canonicalize()
@@ -160,11 +165,18 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> Resu
             Err(_) => continue,
         };
         if ft.is_dir() {
+            out.push(FileEntry {
+                path: rel_path(root, &path),
+                is_dir: true,
+                size: 0,
+                is_text: false,
+            });
             subdirs.push(path);
         } else if ft.is_file() {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
             out.push(FileEntry {
                 path: rel_path(root, &path),
+                is_dir: false,
                 size,
                 is_text: sniff_text(&path),
             });
@@ -643,7 +655,7 @@ mod tests {
         fs::write(dir.join("compose.yml"), "services:\n").unwrap();
         fs::write(dir.join(".env"), "FOO=1\n").unwrap();
         fs::write(dir.join(".env.local"), "FOO=2\n").unwrap();
-        fs::create_dir_all(dir.join("conf")).unwrap();
+        fs::create_dir_all(dir.join("conf/deep/nested")).unwrap();
         fs::write(dir.join("conf/app.conf"), "a = 1\n").unwrap();
         fs::write(dir.join("blob.bin"), [0u8, 1, 2, 0, 3]).unwrap();
         fs::write(dir.join(".hidden"), "x").unwrap();
@@ -652,6 +664,8 @@ mod tests {
         let files = list_files(&dir).unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         // `.env`/`.env.local` are listed; `.hidden`/`.gitignore` are not.
+        // Directories are listed too — including the empty ones
+        // (`conf/deep/nested`) — each ahead of its contents.
         assert_eq!(
             paths,
             [
@@ -659,11 +673,16 @@ mod tests {
                 ".env.local",
                 "blob.bin",
                 "compose.yml",
-                "conf/app.conf"
+                "conf",
+                "conf/app.conf",
+                "conf/deep",
+                "conf/deep/nested",
             ]
         );
         assert!(!files[2].is_text);
-        assert!(files[1].is_text && files[3].is_text && files[4].is_text);
+        assert!(files[1].is_text && files[3].is_text && files[5].is_text);
+        assert!(files[4].is_dir && files[6].is_dir && files[7].is_dir);
+        assert!(!files[0].is_dir && !files[2].is_dir && !files[3].is_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
