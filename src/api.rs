@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
 use axum::Router;
@@ -31,8 +31,7 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Deterministic 64-bit FNV-1a hash of the content, used to build an asset
 /// ETag. Derived from the bytes actually served, so an unchanged asset keeps
-/// the same ETag across runs and restarts (no needless refetch), and in debug
-/// builds the ETag tracks on-disk edits automatically.
+/// the same ETag across runs and restarts (no needless refetch).
 fn content_etag(content: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in content {
@@ -42,14 +41,42 @@ fn content_etag(content: &[u8]) -> String {
     format!("\"dockrs-{hash:016x}\"")
 }
 
+/// Release-build ETag cache: embedded assets are compile-time constants, so
+/// each asset's hash is computed on first use and reused for every later
+/// request — including the `If-None-Match` revalidations that answer 304
+/// with no body. Debug builds read assets from disk per request (so
+/// on-disk edits show up without a recompile) and re-hash instead.
+#[cfg(not(debug_assertions))]
+static ASSET_ETAGS: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+
+/// The ETag for one asset: cached in release builds (the embedded bytes can
+/// never change), hashed per request in debug builds (the bytes on disk
+/// can).
+fn asset_etag(path: &'static str, content: &[u8]) -> String {
+    #[cfg(debug_assertions)]
+    {
+        let _ = path;
+        content_etag(content)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let cache = ASSET_ETAGS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut cache = cache.lock().expect("asset etag cache poisoned");
+        cache
+            .entry(path)
+            .or_insert_with(|| content_etag(content))
+            .clone()
+    }
+}
+
 /// Serves a static asset with conditional-GET support: browsers send
 /// `If-None-Match` on reload, and a matching ETag (or `*`) gets a 304 with no
 /// body, so unchanged assets cost almost nothing on repeated loads.
-fn serve_asset(headers: &HeaderMap, path: &str, mime: &str) -> Response {
+fn serve_asset(headers: &HeaderMap, path: &'static str, mime: &str) -> Response {
     let Some(file) = Assets::get(path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let etag = content_etag(&file.data);
+    let etag = asset_etag(path, &file.data);
     let unchanged = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
