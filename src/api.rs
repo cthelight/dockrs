@@ -138,7 +138,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/health", get(health))
         .route("/api/stacks", get(list_stacks).post(create_stack))
-        .route("/api/stacks/{name}/files", get(list_files))
+        .route(
+            "/api/stacks/{name}/files",
+            get(list_files).post(create_file_entry),
+        )
         .route("/api/stacks/{name}/file", get(get_file).put(put_file))
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
         .route("/api/stacks/{name}/stats", get(stack_stats_live))
@@ -1550,6 +1553,39 @@ pub async fn list_files(State(state): State<Arc<AppState>>, Path(name): Path<Str
     let dir = stack.dir;
     match blocking_files(move || files::list_files(&dir)).await {
         Ok(list) => (StatusCode::OK, Json(json!({ "ok": true, "files": list }))).into_response(),
+        Err(e) => files_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct CreateFile {
+    pub name: String,
+}
+
+/// POST /api/stacks/{name}/files — create a new file or directory inside a
+/// stack's directory. Body: {name}.
+///
+/// A name ending in `/` creates a directory, anything else an empty file;
+/// parent directories are created as needed. The path is validated to stay
+/// inside the stack directory (see [`files::create_entry`]), and an
+/// existing entry is a 409, never overwritten. Returns the normalized
+/// path and the kind created.
+pub async fn create_file_entry(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<CreateFile>,
+) -> Response {
+    let Some(stack) = state.find_stack(&name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    };
+    let dir = stack.dir;
+    let created = blocking_files(move || files::create_entry(&dir, &body.name)).await;
+    match created {
+        Ok(entry) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "path": entry.path, "is_dir": entry.is_dir })),
+        )
+            .into_response(),
         Err(e) => files_error(e),
     }
 }
@@ -3515,6 +3551,111 @@ esac
             ))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_file_entry_roundtrip() {
+        let h = Harness::new();
+
+        // A nested name creates the parents and an empty file; the
+        // response carries the normalized path and kind.
+        let body = json!({"name": "conf.d/app.conf"});
+        let (status, _, body) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["path"], "conf.d/app.conf");
+        assert_eq!(v["is_dir"], false);
+        assert!(h.stack_dir.join("conf.d").is_dir());
+        assert_eq!(
+            std::fs::metadata(h.stack_dir.join("conf.d/app.conf"))
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // A trailing slash creates a directory.
+        let body = json!({"name": "data/"});
+        let (status, _, body) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["path"], "data");
+        assert_eq!(v["is_dir"], true);
+        assert!(h.stack_dir.join("data").is_dir());
+
+        // The new file shows up in the listing.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "conf.d/app.conf")
+        );
+
+        // An existing name is a 409, and an escaping path a 400 — neither
+        // touches the disk.
+        let body = json!({"name": "conf.d/app.conf"});
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let body = json!({"name": "../escape.txt"});
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The escape landed nowhere: not beside the stack, either.
+        assert!(!h.stack_dir.parent().unwrap().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn create_file_entry_requires_stack_and_csrf() {
+        let h = Harness::new();
+        let body = json!({"name": "x.txt"});
+        // Unknown stack → 404.
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/nope/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Missing CSRF header → 403, before the handler runs.
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!h.stack_dir.join("x.txt").exists());
     }
 
     #[tokio::test]

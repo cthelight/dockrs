@@ -413,6 +413,96 @@ pub fn write_file(
     Ok((content.len() as u64, mtime_ms(&after)))
 }
 
+/// Result of [`create_entry`]: the normalized path of the created entry
+/// (slash-separated, relative to the stack directory) and its kind.
+#[derive(Debug)]
+pub struct CreatedEntry {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// Creates a new empty file — or a directory, when `name` ends in `/` —
+/// inside `stack_dir`, making parent directories as needed.
+///
+/// Safety follows [`safe_join`]: only plain relative components are
+/// accepted (no `..`, no absolute paths), and every existing intermediate
+/// directory is checked to be a real directory rather than a symlink, so
+/// creation can never follow a link out of the stack directory. An entry
+/// already at the target path (a symlink included — creating through it
+/// would follow the link) is a [`Conflict`], never overwritten.
+pub fn create_entry(stack_dir: &Path, name: &str) -> Result<CreatedEntry> {
+    // A trailing slash means "make a directory"; repeated slashes carry
+    // the same intent ("a/b//" is still "a/b/").
+    let is_dir = name.ends_with('/');
+    let trimmed = name.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(BadRequest("empty path".into()).into());
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err(BadRequest("absolute paths are not allowed".into()).into());
+    }
+    // Same component rule as safe_join: plain relative names only.
+    for c in p.components() {
+        if !matches!(c, Component::Normal(_)) {
+            return Err(BadRequest(format!("invalid path `{name}`")).into());
+        }
+    }
+    let root = stack_dir
+        .canonicalize()
+        .with_context(|| format!("stack directory {}", stack_dir.display()))?;
+
+    // Flatten to owned components (validated above, so every one is
+    // Normal) and walk the parents, creating directories as needed. Each
+    // existing level must be a real directory: a symlink is refused even
+    // when it points back inside the stack, matching safe_join's
+    // no-symlinks rule.
+    let comps: Vec<String> = p
+        .components()
+        .map(|c| match c {
+            Component::Normal(s) => s.to_string_lossy().into_owned(),
+            _ => unreachable!("components validated above"),
+        })
+        .collect();
+    let mut cur = root.clone();
+    for part in &comps[..comps.len() - 1] {
+        cur = cur.join(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(BadRequest(format!("`{part}` exists and is not a directory")).into());
+            }
+            Err(_) => {
+                fs::create_dir(&cur)
+                    .with_context(|| format!("failed to create directory `{part}`"))?;
+            }
+        }
+    }
+
+    let target = cur.join(&comps[comps.len() - 1]);
+    // symlink_metadata, not metadata: a symlink at the target counts as
+    // existing — creating "through" it would follow the link.
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(Conflict(format!("`{name}` already exists in this stack")).into());
+    }
+    if is_dir {
+        fs::create_dir(&target)
+            .with_context(|| format!("failed to create directory `{name}`"))?;
+    } else {
+        // create_new fails rather than truncating, so a race with another
+        // creator can't clobber the winner's file.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .with_context(|| format!("failed to create `{name}`"))?;
+    }
+    Ok(CreatedEntry {
+        path: comps.join("/"),
+        is_dir,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +746,85 @@ mod tests {
         assert!(e.downcast_ref::<FileNotFound>().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_makes_files_dirs_and_parents() {
+        let dir = tmpdir("create");
+        // A plain name makes an empty file.
+        let e = create_entry(&dir, "notes.txt").unwrap();
+        assert_eq!(e.path, "notes.txt");
+        assert!(!e.is_dir);
+        assert_eq!(fs::metadata(dir.join("notes.txt")).unwrap().len(), 0);
+        // A trailing slash makes a directory; the reported path is
+        // normalized (no trailing slash).
+        let e = create_entry(&dir, "conf.d/").unwrap();
+        assert_eq!(e.path, "conf.d");
+        assert!(e.is_dir);
+        assert!(dir.join("conf.d").is_dir());
+        // Missing parents are created as needed.
+        let e = create_entry(&dir, "a/b/c.txt").unwrap();
+        assert_eq!(e.path, "a/b/c.txt");
+        assert!(dir.join("a/b").is_dir() && dir.join("a/b/c.txt").is_file());
+        // Repeated trailing slashes carry the same intent.
+        create_entry(&dir, "x//").unwrap();
+        assert!(dir.join("x").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_rejects_unsafe_names() {
+        let dir = tmpdir("create-unsafe");
+        // (`a/./b` is deliberately absent: Rust's Path — like safe_join's
+        // component check — normalizes interior `.` away, so it is safe.)
+        for bad in ["", "/", "///", "../evil", "a/../b", "/etc/passwd", ".", "./x"] {
+            let e = create_entry(&dir, bad).unwrap_err();
+            assert!(e.downcast_ref::<BadRequest>().is_some(), "`{bad}` → {e}");
+        }
+        // Nothing was created — the rejections happen before any I/O.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_refuses_existing_entries() {
+        let dir = tmpdir("create-exists");
+        fs::write(dir.join("f.txt"), "x").unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        // The same name as a file, as a directory target, and with the
+        // directory's trailing slash are all conflicts.
+        for name in ["f.txt", "d", "d/"] {
+            let e = create_entry(&dir, name).unwrap_err();
+            assert!(e.downcast_ref::<Conflict>().is_some(), "`{name}` → {e}");
+        }
+        // The existing entries are untouched.
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "x");
+        assert!(dir.join("d").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_refuses_symlinks_and_file_parents() {
+        let dir = tmpdir("create-links");
+        let outside = tmpdir("create-links-out");
+        #[cfg(unix)]
+        {
+            // A symlinked directory pointing outside: creating "through"
+            // it must be refused, not followed.
+            std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+            let e = create_entry(&dir, "link/inside.txt").unwrap_err();
+            assert!(e.downcast_ref::<BadRequest>().is_some(), "got: {e}");
+            assert!(!outside.join("inside.txt").exists());
+            // A symlink as the final component counts as existing.
+            std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("l2.txt")).unwrap();
+            let e = create_entry(&dir, "l2.txt").unwrap_err();
+            assert!(e.downcast_ref::<Conflict>().is_some(), "got: {e}");
+        }
+        // A file where a parent directory is needed.
+        fs::write(dir.join("f.txt"), "x").unwrap();
+        let e = create_entry(&dir, "f.txt/child").unwrap_err();
+        assert!(e.downcast_ref::<BadRequest>().is_some(), "got: {e}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
