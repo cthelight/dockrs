@@ -1897,6 +1897,88 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   from { transform: translateY(8px); opacity: 0; }
 }
 
+/* ---------- terminal dialog ----------
+   Two stages in one panel: the pick stage keeps the confirm dialog's
+   proportions, the run stage grows into a terminal-sized flex column.
+   The running state is a class on the overlay so the whole transition is
+   one rule; `.hidden` is !important, so stage visibility never fights it. */
+
+#term-overlay .term-panel { width: min(470px, calc(100vw - 48px)); }
+
+#term-overlay.term-running .term-panel {
+  width: min(920px, calc(100vw - 32px));
+  height: min(600px, calc(100vh - 32px));
+  display: flex;
+  flex-direction: column;
+  padding: 14px 16px 10px;
+}
+
+#term-overlay.term-running #term-title { margin-bottom: 10px; font-size: 14px; }
+
+/* Shell suggestions: one pill per shell the probe found in the container.
+   Clicking a pill fills the field (the field stays the source of truth, so
+   a manual path is always one edit away). */
+.term-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 2px;
+}
+
+.term-chip {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+
+.term-chip:hover { border-color: var(--accent-border); color: var(--text); background: var(--accent-soft); }
+.term-chip.current { border-color: var(--accent); color: var(--accent-bright); background: var(--accent-soft); }
+
+/* Probe notes ("no shells found in the container") — quieter than a hint. */
+.term-note { margin: 10px 0 0; font-size: 12.5px; color: var(--text-faint); }
+
+/* The xterm host: an explicit box for the fit addon to measure (it reads
+   the host's client size minus its padding), never sized by its content. */
+.term-run { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+.term-host {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.term-host .xterm { height: 100%; }
+
+.term-run-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+}
+
+.term-status {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.term-status.ok { color: var(--green); }
+.term-status.err { color: var(--red); }
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 720px) {

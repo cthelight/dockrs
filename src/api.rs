@@ -137,6 +137,32 @@ pub fn router(state: Arc<AppState>) -> Router {
                 serve_asset(&headers, "highlight.js", "text/javascript; charset=utf-8")
             }),
         )
+        // Vendored xterm.js and its fit addon (see static/vendor/VENDOR.md
+        // for provenance). The client lazy-loads these when the terminal
+        // dialog first opens; like every other asset they need an explicit
+        // route — the router has no static catch-all.
+        .route(
+            "/vendor/xterm/xterm.css",
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "vendor/xterm/xterm.css", "text/css; charset=utf-8")
+            }),
+        )
+        .route(
+            "/vendor/xterm/xterm.js",
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "vendor/xterm/xterm.js", "text/javascript; charset=utf-8")
+            }),
+        )
+        .route(
+            "/vendor/addon-fit/addon-fit.js",
+            get(|headers: HeaderMap| async move {
+                serve_asset(
+                    &headers,
+                    "vendor/addon-fit/addon-fit.js",
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
         .route("/api/health", get(health))
         .route("/api/stacks", get(list_stacks).post(create_stack))
         .route(
@@ -2918,6 +2944,41 @@ esac
             .await;
         assert_eq!(status, StatusCode::OK);
         assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vendored_xterm_assets_serve_with_their_types() {
+        // The terminal client lazy-loads these three; a missing route or a
+        // wrong content type would break the dialog silently, so pin them
+        // down here (the marker strings only exist in the vendored files).
+        let h = Harness::new();
+        for (path, mime, marker) in [
+            (
+                "/vendor/xterm/xterm.css",
+                "text/css",
+                "The xterm.js authors",
+            ),
+            ("/vendor/xterm/xterm.js", "text/javascript", "Terminal"),
+            (
+                "/vendor/addon-fit/addon-fit.js",
+                "text/javascript",
+                "FitAddon",
+            ),
+        ] {
+            let (status, headers, body) = h.send(request(Method::GET, path, "", &[])).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.starts_with(mime)),
+                "{path}: wrong content type"
+            );
+            assert!(
+                String::from_utf8_lossy(&body).contains(marker),
+                "{path}: unexpected content"
+            );
+        }
     }
 
     #[tokio::test]

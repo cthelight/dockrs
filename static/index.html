@@ -325,6 +325,37 @@
   </div>
 </div>
 
+<!-- Interactive terminal: one dialog, two stages. The pick stage asks which
+     shell to run — the server probes the running container and offers the
+     shells that exist there, while the field always accepts a manual path.
+     The run stage hosts the xterm.js terminal, wired by app.js to the
+     server's WebSocket exec bridge. xterm itself is lazy-loaded from
+     /vendor on the first open (provenance: static/vendor/VENDOR.md). -->
+<div id="term-overlay" class="overlay hidden">
+  <div class="confirm-panel term-panel" role="dialog" aria-modal="true" aria-labelledby="term-title" tabindex="-1">
+    <h2 id="term-title">Terminal</h2>
+    <div id="term-stage-pick">
+      <p class="add-hint" id="term-pick-hint"></p>
+      <label class="add-label" for="term-shell">Shell</label>
+      <input id="term-shell" class="add-input" type="text" maxlength="256" placeholder="/bin/sh" autocomplete="off" spellcheck="false">
+      <div id="term-suggest" class="term-suggest hidden" role="group" aria-label="Shells found in the container"></div>
+      <p class="term-note hidden" id="term-note"></p>
+      <p class="add-error hidden" id="term-pick-error" role="alert"></p>
+      <div class="confirm-actions">
+        <button class="btn" id="term-pick-cancel">Cancel</button>
+        <button class="btn primary" id="term-pick-connect">Connect</button>
+      </div>
+    </div>
+    <div id="term-stage-run" class="term-run hidden">
+      <div id="term-host" class="term-host"></div>
+      <div class="term-run-bar">
+        <span id="term-status" class="term-status" aria-live="polite"></span>
+        <button class="btn" id="term-close">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toasts" class="toasts" aria-live="polite"></div>
 <script src="/highlight.js"></script>
 <script src="/app.js"></script>

@@ -47,6 +47,10 @@ const ACT_ICONS = {
 /* The buildable marker for service rows — same hammer, smaller and faint. */
 const SVC_BUILD_SVG = `<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${HAMMER_PATHS}</svg>`;
 
+/* The terminal's prompt glyph (❯ over its cursor), for the service chip's
+   attach button. */
+const TERM_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 4 4-4 4"/><path d="M13 16h6"/></svg>';
+
 const SUN_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
 const MOON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
 
@@ -212,6 +216,10 @@ function leaveDetail() {
   filesStack = null;
   filesPending = false;
   resetEditor();
+  // A terminal session belongs to this page's service — never carry one
+  // across stacks. (The overlay blocks navigation while it's open; this
+  // is the belt to those suspenders.)
+  if (termOpen()) closeTerm();
 }
 
 function resetEditor() {
@@ -551,6 +559,16 @@ function svcActBtn(s, sv, act) {
   return `<button class="svc-act" data-sact="${act}" data-svc="${esc(sv.name)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${glyph}</button>`;
 }
 
+/* The service chip's terminal button. Attaching needs no compose CLI —
+   the server execs into the service's running container over the Docker
+   API — so a missing compose doesn't gate it; a running container does
+   (and, like the other chip actions, the service must be defined). */
+function svcTermBtn(s, sv) {
+  const disabled = !(sv.running > 0 && sv.defined && !apiFailed);
+  const title = `open a terminal in ${sv.name}'s container`;
+  return `<button class="svc-act" data-sact="term" data-svc="${esc(sv.name)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}</button>`;
+}
+
 /* Status word colors for single-state services. */
 const SVC_STATE_CLASS = {
   running: "st-ok", healthy: "st-ok",
@@ -595,7 +613,8 @@ function renderService(sv) {
    control surface; the overview cards stay a readout. */
 function renderDetailService(s, sv) {
   const inner = serviceInner(sv);
-  const acts = SVC_ACTIONS.map((a) => svcActBtn(s, sv, a)).join("");
+  const acts =
+    SVC_ACTIONS.map((a) => svcActBtn(s, sv, a)).join("") + svcTermBtn(s, sv);
   return (
     `<span class="svc-chip" title="${inner.title}">${inner.html}` +
     `<span class="svc-acts">${acts}</span></span>`
@@ -919,7 +938,7 @@ function confirmOpen() {
 function syncModalScroll() {
   document.body.classList.toggle(
     "modal-open",
-    confirmOpen() || addOpen() || helpOpen()
+    confirmOpen() || addOpen() || helpOpen() || termOpen()
   );
 }
 
@@ -1329,6 +1348,431 @@ function closeHelp() {
   $("help-overlay").classList.add("hidden");
   syncModalScroll();
   restoreFocus(null, null);
+}
+
+/* ---------- interactive terminal ---------- */
+
+/* One dialog, two stages: "pick" asks which shell to run — the server
+   probes the running container and offers the shells that exist there,
+   while the field always accepts a manual path — and "run" hosts the
+   xterm.js terminal wired to the server's WebSocket exec bridge: binary
+   frames carry raw terminal bytes in both directions, text frames are
+   JSON control (resize from the client; exit/error from the server).
+   xterm and its fit addon are lazy-loaded from /vendor on the first
+   open — most sessions never touch the terminal, and the page shouldn't
+   pay for it (provenance: static/vendor/VENDOR.md). */
+
+const TERM_DEFAULT_SHELL = "/bin/sh";
+let termStack = null;       // stack the open dialog belongs to
+let termService = null;     // service inside it
+let term = null;            // xterm Terminal while the run stage is live
+let termFit = null;         // its FitAddon
+let termWs = null;          // the exec bridge's WebSocket
+let termRO = null;          // keeps the terminal fitted to its host
+let termExited = false;     // exit seen → stdin is dead, scrollback stays
+let termConnecting = false; // session start in flight (assets loading)
+
+function termOpen() {
+  return !$("term-overlay").classList.contains("hidden");
+}
+
+// The run stage owns the keyboard completely (Tab is shell completion,
+// Esc belongs to whatever runs inside), so the global handlers treat it
+// differently from the pick stage.
+function termRunning() {
+  return termOpen() && !$("term-stage-run").classList.contains("hidden");
+}
+
+/* ----- lazy vendor loading ----- */
+
+function loadTermTag(tag, attrs, what) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement(tag);
+    for (const k in attrs) el[k] = attrs[k];
+    el.onload = resolve;
+    el.onerror = () => reject(new Error(`could not load ${what}`));
+    document.head.appendChild(el);
+  });
+}
+
+let termAssetsPromise = null;
+
+function loadTermAssets() {
+  if (window.Terminal && window.FitAddon) return Promise.resolve();
+  if (!termAssetsPromise) {
+    termAssetsPromise = (async () => {
+      await loadTermTag(
+        "link",
+        { rel: "stylesheet", href: "/vendor/xterm/xterm.css" },
+        "the terminal stylesheet"
+      );
+      // Both are UMD builds: xterm.js exposes the global `Terminal`, the
+      // fit addon exposes `FitAddon` (whose class is `FitAddon.FitAddon`).
+      await loadTermTag("script", { src: "/vendor/xterm/xterm.js" }, "xterm.js");
+      await loadTermTag(
+        "script",
+        { src: "/vendor/addon-fit/addon-fit.js" },
+        "the xterm fit addon"
+      );
+    })().catch((e) => {
+      termAssetsPromise = null; // a failed load may be retried
+      throw e;
+    });
+  }
+  return termAssetsPromise;
+}
+
+/* ----- theming ----- */
+
+/* Fixed ANSI palettes per theme; the neutrals (background, foreground,
+   cursor, selection) come from the page's own tokens, so the terminal
+   sits inside the UI instead of pasted on top of it. */
+const TERM_ANSI_DARK = {
+  black: "#393e4a",
+  red: "#e06c75",
+  green: "#98c379",
+  yellow: "#e5c07b",
+  blue: "#61afef",
+  magenta: "#c678dd",
+  cyan: "#56b6c2",
+  white: "#d7dae0",
+  brightBlack: "#6b7180",
+  brightRed: "#e06c75",
+  brightGreen: "#98c379",
+  brightYellow: "#e5c07b",
+  brightBlue: "#61afef",
+  brightMagenta: "#c678dd",
+  brightCyan: "#56b6c2",
+  brightWhite: "#ffffff",
+};
+
+const TERM_ANSI_LIGHT = {
+  black: "#24292f",
+  red: "#cf222e",
+  green: "#1a7f37",
+  yellow: "#9a6700",
+  blue: "#0969da",
+  magenta: "#8250df",
+  cyan: "#1b7c83",
+  white: "#57606a",
+  brightBlack: "#6e7781",
+  brightRed: "#a40e26",
+  brightGreen: "#116329",
+  brightYellow: "#7d4e00",
+  brightBlue: "#0550ae",
+  brightMagenta: "#6639ba",
+  brightCyan: "#145c63",
+  brightWhite: "#8c959f",
+};
+
+function termTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+  return {
+    background: v("--panel", "#0a0d13"),
+    foreground: v("--code-text", "#c7d0dd"),
+    cursor: v("--accent", "#4f8cff"),
+    cursorAccent: v("--panel", "#0a0d13"),
+    selectionBackground: v("--selection", "rgba(79, 140, 255, 0.35)"),
+    ...(currentTheme() === "light" ? TERM_ANSI_LIGHT : TERM_ANSI_DARK),
+  };
+}
+
+// Re-skin a running terminal after a theme toggle (no-op otherwise).
+function retintTerminal() {
+  if (term) term.options.theme = termTheme();
+}
+
+/* ----- pick stage ----- */
+
+function openTermDialog(stack, svc) {
+  if (termOpen()) return;
+  termStack = stack;
+  termService = svc;
+  termExited = false;
+  $("term-title").textContent = `Terminal — ${stack} · ${svc}`;
+  $("term-pick-hint").innerHTML =
+    `Opening a shell in <b>${esc(stack)} · ${esc(svc)}</b>. ` +
+    "Pick a suggestion or type any path.";
+  $("term-shell").value = TERM_DEFAULT_SHELL;
+  $("term-shell").classList.remove("invalid");
+  clearTermPickError();
+  $("term-suggest").innerHTML = "";
+  $("term-suggest").classList.add("hidden");
+  $("term-note").textContent = "";
+  $("term-note").classList.add("hidden");
+  $("term-overlay").classList.remove("hidden");
+  syncModalScroll();
+  rememberFocus();
+  focusDialog("term-overlay");
+  // Focus lands on the shell field — the dialog's whole purpose.
+  $("term-shell").focus();
+  probeTermShells(stack, svc);
+}
+
+function closeTerm() {
+  if (!termOpen()) return;
+  // An in-flight session start must not resurrect a closed dialog: the
+  // asset-load continuation checks termOpen() before building anything.
+  termConnecting = false;
+  teardownTermSession();
+  $("term-overlay").classList.add("hidden");
+  $("term-overlay").classList.remove("term-running");
+  $("term-stage-run").classList.add("hidden");
+  $("term-stage-pick").classList.remove("hidden");
+  setTermStatus("", "");
+  syncModalScroll();
+  restoreFocus(null, null);
+}
+
+function showTermPickError(msg) {
+  $("term-pick-error").textContent = msg;
+  $("term-pick-error").classList.remove("hidden");
+  $("term-shell").classList.add("invalid");
+}
+
+function clearTermPickError() {
+  $("term-pick-error").textContent = "";
+  $("term-pick-error").classList.add("hidden");
+  $("term-shell").classList.remove("invalid");
+}
+
+/* Asks the server which shells the running container actually has. The
+   probe degrades gracefully (a 200 with an empty list and a note when
+   nothing could be found), so the only hard failures are the dialog's
+   own: a service that lost its container, or an unreachable server. */
+async function probeTermShells(stack, svc) {
+  let res;
+  try {
+    res = await api(
+      `/api/stacks/${encodeURIComponent(stack)}/services/${encodeURIComponent(svc)}/shells`
+    );
+  } catch (e) {
+    if (termOpen() && termStack === stack && !termRunning()) {
+      showTermPickError(`Could not probe the container: ${(e && e.message) || e}`);
+    }
+    return;
+  }
+  // The dialog may have closed (or moved on to the run stage) meanwhile.
+  if (!termOpen() || termStack !== stack || termRunning()) return;
+  if (res.status !== 200) {
+    showTermPickError(
+      (res.data && res.data.error) || `probe failed (HTTP ${res.status})`
+    );
+    return;
+  }
+  const shells = Array.isArray(res.data.shells) ? res.data.shells : [];
+  const note = typeof res.data.note === "string" ? res.data.note : "";
+  const box = $("term-suggest");
+  box.innerHTML = shells
+    .map(
+      (sh) =>
+        `<button type="button" class="term-chip" data-shell="${esc(sh)}">${esc(sh)}</button>`
+    )
+    .join("");
+  box.classList.toggle("hidden", shells.length === 0);
+  if (note) {
+    $("term-note").textContent = note;
+    $("term-note").classList.remove("hidden");
+  }
+  // Prefill with the first found shell — unless the user already typed.
+  const field = $("term-shell");
+  if (shells.length && field.value === TERM_DEFAULT_SHELL) field.value = shells[0];
+  markTermCurrentChip();
+}
+
+// Highlights the chip matching what's in the field (visual confirmation
+// that a suggestion is what Connect would run).
+function markTermCurrentChip() {
+  const val = $("term-shell").value.trim();
+  for (const chip of $("term-suggest").children) {
+    chip.classList.toggle("current", chip.dataset.shell === val);
+  }
+}
+
+/* ----- connect + run stage ----- */
+
+function setTermStatus(text, kind) {
+  const el = $("term-status");
+  el.textContent = text;
+  el.className = "term-status" + (kind ? ` ${kind}` : "");
+}
+
+async function connectTerm() {
+  if (termConnecting || termRunning()) return;
+  const shell = $("term-shell").value.trim();
+  if (!shell) {
+    showTermPickError("Enter a shell path — or pick one of the suggestions.");
+    return;
+  }
+  clearTermPickError();
+  termConnecting = true;
+  // Switch to the run stage right away: the terminal assets load into it,
+  // and Close is already there if the user changes their mind.
+  $("term-stage-pick").classList.add("hidden");
+  $("term-stage-run").classList.remove("hidden");
+  $("term-overlay").classList.add("term-running");
+  setTermStatus("loading terminal…", "");
+  try {
+    await loadTermAssets();
+  } catch (e) {
+    termConnecting = false;
+    // Back to the pick stage with the error inline — Connect retries.
+    $("term-stage-run").classList.add("hidden");
+    $("term-stage-pick").classList.remove("hidden");
+    $("term-overlay").classList.remove("term-running");
+    showTermPickError(
+      `${(e && e.message) || "could not load the terminal"} — try again.`
+    );
+    return;
+  }
+  // Close may have been hit while the assets were loading.
+  if (!termOpen()) {
+    termConnecting = false;
+    return;
+  }
+  startTermSession(shell);
+}
+
+function startTermSession(shell) {
+  const host = $("term-host");
+  host.innerHTML = "";
+  term = new window.Terminal({
+    fontFamily:
+      getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() ||
+      "monospace",
+    fontSize: 13,
+    cursorBlink: true,
+    scrollback: 4000,
+    theme: termTheme(),
+  });
+  termFit = new window.FitAddon.FitAddon();
+  term.loadAddon(termFit);
+  term.open(host);
+  // Fit once the host has its final box; the observer keeps it fitted
+  // afterwards (window resizes, the panel's own transitions).
+  fitTerm();
+  if (!termRO) termRO = new ResizeObserver(fitTerm);
+  termRO.observe(host);
+
+  const enc = new TextEncoder();
+  term.onData((d) => {
+    // stdin is a BINARY frame; text frames are control-only.
+    if (termWs && termWs.readyState === WebSocket.OPEN && !termExited) {
+      termWs.send(enc.encode(d));
+    }
+  });
+  term.onResize(({ cols, rows }) => {
+    sendTermControl({ type: "resize", cols, rows });
+  });
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url =
+    `${proto}//${location.host}/api/stacks/${encodeURIComponent(termStack)}` +
+    `/services/${encodeURIComponent(termService)}/attach?shell=${encodeURIComponent(shell)}`;
+  setTermStatus("connecting…", "");
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    termConnecting = false;
+    setTermStatus(`could not open the connection: ${(e && e.message) || e}`, "err");
+    return;
+  }
+  termWs = ws;
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    setTermStatus("", "");
+    // Align the pty with the fitted terminal right away.
+    sendTermControl({ type: "resize", cols: term.cols, rows: term.rows });
+    term.focus();
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      // Control frame: exit / error. An unparseable frame is ignored —
+      // a terminal that keeps showing its scrollback beats a dead one.
+      let frame;
+      try {
+        frame = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (frame.type === "exit") {
+        termExited = true;
+        if (term) term.options.disableStdin = true;
+        setTermStatus(
+          frame.code === 0 ? "shell exited (0)" : `shell exited (code ${frame.code})`,
+          frame.code === 0 ? "ok" : "err"
+        );
+      } else if (frame.type === "error") {
+        setTermStatus(frame.message || "terminal error", "err");
+      }
+      return;
+    }
+    if (term) term.write(new Uint8Array(ev.data));
+  };
+  ws.onclose = () => {
+    if (term) term.options.disableStdin = true;
+    termWs = null;
+    // The exit frame arrives before the close and sets the better message;
+    // anything else means the bridge went away mid-session.
+    if (!termExited) {
+      termExited = true;
+      setTermStatus("disconnected", "err");
+    }
+  };
+  // onerror is always followed by onclose, which reports the failure.
+  ws.onerror = () => {};
+  termConnecting = false;
+}
+
+function sendTermControl(obj) {
+  if (termWs && termWs.readyState === WebSocket.OPEN) {
+    termWs.send(JSON.stringify(obj));
+  }
+}
+
+// Refit the terminal to its host. A zero-size host (stage hidden) must
+// never drive a resize to 0×0, so the measurement gates the fit.
+function fitTerm() {
+  const host = $("term-host");
+  if (!termFit || !term || host.clientWidth < 2 || host.clientHeight < 2) return;
+  try {
+    termFit.fit();
+  } catch {
+    // A failed fit is cosmetic; the terminal keeps its last geometry.
+  }
+}
+
+// Tears the session down without touching the dialog's stage classes:
+// used by closeTerm (full reset) and defensively by leaveDetail.
+function teardownTermSession() {
+  if (termRO) {
+    termRO.disconnect();
+    termRO = null;
+  }
+  if (termWs) {
+    // Detach the handlers first: a deliberate close must not report
+    // "disconnected" over an exit the user already saw.
+    termWs.onopen = termWs.onmessage = termWs.onerror = termWs.onclose = null;
+    try {
+      termWs.close();
+    } catch {
+      // Already closed — nothing to tear down.
+    }
+    termWs = null;
+  }
+  if (term) {
+    try {
+      term.dispose();
+    } catch {
+      // Disposal failure can't strand anything: the host is cleared below.
+    }
+    term = null;
+  }
+  termFit = null;
+  termExited = false;
+  $("term-host").innerHTML = "";
 }
 
 /* ---------- live logs ---------- */
@@ -2487,6 +2931,9 @@ function focusDialog(overlayId) {
 // escapes.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab") return;
+  // The run stage must not trap: every key belongs to the terminal (Tab
+  // inside a shell is completion, not focus movement).
+  if (termRunning()) return;
   const overlay = confirmOpen()
     ? $("confirm-overlay")
     : addOpen()
@@ -2497,7 +2944,9 @@ document.addEventListener("keydown", (e) => {
           ? $("rename-overlay")
           : helpOpen()
             ? $("help-overlay")
-            : null;
+            : termOpen()
+              ? $("term-overlay")
+              : null;
   if (!overlay) return;
   const panel = dialogPanel(overlay);
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
@@ -2530,7 +2979,11 @@ document.addEventListener("keydown", (e) => {
     else if (newFileOpen()) closeNewFileDialog();
     else if (renameOpen()) closeRenameDialog();
     else if (helpOpen()) closeHelp();
-    else if (route.view === "detail" && !isTyping()) {
+    else if (termOpen()) {
+      // In the run stage Esc belongs to the terminal (shells and pagers
+      // use it); only the pick stage treats it as "close the dialog".
+      if (!termRunning()) closeTerm();
+    } else if (route.view === "detail" && !isTyping()) {
       // Back to the overview — after the discard guard if edits are pending.
       confirmLeaveDetail().then((ok) => {
         if (ok) location.hash = "#/";
@@ -2538,7 +2991,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || termOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -2682,11 +3135,15 @@ $("detail-actions").addEventListener("click", (e) => {
    when their markup changes, and this listener survives every rewrite. */
 $("detail-services").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-sact]");
-  if (btn) onAction(route.stack, btn.dataset.sact, btn.dataset.svc);
+  if (!btn) return;
+  // The terminal is not an action: it opens the two-stage dialog.
+  if (btn.dataset.sact === "term") return openTermDialog(route.stack, btn.dataset.svc);
+  onAction(route.stack, btn.dataset.sact, btn.dataset.svc);
 });
 $("theme-toggle").addEventListener("click", () => {
   applyTheme(currentTheme() === "light" ? "dark" : "light", true);
   redrawUsage(); // charts read their colors from CSS variables
+  retintTerminal(); // so does a running terminal
 });
 
 $("search").addEventListener("input", (e) => {
@@ -2765,6 +3222,37 @@ $("help-open").addEventListener("click", openHelp);
 $("help-close").addEventListener("click", closeHelp);
 $("help-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeHelp();
+});
+
+$("term-pick-cancel").addEventListener("click", closeTerm);
+$("term-pick-connect").addEventListener("click", connectTerm);
+$("term-close").addEventListener("click", closeTerm);
+$("term-overlay").addEventListener("click", (e) => {
+  // Only the pick stage closes on an overlay click — a stray click must
+  // not kill a running session; the run stage has its own Close button.
+  if (e.target === e.currentTarget && !termRunning()) closeTerm();
+});
+// Clicking a suggestion fills the field; the field stays the source of
+// truth, so a manual path is always one edit away.
+$("term-suggest").addEventListener("click", (e) => {
+  const chip = e.target.closest(".term-chip");
+  if (!chip) return;
+  $("term-shell").value = chip.dataset.shell;
+  clearTermPickError();
+  markTermCurrentChip();
+  $("term-shell").focus();
+});
+// Typing clears the previous error (and the invalid styling) at once, and
+// re-marks which suggestion (if any) the field currently holds.
+$("term-shell").addEventListener("input", () => {
+  clearTermPickError();
+  markTermCurrentChip();
+});
+$("term-shell").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    connectTerm();
+  }
 });
 // Typing clears the previous error (and the invalid styling) at once.
 $("add-name").addEventListener("input", clearAddError);
