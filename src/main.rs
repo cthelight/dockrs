@@ -3,6 +3,7 @@ mod api;
 mod engine;
 mod files;
 mod stacks;
+mod term;
 
 use std::path::PathBuf;
 use std::sync::Arc;

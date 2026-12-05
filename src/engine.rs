@@ -139,6 +139,13 @@ impl Engine {
         }
     }
 
+    /// The underlying Engine API client, for the operations that need
+    /// endpoints `Engine` does not wrap yet (the terminal's exec calls).
+    /// `Docker` is `Clone` and cheap to clone; the client connects lazily.
+    pub fn docker(&self) -> &Docker {
+        &self.docker
+    }
+
     /// All containers (running or not) via a single Engine API call.
     pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>, Error> {
         let summaries: Vec<ContainerSummary> = self

@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::engine;
 use crate::files::{self, FileRead};
 use crate::stacks;
+use crate::term;
 
 /// The web client's static files (`static/` in the crate root), served by the
 /// router below. With rust-embed's default behaviour, debug builds read them
@@ -155,6 +156,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/stacks/{name}/services/{service}/{action}",
             post(stack_service_action),
+        )
+        // Static segments beside the `{action}` POST above: matchit ranks
+        // static above dynamic, so the terminal's GETs never collide with
+        // the actions POST (and `shells`/`attach` were never valid actions).
+        .route(
+            "/api/stacks/{name}/services/{service}/shells",
+            get(term::probe_shells),
+        )
+        .route(
+            "/api/stacks/{name}/services/{service}/attach",
+            get(term::attach),
         )
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
@@ -857,7 +869,7 @@ impl AppState {
         self.compose.lock().expect("compose mutex poisoned").clone()
     }
 
-    fn engine(&self) -> Option<Arc<engine::Engine>> {
+    pub(crate) fn engine(&self) -> Option<Arc<engine::Engine>> {
         self.engine.clone()
     }
 
@@ -900,7 +912,7 @@ impl AppState {
         found
     }
 
-    fn find_stack(&self, name: &str) -> Option<stacks::Stack> {
+    pub(crate) fn find_stack(&self, name: &str) -> Option<stacks::Stack> {
         self.discover().into_iter().find(|s| s.name == name)
     }
 
@@ -1641,7 +1653,7 @@ pub struct LogsQuery {
 /// `-` (compose would parse such a value as one of its own flags); the
 /// empty string can't name a service either. Anything else is rejected
 /// before it reaches the command line.
-fn valid_service_name(s: &str) -> bool {
+pub(crate) fn valid_service_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
         && s.chars()
@@ -1802,7 +1814,7 @@ pub async fn stack_logs_live(
 
 /* ---------- file browsing / editing ---------- */
 
-fn json_err(status: StatusCode, msg: String) -> Response {
+pub(crate) fn json_err(status: StatusCode, msg: String) -> Response {
     (status, Json(json!({ "ok": false, "error": msg }))).into_response()
 }
 
@@ -2073,10 +2085,12 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request};
     use bollard::Docker;
+    use futures_util::{SinkExt, StreamExt};
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
+    use tokio_tungstenite::tungstenite::Message;
     use tower::ServiceExt;
 
     use super::*;
@@ -2219,16 +2233,20 @@ esac
     }
 
     /// A minimal fake Docker Engine API server on a unix socket. Answers
-    /// the two endpoints the engine uses — `GET /containers/json` and
-    /// `GET /containers/{id}/stats` — and logs every request line to
-    /// `engine.log`, so tests can assert on the exact Engine API calls
-    /// the handlers produce. Marker files baked into the directory flip
-    /// behaviour:
+    /// the endpoints the engine and the terminal use — `GET
+    /// /containers/json`, `GET /containers/{id}/stats`, and the exec
+    /// quartet (`POST /containers/{id}/exec`, `POST /exec/{id}/start`,
+    /// `GET /exec/{id}/json`, `POST /exec/{id}/resize`) — and logs every
+    /// request line to `engine.log`, so tests can assert on the exact
+    /// Engine API calls the handlers produce. Marker files baked into the
+    /// directory flip behaviour:
     ///
     /// - `list-fail`: the list endpoint answers 500 (engine down).
     /// - `stats-fail`: the stats endpoint answers 409 (container stopped).
     /// - `stopped`: the list reports every container exited (no running
     ///   ones to sample), simulating a stopped stack.
+    /// - `term-close`: the fake TTY shell exits right after its banner
+    ///   instead of echoing, so the exit-code path can be observed.
     ///
     /// The stats fixture advances a counter on every call, so consecutive
     /// samples carry different CPU deltas (the first sample has no
@@ -2302,9 +2320,12 @@ esac
     }
 
     /// Serves one Engine API connection: reads until the header
-    /// terminator, logs the request line, then answers with a canned JSON
-    /// body and closes. One request per connection mirrors how the real
-    /// client behaves for these endpoints (and keeps the fake trivial).
+    /// terminator, drains any body, logs the request line, then answers
+    /// with a canned JSON body and closes. One request per connection
+    /// mirrors how the real client behaves for these endpoints (and keeps
+    /// the fake trivial). The exec *start* is the exception: it hijacks
+    /// the connection with a 101 and streams raw bytes (see
+    /// [`serve_exec_stream`]), exactly like the real daemon.
     async fn handle_connection(
         mut stream: tokio::net::UnixStream,
         stats_calls: Arc<AtomicU64>,
@@ -2335,6 +2356,31 @@ esac
             .unwrap_or_default()
             .to_string();
 
+        // Drain the request body (the exec endpoints POST JSON): leaving
+        // unread bytes in the socket would desynchronize nothing here —
+        // one request per connection — but the create exec's body is what
+        // tells the two fake execs apart, so it has to be read anyway.
+        let content_length: usize = String::from_utf8_lossy(&buf)
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_length];
+        if content_length > 0
+            && !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.read_exact(&mut body),
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        {
+            return;
+        }
+
         // Log before responding: a test that observes the response can
         // always see the request that caused it.
         use std::io::Write;
@@ -2344,6 +2390,13 @@ esac
             .open(dir.join("engine.log"))
         {
             let _ = writeln!(f, "{request_line}");
+        }
+
+        // The exec start hijacks the connection: 101 + a byte stream, no
+        // canned response, no close until the stream is done.
+        if request_line.contains("/exec/") && request_line.contains("/start") {
+            serve_exec_stream(stream, &request_line, dir).await;
+            return;
         }
 
         let (status, body) = if request_line.contains("/containers/json") {
@@ -2376,6 +2429,25 @@ esac
                     stats_body(n),
                 )
             }
+        } else if request_line.contains("/exec/") && request_line.contains("/json") {
+            // Inspect: the exec has already ended by the time anything
+            // inspects it (the fake streams finish instantly), exit 0.
+            (
+                "HTTP/1.1 200 OK",
+                r#"{"ExitCode":0,"Running":false}"#.to_string(),
+            )
+        } else if request_line.contains("/exec/") && request_line.contains("/resize") {
+            ("HTTP/1.1 200 OK", String::new())
+        } else if request_line.contains("/containers/") && request_line.contains("/exec") {
+            // Create: the body's `Tty` flag tells the two fakes apart —
+            // `exec1` is the terminal's TTY shell (raw-stream framing),
+            // `probe1` the shell probe's non-TTY exec (multiplexed).
+            let id = if String::from_utf8_lossy(&body).contains("\"Tty\":true") {
+                "exec1"
+            } else {
+                "probe1"
+            };
+            ("HTTP/1.1 201 Created", format!(r#"{{"Id":"{id}"}}"#))
         } else {
             (
                 "HTTP/1.1 404 Not Found",
@@ -2388,6 +2460,77 @@ esac
             body.len()
         );
         let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    /// Serves a hijacked exec-start connection, like the real daemon does:
+    /// a 101 with the negotiated framing, then the byte stream, then EOF.
+    ///
+    /// `exec1` (created with `Tty:true`) is the terminal's shell: raw
+    /// stream, a banner, then an echo of everything the client sends until
+    /// it hangs up. The `term-close` marker makes it exit right after the
+    /// banner instead, so the bridge's exit-code path can be observed.
+    /// `probe1` (everything else) is the shell probe: multiplexed stdout
+    /// frames — `[stream=1, 0, 0, 0, size BE]` + payload — listing the two
+    /// shells the probe "finds", then EOF.
+    async fn serve_exec_stream(
+        mut stream: tokio::net::UnixStream,
+        request_line: &str,
+        dir: PathBuf,
+    ) {
+        let tty = request_line.contains("/exec/exec1/");
+        let head = if tty {
+            "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: tcp\r\ncontent-type: application/vnd.docker.raw-stream\r\napi-version: 1.52\r\n\r\n"
+        } else {
+            "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: tcp\r\ncontent-type: application/vnd.docker.multiplexed-stream\r\napi-version: 1.52\r\n\r\n"
+        };
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        if !tty {
+            for line in ["/bin/sh\n", "/bin/bash\n"] {
+                let mut frame = vec![1u8, 0, 0, 0];
+                frame.extend_from_slice(&(line.len() as u32).to_be_bytes());
+                frame.extend_from_slice(line.as_bytes());
+                if stream.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+            let _ = stream.shutdown().await;
+            return;
+        }
+        if stream
+            .write_all(b"fake-shell: ready\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if dir.join("term-close").exists() {
+            // The shell exits immediately: EOF right after the banner, so
+            // the bridge reports the exit code and closes the WebSocket.
+            let _ = stream.shutdown().await;
+            return;
+        }
+        // Echo loop: everything the client sends comes straight back.
+        // Bounded so a stuck assertion can never hang the suite.
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    if stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
         let _ = stream.shutdown().await;
     }
 
@@ -4662,5 +4805,224 @@ esac
             ))
             .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    // -------------------------------------------------------------------------
+    // Terminal (attach / shells) endpoints
+    // -------------------------------------------------------------------------
+
+    /// Serves the router on a real TCP listener and returns its address.
+    /// The `WebSocketUpgrade` extractor needs hyper's `OnUpgrade`
+    /// extension, which `tower::oneshot` never provides — so the attach
+    /// tests cannot drive the router in-process and connect to a real
+    /// listener with a tungstenite client instead.
+    async fn spawn_ws_server(router: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        addr
+    }
+
+    /// Connects to `uri` and returns the status of the plain HTTP response
+    /// the server sent instead of an upgrade — every pre-upgrade rejection
+    /// (400/403/404) arrives that way. Panics if the handshake succeeds or
+    /// fails with something other than an HTTP response.
+    async fn attach_http_error(uri: &str) -> StatusCode {
+        match tokio_tungstenite::connect_async(uri).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                response.status()
+            }
+            Err(e) => panic!("expected an HTTP error response, got {e:?}"),
+            Ok(_) => panic!("expected the handshake to be rejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_bridges_a_tty_session_over_websocket() {
+        let h = Harness::new();
+        let addr = spawn_ws_server(h.router.clone()).await;
+        let uri = format!(
+            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
+        );
+        let (mut ws, response) =
+            tokio_tungstenite::connect_async(&uri).await.expect("handshake");
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        // The fake shell greets, then echoes everything back verbatim.
+        let Some(Ok(Message::Binary(banner))) = ws.next().await else {
+            panic!("expected the shell banner");
+        };
+        assert_eq!(banner.as_ref(), b"fake-shell: ready\r\n".as_slice());
+
+        ws.send(Message::Binary("hello ".into())).await.unwrap();
+        let Some(Ok(Message::Binary(echo))) = ws.next().await else {
+            panic!("expected the echo");
+        };
+        assert_eq!(echo.as_ref(), b"hello ".as_slice());
+
+        // A resize control frame reaches the engine as a resize request.
+        ws.send(Message::Text(
+            r#"{"type":"resize","cols":100,"rows":30}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let mut resized = false;
+        for _ in 0..100 {
+            if h.docker.log().iter().any(|l| l.contains("/exec/exec1/resize")) {
+                resized = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(resized, "the resize never reached the engine");
+    }
+
+    #[tokio::test]
+    async fn attach_reports_the_exit_code_when_the_shell_ends() {
+        let h = Harness::new();
+        // The marker makes the fake shell exit right after its banner.
+        h.docker.mark("term-close");
+        let addr = spawn_ws_server(h.router.clone()).await;
+        let uri = format!(
+            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
+        );
+        let (mut ws, _response) =
+            tokio_tungstenite::connect_async(&uri).await.expect("handshake");
+
+        let Some(Ok(Message::Binary(banner))) = ws.next().await else {
+            panic!("expected the shell banner");
+        };
+        assert_eq!(banner.as_ref(), b"fake-shell: ready\r\n".as_slice());
+        let Some(Ok(Message::Text(text))) = ws.next().await else {
+            panic!("expected an exit frame");
+        };
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(value["type"], json!("exit"));
+        assert_eq!(value["code"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn attach_rejects_a_cross_site_origin() {
+        let h = Harness::new();
+        let addr = spawn_ws_server(h.router.clone()).await;
+        let uri = format!(
+            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
+        );
+        // A browser page from another origin cannot complete the
+        // handshake: the Origin does not match the request's Host, so the
+        // server answers 403 before the upgrade. The request carries the
+        // full set of WebSocket headers a browser would send — tungstenite
+        // validates them client-side — with a foreign Origin on top.
+        let request = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(uri.as_str())
+            .header("Host", addr.to_string())
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Origin", "http://evil.example")
+            .body(())
+            .unwrap();
+        match tokio_tungstenite::connect_async(request).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+            Err(e) => panic!("expected a 403 HTTP error, got {e:?}"),
+            Ok(_) => panic!("expected the handshake to be rejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_requires_a_shell_path() {
+        let h = Harness::new();
+        let addr = spawn_ws_server(h.router.clone()).await;
+        // No `shell` parameter at all.
+        let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach");
+        assert_eq!(attach_http_error(&uri).await, StatusCode::BAD_REQUEST);
+        // Empty value: the handler's own 400.
+        let uri =
+            format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=");
+        assert_eq!(attach_http_error(&uri).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn attach_needs_a_running_container() {
+        let h = Harness::new();
+        h.docker.mark("stopped");
+        let addr = spawn_ws_server(h.router.clone()).await;
+        let uri = format!(
+            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
+        );
+        assert_eq!(attach_http_error(&uri).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn shells_endpoint_probes_the_running_container() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/services/web/shells",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        // The fake probe exec finds exactly these two, in candidate order.
+        assert_eq!(v["shells"], json!(["/bin/sh", "/bin/bash"]));
+        assert!(v.get("note").is_none());
+    }
+
+    #[tokio::test]
+    async fn shells_endpoint_reports_the_rejections() {
+        let h = Harness::new();
+        // Invalid service name: 400.
+        let (status, _, _) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/services/-x/shells",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Unknown stack: 404.
+        let (status, _, _) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/nosuch/services/web/shells",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Stopped stack: 404 (nothing running to probe).
+        h.docker.mark("stopped");
+        let (status, _, _) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/services/web/shells",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // No engine at all: 503.
+        let h = Harness::without_engine();
+        let (status, _, _) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/services/web/shells",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

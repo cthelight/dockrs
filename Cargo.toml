@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 bollard = "0.22.0"
 futures-util = "0.3"
 rust-embed = "8"
@@ -21,6 +21,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Both are already in the tree via axum, so this adds no new dependencies.
 http-body-util = "0.1"
 tower = { version = "0.5", default-features = false, features = ["util"] }
+# The terminal attach endpoint speaks WebSocket. `tower::oneshot` can't perform
+# an HTTP upgrade, so the attach tests bind a real listener and drive it with
+# a tungstenite client. Same crate axum's `ws` feature pulls in, so no new
+# transitive dependency.
+tokio-tungstenite = "0.29"
 
 [profile.release]
 lto = true
