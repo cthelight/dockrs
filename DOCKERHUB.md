@@ -97,20 +97,25 @@ most recent `vX.Y.Z` plus the current sha. Both are overridable:
 make IMAGE=ghcr.io/me/dockrs VERSION=1.2.3 push
 ```
 
-Cross-arch builds need QEMU binfmt handlers on the build host; `make doctor`
-reports whether they're registered and prints the one-liner to add them
-(`docker run --privileged --rm tonistiigi/binfmt --install all`). The Makefile
-won't register them for you — it only builds Docker objects and writes
+Cross-arch builds need no QEMU or binfmt handlers: the image build
+cross-compiles every target natively on the build machine (the official rust
+image has no arm/v7 variant, so emulation from that base isn't possible
+anyway). The arm cross-linkers come from musl.cc and are pinned by sha256 in
+the Dockerfile; if upstream rotates a toolchain the build fails loudly and
+the `*_TOOLCHAIN_SHA256` build args need refreshing. Cross-builds are only
+supported from an x86_64 build host — `make doctor` checks this. The Makefile
+makes no host changes at all: it only builds Docker objects and writes
 artifacts under `dist/`.
 
 To pin a different compose version, edit `COMPOSE_VERSION` in the Dockerfile
 (or build with `--build-arg COMPOSE_VERSION=...`).
 
-The build itself is multi-stage: `rust:1-alpine` compiles dockrs statically
-against musl (with a dependency-cache stage so source-only edits rebuild in
-seconds), the pinned compose release binary is fetched and sha256-verified per
-architecture, and the final stage is `FROM scratch` — exactly two statically
-linked executables plus the empty `/stacks` mount point.
+The build itself is multi-stage: `rust:1-alpine` (running on the build
+machine's own architecture) compiles dockrs statically against musl for each
+target (with a dependency-cache stage so source-only edits rebuild in
+seconds), the pinned compose release binary is fetched and sha256-verified
+per architecture, and the final stage is `FROM scratch` — exactly two
+statically linked executables plus the empty `/stacks` mount point.
 
 ## How it works
 

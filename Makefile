@@ -23,9 +23,9 @@
 #
 # This Makefile does NOT change the host system. It creates Docker objects
 # (a buildx builder, pulled images) and writes artifacts under dist/ — the
-# usual things a build does. Cross-arch builds additionally need QEMU binfmt
-# handlers registered on the host; when those are missing, `build`/`push`
-# print the one-liner to register them and stop rather than doing it for you.
+# usual things a build does. No QEMU/binfmt handlers are needed: the
+# Dockerfile cross-compiles every target natively on the build machine (only
+# x86_64 hosts can cross-build the arm targets; `make doctor` checks).
 
 IMAGE     ?= cthelight/dockrs
 PLATFORMS ?= linux/amd64,linux/arm64,linux/arm/v7
@@ -86,36 +86,6 @@ help:
 version:
 	@echo "$(VERSION)"
 
-# Fail fast (before any builder is created) when a requested non-native
-# platform has no QEMU binfmt handler. Registers nothing — prints the
-# command and exits.
-.PHONY: check
-check:
-	@missing="" ; \
-	for p in $$(echo $(PLATFORMS) | tr ',' ' ') ; do \
-		case "$$p" in \
-			linux/amd64) a=x86_64 ;; \
-			linux/arm64) a=aarch64 ;; \
-			linux/arm*)  a=arm ;; \
-			*) echo "note: ignoring unrecognized platform $$p" ; continue ;; \
-		esac ; \
-		[ "$$p" = "$(NATIVE)" ] && continue ; \
-		ls /proc/sys/fs/binfmt_misc 2>/dev/null | grep -q "^qemu-$$a$$" || missing="$$missing $$p" ; \
-	done ; \
-	if [ -n "$$missing" ] ; then \
-		echo "error: cross-arch builds requested for:$$missing" ; \
-		echo "" ; \
-		echo "but no QEMU binfmt handlers are registered, and this Makefile" ; \
-		echo "does not change the host system. To enable them yourself:" ; \
-		echo "" ; \
-		echo "    docker run --privileged --rm tonistiigi/binfmt --install all" ; \
-		echo "" ; \
-		echo "Or restrict this build to what the host runs natively:" ; \
-		echo "" ; \
-		echo "    make PLATFORMS=$(NATIVE) build" ; \
-		exit 1 ; \
-	fi
-
 # The docker driver can only build the host's own architecture, so
 # multi-arch needs a docker-container builder. This is an object inside
 # Docker (like a pulled image), not a host change; it is created on demand.
@@ -140,26 +110,23 @@ doctor:
 	else \
 		echo "note    buildx builder '$(BUILDER)' not created yet (build/push create it on demand)" ; \
 	fi
-	@echo "binfmt (needed for non-native platforms; never changed by this Makefile):"
+	@echo "cross-build support (the Dockerfile compiles natively; no QEMU needed):"
 	@for p in $$(echo $(PLATFORMS) | tr ',' ' ') ; do \
 		case "$$p" in \
-			linux/amd64) a=x86_64 ;; \
-			linux/arm64) a=aarch64 ;; \
-			linux/arm*)  a=arm ;; \
+			linux/amd64|linux/arm64|linux/arm/*) ;; \
 			*) echo "  ????    $$p (unrecognized)"; continue ;; \
 		esac ; \
 		if [ "$$p" = "$(NATIVE)" ] ; then \
 			echo "  ok      $$p (native)" ; \
-		elif ls /proc/sys/fs/binfmt_misc 2>/dev/null | grep -q "^qemu-$$a$$" ; then \
-			echo "  ok      $$p (qemu-$$a)" ; \
+		elif [ "$(NATIVE)" = "linux/amd64" ] ; then \
+			echo "  ok      $$p (cross-compiled from x86_64)" ; \
 		else \
-			echo "  MISS    $$p — register with:" ; \
-			echo "          docker run --privileged --rm tonistiigi/binfmt --install all" ; \
+			echo "  MISS    $$p — only x86_64 build hosts can cross-build it" ; \
 		fi ; \
 	done
 
 .PHONY: build
-build: check builder
+build: builder
 	@mkdir -p $(DIST)
 	docker buildx build --builder $(BUILDER) \
 		--platform $(PLATFORMS) \
@@ -169,7 +136,7 @@ build: check builder
 	@echo "wrote $(DIST)/$(notdir $(IMAGE))-$(VERSION).tar"
 
 .PHONY: push
-push: check builder
+push: builder
 	docker buildx build --builder $(BUILDER) \
 		--platform $(PLATFORMS) \
 		$(addprefix --tag ,$(TAGS)) \
