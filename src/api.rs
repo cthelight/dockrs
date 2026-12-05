@@ -1,7 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::Router;
@@ -10,6 +12,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_util::{Stream, StreamExt};
 use rust_embed::RustEmbed;
 use serde::Serialize;
 use serde_json::json;
@@ -561,6 +564,18 @@ async fn require_dockrs_header(req: Request, next: Next) -> Response {
 /// Maximum number of finished jobs kept for polling; older ones are evicted.
 const MAX_JOBS: usize = 64;
 
+/// How many of a stack's recent failed jobs the log stream replays when it
+/// opens (`stack_logs_live`) — enough to catch up on what broke while the
+/// pane was closed, without flooding the top of the log.
+const REPLAY_MAX_JOBS: usize = 5;
+
+/// Capacity of each stack's failure broadcast channel. Failures are rare
+/// and log-stream receivers read continuously, so the buffer only guards
+/// against a stalled reader; a receiver that falls this far behind skips
+/// events (the next stream open replays recent failures from the job map
+/// anyway).
+const FAILURE_CHANNEL_CAP: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
@@ -696,6 +711,13 @@ pub struct AppState {
     /// Background stack actions, polled via `GET /api/jobs/{id}`.
     jobs: Mutex<HashMap<u64, Job>>,
     next_job_id: AtomicU64,
+    /// Per-stack broadcast of failed-action jobs: the log stream
+    /// subscribes when it opens (`stack_logs_live`) so a failure that
+    /// happens while the pane is open is pushed live; `finish_job`
+    /// publishes to it. Senders are created lazily by the first
+    /// subscriber and kept — one channel per stack ever streamed,
+    /// bounded by the stack count.
+    failures: Mutex<HashMap<String, tokio::sync::broadcast::Sender<Job>>>,
     /// Per-stack cache of `compose config --services` results: stack name →
     /// (compose-file fingerprint, service names). Status polls skip the
     /// config spawn while the fingerprint (compose file paths + mtimes)
@@ -737,6 +759,7 @@ impl AppState {
             locks: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(0),
+            failures: Mutex::new(HashMap::new()),
             defined_cache: Mutex::new(HashMap::new()),
             stats_cache: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(HashMap::new()),
@@ -858,6 +881,22 @@ impl AppState {
             job.status = if ok { JobStatus::Ok } else { JobStatus::Failed };
             job.output = output;
             job.finished_ms = Some(now_ms());
+            // Live push to any log stream open on this stack. Published
+            // under the same lock hold: a poller can only observe the
+            // terminal state after the broadcast went out, so no client
+            // can see "failed" before the open streams got their push.
+            // `send` never blocks and cannot re-enter the job map; this
+            // is the only place that takes `failures` while holding
+            // `jobs`, so the lock order is unambiguous.
+            if !ok
+                && let Some(tx) = self
+                    .failures
+                    .lock()
+                    .expect("failures mutex poisoned")
+                    .get(&job.stack)
+            {
+                let _ = tx.send(job.clone());
+            }
         }
     }
 
@@ -867,6 +906,35 @@ impl AppState {
             .expect("jobs mutex poisoned")
             .get(&id)
             .cloned()
+    }
+
+    /// Subscribes to the stack's failed-action broadcast, creating the
+    /// channel on first use. `stack_logs_live` merges these events with
+    /// the container log stream; `finish_job` publishes to them.
+    fn failure_channel(&self, name: &str) -> tokio::sync::broadcast::Receiver<Job> {
+        let mut map = self
+            .failures
+            .lock()
+            .expect("failures mutex poisoned");
+        map.entry(name.to_string())
+            .or_insert_with(|| tokio::sync::broadcast::channel(FAILURE_CHANNEL_CAP).0)
+            .subscribe()
+    }
+
+    /// The stack's most recent failed jobs, oldest first — replayed into
+    /// the log stream when it opens (see `stack_logs_live`).
+    fn recent_failed_jobs(&self, stack: &str) -> Vec<Job> {
+        let jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        let mut failed: Vec<Job> = jobs
+            .values()
+            .filter(|j| j.stack == stack && j.status == JobStatus::Failed)
+            .cloned()
+            .collect();
+        // Keep the most recent `REPLAY_MAX_JOBS`, in chronological order.
+        failed.sort_by_key(|j| j.finished_ms.unwrap_or(j.created_ms));
+        let excess = failed.len().saturating_sub(REPLAY_MAX_JOBS);
+        failed.drain(..excess);
+        failed
     }
 
     /// Snapshot of the cached `compose config --services` lists for the
@@ -1276,7 +1344,62 @@ fn valid_service_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Live log stream (SSE): opens `docker compose logs -f` and forwards lines.
+/// Encodes one failed job as an SSE frame on the `action` event, carrying
+/// the job's JSON (id, action, output, timestamps). Action output is the
+/// compose CLI's own stdout/stderr — it never appears in container logs,
+/// so the log stream injects it as its own event type rather than mixing
+/// it into the `data:` lines.
+fn encode_action_frame(job: &Job) -> Option<Vec<u8>> {
+    let data = serde_json::to_string(job).ok()?;
+    let mut out = Vec::with_capacity(data.len() + 32);
+    out.extend_from_slice(b"event: action\ndata: ");
+    out.extend_from_slice(data.as_bytes());
+    out.extend_from_slice(b"\n\n");
+    Some(out)
+}
+
+/// Merges the stack's failure broadcast into the container log stream.
+///
+/// The merged stream ends as soon as the log stream ends: the endpoint's
+/// contract is that the connection closes when `logs -f` exits (its
+/// `done` frame having gone out first). A plain `select` would instead
+/// wait for *both* sides — and the failure broadcast never ends while the
+/// app runs — holding the connection open for every client that didn't
+/// close it on `done` itself. Failures that land after the log stream
+/// ends are not lost: the job map keeps them, and the next stream open
+/// replays them (`recent_failed_jobs`).
+struct FailureMerge {
+    logs: Pin<Box<dyn Stream<Item = Result<Vec<u8>, std::convert::Infallible>> + Send>>,
+    failures: Pin<Box<dyn Stream<Item = Result<Vec<u8>, std::convert::Infallible>> + Send>>,
+}
+
+impl Stream for FailureMerge {
+    type Item = Result<Vec<u8>, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Logs first: their end terminates the merged stream (see above).
+        if let Poll::Ready(item) = self.logs.as_mut().poll_next(cx) {
+            return Poll::Ready(item);
+        }
+        // Logs pending: try a failure frame. A closed broadcast (all
+        // senders dropped) must not end the stream, so it is replaced by
+        // one that pends forever and the logs continue alone.
+        loop {
+            match self.failures.as_mut().poll_next(cx) {
+                Poll::Ready(Some(frame)) => return Poll::Ready(Some(frame)),
+                Poll::Ready(None) => {
+                    self.failures = Box::pin(futures_util::stream::pending());
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Live log stream (SSE): opens `docker compose logs -f` and forwards
+/// lines, with the stack's recent failed actions replayed first and later
+/// failures pushed live — both as `event: action` frames (see
+/// `encode_action_frame`).
 pub async fn stack_logs_live(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -1327,7 +1450,42 @@ pub async fn stack_logs_live(
         }
     };
 
-    let body = axum::body::Body::from_stream(stacks::sse_logs(child));
+    // Recent failed actions replay first (oldest → newest), then the
+    // stack's failure broadcast merges with the container log stream: an
+    // action that fails while the pane is open arrives as an
+    // `event: action` frame. Replay and push share the encoder, so the
+    // client handles both through one path.
+    let replay = state
+        .recent_failed_jobs(&name)
+        .iter()
+        .filter_map(encode_action_frame)
+        .map(Ok)
+        .collect::<Vec<Result<Vec<u8>, std::convert::Infallible>>>();
+    // tokio's broadcast receivers have no `Stream` impl of their own;
+    // adapt one with unfold. A lagged receiver (the 16-event cap
+    // exceeded) skips events instead of ending the log stream — the
+    // next open replays recent failures from the job map anyway.
+    let live_failures = futures_util::stream::unfold(
+        state.failure_channel(&name),
+        |mut rx| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(job) => {
+                        if let Some(frame) = encode_action_frame(&job) {
+                            return Some((Ok(frame), rx));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+    let logs = FailureMerge {
+        logs: Box::pin(stacks::sse_logs(child)),
+        failures: Box::pin(live_failures),
+    };
+    let body = axum::body::Body::from_stream(futures_util::stream::iter(replay).chain(logs));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
     headers.insert(
@@ -1566,10 +1724,21 @@ mod tests {
     /// and the failure makes it visible. `config` writes stderr noise —
     /// structured `time=…` log lines and a classic `WARN[…]` note —
     /// mimicking what real compose emits; dockrs must parse stdout only,
-    /// or the noise shows up as phantom services in the UI. The paths are
-    /// baked into the script because edition 2024 makes `env::set_var`
-    /// unsafe and the script runs in its own process anyway.
-    fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path) -> PathBuf {
+    /// or the noise shows up as phantom services in the UI. Two more
+    /// markers flip behaviour for the failure-surfacing tests: `failfile`
+    /// makes stack actions exit 1 (a failed job), `holdfile` holds
+    /// `logs` open until removed (bounded, so a stuck assertion can never
+    /// hang the suite) so an action can fail while the stream is being
+    /// read. The paths are baked into the script because edition 2024
+    /// makes `env::set_var` unsafe and the script runs in its own process
+    /// anyway.
+    fn write_fake_compose(
+        base: &Path,
+        log_path: &Path,
+        qfile: &Path,
+        failfile: &Path,
+        holdfile: &Path,
+    ) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let script = bin_dir.join("fake-compose");
@@ -1610,13 +1779,27 @@ case "${{1:-}}" in
       exit 1
     fi
     ;;
-  up|stop|restart|pull|down) echo "ok" ;;
-  logs) echo "fake log line"; echo "fake stderr note" >&2 ;;
+  up|stop|restart|pull|down)
+    if [ -f '{failfile}' ]; then
+      echo "fake-compose: error while applying fake changes" >&2
+      exit 1
+    fi
+    echo "ok" ;;
+  logs)
+    # Held open until the marker is removed (bounded wait), so the
+    # live-push test can fail an action while the stream is being read.
+    if [ -f '{holdfile}' ]; then
+      i=0
+      while [ -f '{holdfile}' ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+    fi
+    echo "fake log line"; echo "fake stderr note" >&2 ;;
   *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
 esac
 "#,
                 log = log_path.display(),
-                qfile = qfile.display()
+                qfile = qfile.display(),
+                failfile = failfile.display(),
+                holdfile = holdfile.display()
             ),
         )
         .unwrap();
@@ -1902,6 +2085,10 @@ esac
         /// Marker file the fake's `ps -q --all` probe checks to decide
         /// whether the stack has containers.
         qfile: PathBuf,
+        /// Marker file that makes the fake's stack actions exit 1.
+        failfile: PathBuf,
+        /// Marker file that holds the fake's `logs` stream open.
+        holdfile: PathBuf,
         docker: FakeDocker,
         _tmp: TempDir,
     }
@@ -1917,7 +2104,9 @@ esac
 
             let log_path = tmp.path().join("invocations.log");
             let qfile = tmp.path().join("has-containers");
-            let fake = write_fake_compose(tmp.path(), &log_path, &qfile);
+            let failfile = tmp.path().join("fail-action");
+            let holdfile = tmp.path().join("hold-logs");
+            let fake = write_fake_compose(tmp.path(), &log_path, &qfile, &failfile, &holdfile);
             let docker = FakeDocker::start(tmp.path());
 
             let cmd = stacks::ComposeCmd::new(
@@ -1944,6 +2133,8 @@ esac
                 stack_dir,
                 log_path,
                 qfile,
+                failfile,
+                holdfile,
                 docker,
                 _tmp: tmp,
             }
@@ -1960,6 +2151,8 @@ esac
                 tmp.path(),
                 &h.log_path,
                 &h.qfile,
+                &h.failfile,
+                &h.holdfile,
             );
             let cmd = stacks::ComposeCmd::new(
                 fake.to_str().unwrap(),
@@ -2007,6 +2200,24 @@ esac
         /// stopped: no running containers, so no usage samples.
         fn mark_stopped(&self) {
             self.docker.mark("stopped");
+        }
+
+        /// Creates the marker file that makes the fake's stack actions
+        /// exit 1 with a diagnostic, as a broken compose file would.
+        fn mark_action_fails(&self) {
+            std::fs::write(&self.failfile, "1").unwrap();
+        }
+
+        /// Holds the fake's `logs` stream open until [`Harness::release_logs`]
+        /// removes the marker — the live-push test fails an action while the
+        /// stream is still being read. The fake's wait is bounded, so a stuck
+        /// assertion can never hang the suite.
+        fn hold_logs(&self) {
+            std::fs::write(&self.holdfile, "1").unwrap();
+        }
+
+        fn release_logs(&self) {
+            let _ = std::fs::remove_file(&self.holdfile);
         }
     }
 
@@ -2744,6 +2955,139 @@ esac
         let stderr_at = s.find("event: stderr").unwrap();
         let done_at = s.find("event: done").unwrap();
         assert!(stderr_at < done_at, "{s}");
+    }
+
+    /// The log stream replays the stack's recent failed jobs as
+    /// `event: action` frames when it opens — before any container output,
+    /// carrying the job's own JSON (what compose printed when it failed).
+    /// Successful jobs are never replayed.
+    #[tokio::test]
+    async fn logs_endpoint_replays_recent_failed_jobs() {
+        let h = Harness::new();
+        // A successful action first: it must not be replayed.
+        run_action_ok(&h, "stop").await;
+
+        // Now a failing one.
+        h.mark_action_fails();
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (job_status, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(job_status, "failed");
+        let output = final_job["output"].as_str().unwrap().to_string();
+        assert!(
+            output.contains("error while applying fake changes"),
+            "{output}"
+        );
+
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/logs",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let s = String::from_utf8(body).unwrap();
+        // Exactly one replayed failure — the successful `stop` is skipped.
+        assert_eq!(s.matches("event: action").count(), 1, "{s}");
+        // The frame carries the failed job's JSON...
+        let frame = s
+            .split("event: action\ndata: ")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        let v: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(v["id"], id);
+        assert_eq!(v["action"], "start");
+        assert_eq!(v["status"], "failed");
+        assert!(
+            v["output"]
+                .as_str()
+                .unwrap()
+                .contains("error while applying fake changes"),
+            "{v}"
+        );
+        // ...and the replay leads: the failure frame arrives before any
+        // container output, so the pane shows what broke before the tail.
+        let action_at = s.find("event: action").unwrap();
+        let log_at = s.find("data: fake log line").unwrap();
+        assert!(action_at < log_at, "{s}");
+    }
+
+    /// A failure that happens while the log stream is open is pushed
+    /// live: the stream merges the stack's failure broadcast with the
+    /// container output, so an `event: action` frame arrives ahead of the
+    /// stream's end — no reopening needed. (The stream opened before the
+    /// failure existed, so the replay alone could not have produced it.)
+    #[tokio::test]
+    async fn logs_endpoint_pushes_action_failures_live() {
+        let h = Harness::new();
+        // The fake holds `logs` open, so the stream is still being read
+        // when the action fails.
+        h.hold_logs();
+        h.mark_action_fails();
+
+        // Opening the stream subscribes it to the failure broadcast (the
+        // handler runs before `oneshot` returns); the body is drained
+        // after the job fails.
+        let res = h
+            .router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/stacks/faketest/logs",
+                "",
+                &[],
+            ))
+            .await
+            .expect("router call");
+        let body = res.into_body();
+
+        // Fail an action while the stream is open.
+        let (status, _, post) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&post).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (job_status, _) = wait_for_job(&h, id).await;
+        assert_eq!(job_status, "failed");
+
+        // Let the fake's `logs` finish, then drain the stream to its end.
+        h.release_logs();
+        let collected = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            body.collect(),
+        )
+        .await
+        .expect("stream stalled before ending")
+        .expect("body collect failed");
+        let s = String::from_utf8(collected.to_bytes().to_vec()).unwrap();
+        // The pushed failure arrived...
+        assert_eq!(s.matches("event: action").count(), 1, "{s}");
+        assert!(s.contains("error while applying fake changes"), "{s}");
+        // ...before the container output and the stream's end.
+        let action_at = s.find("event: action").unwrap();
+        let log_at = s.find("data: fake log line").unwrap();
+        let done_at = s.find("event: done").unwrap();
+        assert!(action_at < log_at && log_at < done_at, "{s}");
     }
 
     #[tokio::test]
