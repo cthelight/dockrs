@@ -1698,12 +1698,13 @@ function startTermSession(shell) {
         return;
       }
       if (frame.type === "exit") {
-        termExited = true;
-        if (term) term.options.disableStdin = true;
-        setTermStatus(
-          frame.code === 0 ? "shell exited (0)" : `shell exited (code ${frame.code})`,
-          frame.code === 0 ? "ok" : "err"
-        );
+        // A shell that has exited has nothing left to say: close the
+        // dialog at once — a live-looking terminal invites typing into a
+        // dead connection — and let a toast carry the exit code.
+        closeTerm();
+        const code = Number(frame.code) || 0;
+        if (code === 0) toast("Terminal — shell exited (0)", "ok");
+        else toast(`Terminal — shell exited (code ${code})`, "error");
       } else if (frame.type === "error") {
         setTermStatus(frame.message || "terminal error", "err");
       }
