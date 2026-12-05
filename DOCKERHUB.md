@@ -126,9 +126,9 @@ statically linked executables plus the empty `/stacks` mount point.
 Live data never touches compose: status and usage come straight from the
 Docker Engine API over the mounted socket — one container list per tick,
 plus one-shot stats for the running containers. `docker compose` is invoked
-only to map containers to stacks (`config --services`, cached until the
+only to map containers to stacks (`config --format json`, cached until the
 compose files change) and to run real actions (start/stop/restart/update/
-down, log streaming). When no client has hit the API for a few seconds the
+build/down, log streaming). When no client has hit the API for a few seconds the
 collector backs off — status sampling slows to every 10 s and usage
 sampling stops — so an unattended dockrs stays nearly silent; the first
 request brings full-rate sampling back within a tick.

@@ -1,15 +1,14 @@
 # dockrs
 
 A small Rust web app for managing a set of docker compose stacks from a
-browser: **start, stop, restart, update, down, live logs, live CPU/memory
-charts, and a built-in file editor** for the stack directories. No auth, no
-build step — the UI is plain HTML/CSS/JS embedded in the binary.
+browser: **start, stop, restart, update, build, down, live logs, live
+CPU/memory charts, and a built-in file editor** for the stack directories.
+No auth, no build step — the UI is plain HTML/CSS/JS embedded in the binary.
 
 The server drives `docker compose` (falls back to a standalone
 `docker-compose` binary) for stack mapping and actions, and reads live
 state and usage straight from the Docker Engine API — full compose
 semantics without a compose process per poll.
-Note: `build:` services have no dedicated build flow in v1 (see roadmap).
 If no compose is found at startup the UI still loads (with actions disabled)
 and dockrs keeps re-checking in the background, so installing Docker later
 doesn't require a restart.
@@ -127,6 +126,11 @@ entirely; the first request resumes full-rate sampling within a tick.
   each in-flight action with a spinner, elapsed time, and its latest
   compose output lines (expandable for recent history), so a big pull or
   build is visible instead of a silent spinner
+- Stacks with `build:` sections are **buildable**: their service rows
+  carry a small hammer marker, the detail page offers a **Build** action
+  (`docker compose build`), and the finished job's output — the build log
+  — rides along in the result toast with a **copy** button, on success as
+  well as failure
 - The editor has **line numbers**, current-line highlighting, Tab-indent,
   and Ctrl/Cmd+S save
 - Loading, empty, and error states are all covered (skeleton cards, an
@@ -141,15 +145,18 @@ entirely; the first request resumes full-rate sampling within a tick.
 | Stop    | `docker compose stop`                               |
 | Restart | `docker compose restart` (falls back to `up -d`)    |
 | Update  | `docker compose pull`, then `up -d --build --remove-orphans` |
+| Build   | `docker compose build` (detail page, buildable stacks only) |
 | Down    | `docker compose down --remove-orphans` (volumes kept; UI confirms first) |
 
 Actions run as background jobs: `POST` returns `202 Accepted` with a job
 object, and the UI polls `GET /api/jobs/{id}` until it finishes (compose
 commands can take minutes). Job status is one of `queued`, `running`, `ok`,
-`failed`; the finished job carries the command output. While a job runs,
-`GET /api/stacks/{name}/jobs` lists the in-flight jobs with their recent
-output lines (a capped ring) — the detail page polls it to show a long
-action's progress live.
+`failed`; the finished job carries the command output, which the UI
+attaches to the result toast — with a copy button — so a build log is easy
+to read and copy while debugging, on success as well as failure. While a
+job runs, `GET /api/stacks/{name}/jobs` lists the in-flight jobs with their
+recent output lines (a capped ring) — the detail page polls it to show a
+long action's progress live.
 
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
 per-service filtering and an initial tail. Compose's own diagnostics (the
@@ -193,7 +200,7 @@ GET  /api/stacks
 POST /api/stacks                              (create; body {name}; 201, or 400
                                               on an invalid name, 409 on a
                                               collision — seeds compose.yaml)
-POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
+POST /api/stacks/{name}/{start|stop|restart|update|build|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/jobs                         (in-flight jobs — each
                                                      with its recent output
@@ -232,10 +239,10 @@ it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
 
 ## Roadmap
 
-- [ ] First-class `build:` support — v1 skips dedicated build handling:
-      images are only (re)built as a side effect of **Update**
-      (`up -d --build`). Add an explicit build step and build progress in
-      the UI.
+- [x] First-class `build:` support — an explicit **Build** action for
+      buildable stacks (`docker compose build`), a hammer marker on
+      buildable services, live build progress, and copyable build output
+      in the result toast on success and failure
 - [x] Deployment as a `FROM scratch` Docker image bundling the static
       `docker compose` binary (shipped — see `Dockerfile` and `DOCKERHUB.md`)
 - [ ] Per-service actions (start/stop/restart a single service)
