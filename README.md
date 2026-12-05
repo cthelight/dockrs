@@ -168,6 +168,11 @@ the stack's directory:
 - saves use **optimistic locking**: the editor sends the file's mtime with
   the save, and the server rejects (409) a save whose mtime no longer
   matches — so an edit made elsewhere on disk is never silently clobbered
+- entries can be **created, renamed, and deleted** from the files pane:
+  new names create missing parent directories (a trailing `/` creates a
+  directory), renaming a directory moves it with its contents, and
+  directories are only deleted when empty — recursive deletion is never
+  offered
 - paths are sandboxed to the stack directory: `..`, absolute paths, and
   symlinks escaping the directory are rejected
 - files are capped at 1 MiB for editing (request bodies at 4 MiB); recursive
@@ -189,6 +194,15 @@ GET  /api/stacks/{name}/stats                       (cached usage: latest rows
                                                      ?since=<ms> for just the
                                                      samples after that point)
 GET  /api/stacks/{name}/files                        (list, flags binary)
+POST /api/stacks/{name}/files                        (create; body {name}; 201 —
+                                                      a trailing `/` creates a
+                                                      directory, 409 on a
+                                                      collision)
+PATCH /api/stacks/{name}/files                       (rename/move; body {from, to};
+                                                      target parents are created,
+                                                      409 on an existing target)
+DELETE /api/stacks/{name}/files?path=<rel>           (delete a file or an empty
+                                                      directory; 409 otherwise)
 GET  /api/stacks/{name}/file?path=<rel>              (read; includes mtime_ms)
 PUT  /api/stacks/{name}/file                    (save; body {path, content, mtime_ms?};
                                                  409 code=mtime_conflict if stale)
@@ -215,4 +229,4 @@ it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
 - [ ] Per-service actions (start/stop/restart a single service)
 - [ ] Container exec / terminal
 - [ ] Scale controls (`docker compose up -d --scale svc=N`)
-- [ ] File manager operations: create, rename, delete files in a stack dir
+- [x] File manager operations: create, rename, delete files in a stack dir
