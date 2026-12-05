@@ -1742,6 +1742,8 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   align-items: center;
   gap: 8px;
   padding: 6px 9px;
+  /* Tree indentation: each --depth level shifts the row one step. */
+  padding-left: calc(9px + var(--depth, 0) * 14px);
   border-radius: 7px;
   border: 1px solid transparent;
   background: none;
@@ -1777,16 +1779,23 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .file-item.active .ficon { color: inherit; }
 
+/* Directory rows: the chevron rotates when the directory is open; the
+   folder icon keeps the faint color .ficon already gives it. */
+.fchev {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--text-faint);
+  transition: transform 0.12s ease;
+}
+
+.file-dir[aria-expanded="true"] .fchev { transform: rotate(90deg); }
+
 .file-path {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-.fdir { color: var(--text-faint); }
-
-.file-item.active .fdir { color: inherit; opacity: 0.65; }
 
 .file-size { color: var(--text-faint); font-size: 10.5px; flex-shrink: 0; }
 

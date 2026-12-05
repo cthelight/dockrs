@@ -244,6 +244,8 @@ function leaveDetail() {
 function resetEditor() {
   currentFile = null;
   fileLoadSeq++;
+  collapsedDirs.clear();
+  fileListData = null;
   setEditing(false);
   setDirty(false);
   $("files-rename").disabled = true;
@@ -2782,6 +2784,16 @@ function fileIconHtml(name, isText) {
   return `<span class="${cls}" aria-hidden="true">${svg}</span>`;
 }
 
+/* Directories the user collapsed, by path. Kept across re-renders so a
+   refresh doesn't pop everything back open; cleared on pane reset. */
+const collapsedDirs = new Set();
+let fileListData = null; // last fetched entries (tree re-renders reuse it)
+
+const DIR_CHEVRON_SVG =
+  '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+const DIR_FOLDER_SVG =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+
 async function loadFileList() {
   const stack = filesStack;
   const listEl = $("files-list");
@@ -2790,39 +2802,110 @@ async function loadFileList() {
   if (stack !== filesStack) return; // navigated to another stack mid-request
   const d = r.data || {};
   if (!r.data || !d.ok || !Array.isArray(d.files)) {
+    fileListData = null;
     listEl.innerHTML = "";
     showNotice(d.error || `could not list files (HTTP ${r.status})`);
     return;
   }
+  fileListData = d.files;
   if (!d.files.length) {
     listEl.innerHTML = "";
     showNotice("This stack directory is empty.");
     return;
   }
-  listEl.innerHTML = "";
-  for (const f of d.files) {
-    const base = f.path.split("/").pop();
-    const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/") + 1) : "";
-    const item = document.createElement("button");
-    item.className = "file-item" + (f.is_text ? "" : " binary");
-    item.dataset.path = f.path;
-    item.title = f.is_text ? f.path : `${f.path} — does not look like a text file`;
-    item.innerHTML =
-      fileIconHtml(base, f.is_text) +
-      `<span class="file-path">${dir ? `<span class="fdir">${esc(dir)}</span>` : ""}${esc(base)}</span>` +
-      `<span class="file-size">${f.is_text ? fmtSize(f.size) : "binary"}</span>`;
-    item.addEventListener("click", () => selectFile(f.path));
-    listEl.appendChild(item);
-  }
+  renderFileTree();
   markActiveFile();
   // Only pick a default selection when nothing is open (fresh open); after
   // e.g. a save the list is refreshed but the current file stays selected.
   if (currentFile && d.files.some((f) => f.path === currentFile.path)) return;
   // Default selection: the stack's compose file, else the first text file.
-  const compose = d.files.find((f) => COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase()));
+  const compose = d.files.find(
+    (f) => !f.is_dir && COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase())
+  );
   const target = compose || d.files.find((f) => f.is_text);
   if (target) await selectFile(target.path);
   else showNotice("No text files in this stack directory.");
+}
+
+/* The flat entry list becomes a tree: directories first, then files, each
+   alphabetical, nested by path. The server lists every directory ahead of
+   its contents, so a parent lookup never misses (root is the fallback). */
+function buildFileTree(files) {
+  const root = { children: [] };
+  const byPath = new Map([["", root]]);
+  const sorted = files.slice().sort((a, b) =>
+    a.is_dir === b.is_dir ? a.path.localeCompare(b.path) : a.is_dir ? -1 : 1
+  );
+  for (const f of sorted) {
+    const cut = f.path.lastIndexOf("/");
+    const parent = byPath.get(cut === -1 ? "" : f.path.slice(0, cut)) || root;
+    const node = {
+      name: cut === -1 ? f.path : f.path.slice(cut + 1),
+      path: f.path,
+      isDir: f.is_dir,
+      isText: f.is_text,
+      size: f.size,
+      children: [],
+    };
+    parent.children.push(node);
+    if (f.is_dir) byPath.set(f.path, node);
+  }
+  return root;
+}
+
+function renderFileTree() {
+  if (!fileListData) return;
+  const listEl = $("files-list");
+  listEl.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  const append = (nodes, depth) => {
+    for (const n of nodes) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "file-item";
+      btn.style.setProperty("--depth", depth);
+      if (n.isDir) {
+        const collapsed = collapsedDirs.has(n.path);
+        btn.classList.add("file-dir");
+        btn.dataset.dirPath = n.path;
+        btn.setAttribute("aria-expanded", String(!collapsed));
+        btn.title = n.path;
+        btn.innerHTML =
+          `<span class="fchev" aria-hidden="true">${DIR_CHEVRON_SVG}</span>` +
+          `<span class="ficon" aria-hidden="true">${DIR_FOLDER_SVG}</span>` +
+          `<span class="file-path">${esc(n.name)}</span>`;
+        btn.addEventListener("click", () => toggleDir(n.path));
+        frag.appendChild(btn);
+        if (!collapsed) append(n.children, depth + 1);
+      } else {
+        btn.classList.toggle("binary", !n.isText);
+        btn.dataset.path = n.path;
+        btn.title = n.isText ? n.path : `${n.path} — does not look like a text file`;
+        btn.innerHTML =
+          fileIconHtml(n.name, n.isText) +
+          `<span class="file-path">${esc(n.name)}</span>` +
+          `<span class="file-size">${n.isText ? fmtSize(n.size) : "binary"}</span>`;
+        btn.addEventListener("click", () => selectFile(n.path));
+        frag.appendChild(btn);
+      }
+    }
+  };
+  append(buildFileTree(fileListData).children, 0);
+  listEl.appendChild(frag);
+}
+
+function toggleDir(path) {
+  // Keep focus on the row when the toggle came from the keyboard.
+  const refocus =
+    document.activeElement && document.activeElement.dataset.dirPath === path;
+  if (collapsedDirs.has(path)) collapsedDirs.delete(path);
+  else collapsedDirs.add(path);
+  renderFileTree();
+  markActiveFile();
+  if (refocus) {
+    const el = $("files-list").querySelector(`[data-dir-path="${CSS.escape(path)}"]`);
+    if (el) el.focus();
+  }
 }
 
 function markActiveFile() {
