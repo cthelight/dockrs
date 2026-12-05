@@ -112,8 +112,8 @@ entirely; the first request resumes full-rate sampling within a tick.
   chip opens a shell in that container: the dialog first probes the
   container and suggests the shells that actually exist in it (a manual
   path is always accepted), then runs [xterm.js](https://xtermjs.org/)
-  themed to match the page, with the exit code reported when the shell
-  ends
+  themed to match the page; when the shell exits the dialog closes and a
+  toast reports the exit code
 - **Usage charts** — the logs pane carries a **Usage** tab: per-container
   **CPU and memory charts** over a sliding 2-minute window. The server
   samples the Docker Engine API in the background (every 2s) and keeps the
@@ -186,9 +186,10 @@ service's running container over the Docker Engine API and bridges the
 shell's TTY to the browser over a WebSocket. Opening the dialog first asks
 which shell to run — the server probes the container (`command -v` over a
 candidate list) and offers the shells that **actually exist in it** as
-suggestions, while the field always accepts a manual path. The exit code
-lands in the dialog's footer when the shell ends; the scrollback stays
-readable afterwards.
+suggestions, while the field always accepts a manual path. When the shell
+exits the dialog closes straight away and a toast reports the exit code —
+a terminal that lingers after its shell is gone only invites typing into
+a dead connection.
 
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
 per-service filtering and an initial tail. Compose's own diagnostics (the
