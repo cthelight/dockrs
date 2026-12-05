@@ -102,7 +102,8 @@ entirely; the first request resumes full-rate sampling within a tick.
   containers; the **+** button (or `n`) creates a new stack from the UI
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
-  side holds the action buttons, a service strip, **live logs / usage
+  side holds the action buttons, a service strip whose chips carry
+  per-service **start / stop / restart** controls, **live logs / usage
   charts**, and the **file browser/editor** as inline panes. The
   logs/files split is draggable (double-click the handle to reset it).
   `Esc` (or the "all stacks" link) goes back to the overview
@@ -158,6 +159,20 @@ job runs, `GET /api/stacks/{name}/jobs` lists the in-flight jobs with their
 recent output lines (a capped ring) — the detail page polls it to show a
 long action's progress live.
 
+Every service also has its own **start / stop / restart** controls on the
+detail page (small icons on its chip):
+
+| Service action | Command                                        |
+|----------------|------------------------------------------------|
+| Start          | `docker compose up -d --no-deps <svc>`         |
+| Stop           | `docker compose stop <svc>`                    |
+| Restart        | `docker compose restart <svc>` (falls back to `up -d --no-deps <svc>` when the service has no containers) |
+
+`--no-deps` keeps the scope tight: dependencies and the rest of the stack
+are never touched — a stopped dependency stays stopped. Like the
+stack-level actions, these run as jobs and their failures land in the same
+progress / failure strips.
+
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
 per-service filtering and an initial tail. Compose's own diagnostics (the
 warnings and fatal errors it writes to stderr) stream through as `stderr`
@@ -201,6 +216,11 @@ POST /api/stacks                              (create; body {name}; 201, or 400
                                               on an invalid name, 409 on a
                                               collision — seeds compose.yaml)
 POST /api/stacks/{name}/{start|stop|restart|update|build|down}   (202 + job)
+POST /api/stacks/{name}/services/{service}/{start|stop|restart}
+                                               (202 + job; one service —
+                                               400 on an unknown action or
+                                               an invalid service name,
+                                               404 on an unknown service)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/jobs                         (in-flight jobs — each
                                                      with its recent output
@@ -245,7 +265,7 @@ it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
       in the result toast on success and failure
 - [x] Deployment as a `FROM scratch` Docker image bundling the static
       `docker compose` binary (shipped — see `Dockerfile` and `DOCKERHUB.md`)
-- [ ] Per-service actions (start/stop/restart a single service)
+- [x] Per-service actions (start/stop/restart a single service)
 - [ ] Container exec / terminal
 - [ ] Scale controls (`docker compose up -d --scale svc=N`)
 - [x] File manager operations: create, rename, delete files in a stack dir
