@@ -49,12 +49,20 @@ let logPendingNew = 0;  // lines received while not following
 // idle | waiting | streaming | ended — see startLogStream / renderDetail.
 // "waiting" means the hash names a stack that isn't in the poll data yet;
 // the stream starts once it appears (and never spins against a 404).
+// "ended" means the server-side `logs -f` exited (the stack was downs or
+// stopped); renderDetail resumes the stream once the stack is running
+// containers again — e.g. after down → start.
 let logsPhase = "idle";
 // Manual reconnect backoff for when the EventSource reaches CLOSED — a
 // terminal failure the browser will not retry on its own (see startLogStream).
 // logRetryTimer is null while no retry is pending.
 let logRetryTimer = null;
 let logRetryDelay = 1000;
+// When the stream last ended (epoch ms, 0 = never). The ended → resume path
+// waits this long after the end before respawning, so a `logs -f` that keeps
+// dying while containers are up can't respawn on every poll tick.
+let logEndedAt = 0;
+const LOG_END_RESUME_MS = 3000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -592,6 +600,14 @@ function renderDetail() {
     syncLogsServiceOptions(s);
     // The stream may have been waiting for this stack to show up in polls.
     if (logsPhase === "waiting") startLogStream();
+    // Or it ended when the stack went down: resume once containers are
+    // running again (gated, so a dying `logs -f` can't respawn every tick).
+    else if (
+      logsPhase === "ended" &&
+      s.running > 0 &&
+      Date.now() - logEndedAt >= LOG_END_RESUME_MS
+    )
+      startLogStream();
     // Same for usage polling stopped while the stack was unknown.
     if (detailTab === "usage" && !usageTimer) startUsagePolling();
     if (filesPending) {
@@ -785,11 +801,13 @@ function startLogStream() {
   };
   es.onmessage = (e) => appendLog(e.data);
   es.addEventListener("done", () => {
+    if (logsEs !== es) return; // superseded stream; ignore its late events
     // The server-side `logs -f` exited (e.g. stopped project). Close
     // explicitly, or EventSource would reconnect and respawn it forever.
     es.close();
-    if (logsEs === es) logsEs = null;
+    logsEs = null;
     logsPhase = "ended";
+    logEndedAt = Date.now();
     setLive(false);
     $("logs-status").textContent = "stream ended";
   });
