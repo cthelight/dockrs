@@ -17,15 +17,23 @@
     document.documentElement.dataset.theme = t;
   })();
 </script>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%234f8cff'/%3E%3Cpath d='M28 62h44M34 46h32' stroke='white' stroke-width='9' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234a4a50'/%3E%3Cstop offset='1' stop-color='%232b2b31'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='24' height='24' rx='5.3' fill='url(%23g)'/%3E%3Cg fill='%23fff'%3E%3Crect x='4' y='2.7' width='16' height='5' rx='1.5'/%3E%3Crect x='4' y='9.5' width='16' height='5' rx='1.5'/%3E%3Crect x='4' y='16.3' width='16' height='5' rx='1.5'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header>
   <div class="brand">
     <div class="logo" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round">
-        <path d="M3 16h18M5 11.5h14M8 7h8"/>
+      <!-- The brand mark: a stack of three containers (the services of a compose
+           stack) in white on the neutral gray tile — the same glyph and tile as
+           the favicon. Wide, rounded, evenly spaced slabs read as containers at
+           any size and match the gray-leaning theme. -->
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <g fill="white">
+          <rect x="4" y="2.7" width="16" height="5" rx="1.5"/>
+          <rect x="4" y="9.5" width="16" height="5" rx="1.5"/>
+          <rect x="4" y="16.3" width="16" height="5" rx="1.5"/>
+        </g>
       </svg>
     </div>
     <div>
