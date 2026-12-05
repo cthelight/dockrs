@@ -7,14 +7,19 @@ const POLL_MS = 2000;
 // Health (compose presence + version) changes about as often as a Docker
 // install does — it gets its own slow timer, not every stack poll.
 const HEALTH_POLL_MS = 30000;
-const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update: "Update", down: "Down", logs: "Logs", files: "Files" };
+const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update: "Update", build: "Build", down: "Down", logs: "Logs", files: "Files" };
 const ACTION_TITLES = {
   start: "up -d (create + start)",
   stop: "stop containers",
   restart: "restart containers (starts the stack if it is stopped)",
   update: "pull, then up -d --build (recreate changed)",
+  build: "build the stack's images (docker compose build)",
   down: "stop & remove containers (volumes kept) — asks to confirm",
 };
+
+/* The hammer, shared by the Build action button and the small marker on
+   buildable service rows (same icon, two sizes). */
+const HAMMER_PATHS = '<path d="m15 12-8.373 8.373a1 1 0 1 1-3-3L12 9"/><path d="m18 15 4-4"/><path d="m21.5 11.5-1.914-1.914A2 2 0 0 1 19 8.172V7l-2.26-2.26a6 6 0 0 0-4.202-1.756L9 2.96l.92.82A6.18 6.18 0 0 1 12 8.4V10l2 2h1.172a2 2 0 0 1 1.414.586L18.5 14.5"/>';
 
 /* Small inline icons for the action buttons (stroke = currentColor). */
 const ACT_ICONS = {
@@ -22,10 +27,14 @@ const ACT_ICONS = {
   stop: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   restart: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>',
   update: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>',
+  build: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${HAMMER_PATHS}</svg>`,
   down: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></svg>',
   logs: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
   files: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
 };
+
+/* The buildable marker for service rows — same hammer, smaller and faint. */
+const SVC_BUILD_SVG = `<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${HAMMER_PATHS}</svg>`;
 
 const SUN_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
 const MOON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
@@ -539,6 +548,9 @@ function serviceInner(sv) {
     title: esc(states.join(", ")),
     html:
       `<span class="svc-name${sv.defined ? "" : " dim"}" title="${esc(sv.name)}">${esc(sv.name)}</span>` +
+      (sv.builds
+        ? `<span class="svc-build" title="builds from a Dockerfile (docker compose build)">${SVC_BUILD_SVG}</span>`
+        : "") +
       mid,
   };
 }
@@ -619,7 +631,7 @@ function renderSidebar() {
   list.innerHTML = html;
 }
 
-const DETAIL_ACTIONS = ["start", "stop", "restart", "update", "down"];
+const DETAIL_ACTIONS = ["start", "stop", "restart", "update", "build", "down"];
 let actionsSig = null; // last markup of the detail action buttons
 
 function renderDetail() {
@@ -643,8 +655,13 @@ function renderDetail() {
     // Rewritten only when the buttons' markup changes (state, busy
     // spinner). Clicks are delegated on the container and the handler
     // reads route.stack, so the buttons never need rebuilding to follow
-    // the current stack.
-    const actionsHtml = DETAIL_ACTIONS.map((a) => actionBtn(s, a)).join("");
+    // the current stack. Build only makes sense on a stack that actually
+    // defines a `build:` section — an image-only stack's Build would be a
+    // compose no-op, so the button is left off entirely.
+    const actionsHtml = DETAIL_ACTIONS
+      .filter((a) => a !== "build" || s.buildable)
+      .map((a) => actionBtn(s, a))
+      .join("");
     if (actionsSig !== actionsHtml) {
       actionsSig = actionsHtml;
       actions.innerHTML = actionsHtml;
@@ -720,7 +737,9 @@ function renderDetail() {
     }
     const job = await waitForJob(d.id);
     if (job.status === "ok") {
-      toast(`${label} “${name}” — ok`, "ok");
+      // Successes carry the job output too: a build log is just as useful
+      // to read (and copy) after a clean build as after a broken one.
+      toast(`${label} “${name}” — ok`, "ok", job.output || "");
     } else {
       toast(`${label} “${name}” failed`, "error", job.output || "action failed");
     }
@@ -752,14 +771,60 @@ async function waitForJob(id) {
   }
 }
 
+/* Copy button for compose output inside a <summary> (toasts, the failure
+   strip) — build logs are meant to be copied out for debugging. The label
+   swap is the feedback (a toast would compete with the output being
+   read), and preventDefault keeps the click from toggling the details.
+   Browsers without the async clipboard API (plain-http origins other than
+   localhost) report the failure through the same label swap. */
+function outputCopyButton(text) {
+  const btn = document.createElement("button");
+  btn.className = "copy-btn";
+  btn.type = "button";
+  btn.textContent = "copy";
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    const swap = (label) => {
+      btn.textContent = label;
+      setTimeout(() => { btn.textContent = "copy"; }, 1500);
+    };
+    if (!navigator.clipboard) return swap("copy failed");
+    navigator.clipboard
+      .writeText(text)
+      .then(() => swap("copied"), () => swap("copy failed"));
+  });
+  return btn;
+}
+
+/* Toasts carry optional compose output (a build log, an error's stderr) in
+   an expandable <details> with a copy button. Built with DOM nodes rather
+   than innerHTML: the output is arbitrary text that must never be parsed
+   as markup, and the copy button needs a real element anyway. */
 function toast(title, kind, details) {
   const box = $("toasts");
-  const dur = kind === "error" ? 14000 : 5000;
+  // A toast with output is meant to be read (and maybe copied), so it
+  // stays longer; a bare ok-flash keeps the quick 5 s.
+  const dur = kind === "error" ? 14000 : details ? 12000 : 5000;
   const t = document.createElement("div");
   t.className = `toast ${kind}`;
-  const d = details ? `<details><summary>output</summary><pre>${esc(details)}</pre></details>` : "";
+  const head = document.createElement("div");
+  head.className = "toast-title";
+  head.textContent = title;
+  t.appendChild(head);
+  if (details) {
+    const det = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.append("output", outputCopyButton(details));
+    const pre = document.createElement("pre");
+    pre.textContent = details;
+    det.append(sum, pre);
+    t.appendChild(det);
+  }
   // The bar mirrors the dismiss timer (and pauses with it on hover).
-  t.innerHTML = `<div class="toast-title">${esc(title)}</div>${d}<div class="toast-bar" style="animation-duration:${dur}ms"></div>`;
+  const bar = document.createElement("div");
+  bar.className = "toast-bar";
+  bar.style.animationDuration = `${dur}ms`;
+  t.appendChild(bar);
   let closed = false;
   let remain = dur;
   let enterTs = 0;
@@ -1263,6 +1328,9 @@ function renderActionFailures() {
     when.className = "log-failure-when";
     when.textContent = ago(new Date(f.finished_ms || f.created_ms || Date.now()));
     sum.append(badge, title, when);
+    // With output to read, a copy button rides along — the whole point of
+    // the strip is debugging, and the output is arbitrary compose text.
+    if (f.output) sum.append(outputCopyButton(f.output));
     const pre = document.createElement("pre");
     pre.textContent = f.output || "no output captured";
     det.append(sum, pre);

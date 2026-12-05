@@ -519,6 +519,15 @@ a.stack-name:hover { color: var(--accent); }
 
 .svc-name.dim { color: var(--text-faint); font-style: italic; }
 
+/* Buildable-service marker: a faint hammer on services that carry a
+   `build:` section. An annotation, not a state — it stays quiet so the
+   status word keeps the eye. */
+.svc-build {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+
 /* Single-state services get a readable status word; multi-state (mixed)
    ones fall back to per-container dots. */
 .svc-state {
@@ -1747,6 +1756,28 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 .tk-anchor { color: var(--tk-const); }
 .tk-interp { color: var(--tk-interp); }
 .tk-punct { color: var(--tk-punct); }
+
+/* ---------- shared: output copy button ---------- */
+
+/* The small "copy" pill inside a <details> summary (toasts, the failure
+   strip). Deliberately quiet — it sits inside a clickable summary, so it
+   must not outshine the summary itself; the label swap ("copied" /
+   "copy failed") is the feedback. */
+.copy-btn {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-faint);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.12s, border-color 0.12s;
+}
+
+.copy-btn:hover { color: var(--text); border-color: var(--text-faint); }
 
 /* ---------- toasts ---------- */
 
