@@ -148,6 +148,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stacks/{name}/file", get(get_file).put(put_file))
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
         .route("/api/stacks/{name}/stats", get(stack_stats_live))
+        // Static segment: takes precedence over `{action}` (matchit ranks
+        // static above dynamic), so this never shadows an action POST —
+        // and `jobs` was never a valid action name anyway.
+        .route("/api/stacks/{name}/jobs", get(stack_jobs))
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
         // Cap request bodies: the editor accepts 1 MiB of content, and JSON
@@ -582,6 +586,19 @@ const REPLAY_MAX_JOBS: usize = 5;
 /// anyway).
 const FAILURE_CHANNEL_CAP: usize = 16;
 
+/// Recent output lines kept per *running* job, for the action-progress
+/// strip (`GET /api/stacks/{name}/jobs`): enough context to see what a
+/// long pull or build is doing, small enough that polling stays cheap.
+/// The ring exists only while the job runs — a finished job's full output
+/// is in its `output` field.
+const PROGRESS_LINES: usize = 40;
+
+/// Capacity of each job's progress channel. The drain task moves lines
+/// into the ring far faster than compose produces them, so the buffer
+/// only guards against a stalled drain; a full channel drops lines
+/// (best-effort — the job's final output still has everything).
+const PROGRESS_CHANNEL_CAP: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
@@ -606,6 +623,20 @@ pub struct Job {
     /// Milliseconds since the UNIX epoch.
     pub created_ms: u64,
     pub finished_ms: Option<u64>,
+}
+
+/// A job plus its live output ring — the payload of
+/// `GET /api/stacks/{name}/jobs`. The job's fields are flattened in, so a
+/// job looks exactly like it does in `GET /api/jobs/{id}`; the ring is
+/// purely additive (and only ever served for in-flight jobs, so that
+/// endpoint stays free of it).
+#[derive(Debug, Clone, Serialize)]
+struct JobWithProgress {
+    #[serde(flatten)]
+    job: Job,
+    /// Recent compose output lines, oldest first; empty until the command
+    /// produces any (a queued job, or the first moments of a run).
+    progress: Vec<String>,
 }
 
 fn now_ms() -> u64 {
@@ -716,6 +747,13 @@ pub struct AppState {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Background stack actions, polled via `GET /api/jobs/{id}`.
     jobs: Mutex<HashMap<u64, Job>>,
+    /// Live output rings for *in-flight* jobs (job id → recent compose
+    /// lines, oldest first): `insert_job` creates the ring, `finish_job`
+    /// removes it, and the job's drain task fills it via
+    /// [`AppState::push_progress`]. Served by
+    /// `GET /api/stacks/{name}/jobs` while the job runs. Lock order is
+    /// always `jobs` → `progress`.
+    progress: Mutex<HashMap<u64, VecDeque<String>>>,
     next_job_id: AtomicU64,
     /// Per-stack broadcast of failed-action jobs: the log stream
     /// subscribes when it opens (`stack_logs_live`) so a failure that
@@ -764,6 +802,7 @@ impl AppState {
             engine,
             locks: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
+            progress: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(0),
             failures: Mutex::new(HashMap::new()),
             defined_cache: Mutex::new(HashMap::new()),
@@ -857,6 +896,7 @@ impl AppState {
     }
 
     fn insert_job(&self, job: Job) {
+        let job_id = job.id;
         let mut jobs = self.jobs.lock().expect("jobs mutex poisoned");
         jobs.insert(job.id, job);
         // Bound memory: evict the oldest *finished* job past the cap. If none
@@ -871,7 +911,66 @@ impl AppState {
                 break;
             };
             jobs.remove(&oldest);
+            // Evicted jobs are finished, so their ring is already gone —
+            // but a finished job's ring can only exist if `finish_job` was
+            // skipped (it never is); removing it anyway keeps the maps in
+            // sync regardless.
+            self.progress
+                .lock()
+                .expect("progress mutex poisoned")
+                .remove(&oldest);
         }
+        // Ring for the live-progress endpoint (empty until the job runs;
+        // `finish_job` removes it again).
+        self.progress
+            .lock()
+            .expect("progress mutex poisoned")
+            .insert(job_id, VecDeque::new());
+    }
+
+    /// One live output line into a job's ring, capped at `PROGRESS_LINES`
+    /// (oldest dropped). A no-op once the job is finished: the drain task
+    /// can still hold the channel open for a moment after the command
+    /// exits — e.g. a timed-out action's detached pipe readers — and its
+    /// trailing lines must not reappear on the strip.
+    fn push_progress(&self, id: u64, line: String) {
+        let mut ring = self
+            .progress
+            .lock()
+            .expect("progress mutex poisoned");
+        if let Some(lines) = ring.get_mut(&id) {
+            lines.push_back(line);
+            while lines.len() > PROGRESS_LINES {
+                lines.pop_front();
+            }
+        }
+    }
+
+    /// The stack's in-flight jobs (queued or running), oldest first, each
+    /// paired with its live output ring — the payload of
+    /// `GET /api/stacks/{name}/jobs`. Finished jobs are absent: their full
+    /// output lives in the job's `output` field.
+    fn active_jobs(&self, stack: &str) -> Vec<JobWithProgress> {
+        let jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        let ring = self.progress.lock().expect("progress mutex poisoned");
+        let mut out: Vec<JobWithProgress> = jobs
+            .values()
+            .filter(|j| {
+                j.stack == stack
+                    && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+            })
+            .map(|j| JobWithProgress {
+                progress: ring
+                    .get(&j.id)
+                    .map(|r| r.iter().cloned().collect())
+                    .unwrap_or_default(),
+                job: j.clone(),
+            })
+            .collect();
+        drop(ring);
+        drop(jobs);
+        out.sort_by_key(|j| j.job.created_ms);
+        out
     }
 
     fn set_job_running(&self, id: u64) {
@@ -883,6 +982,14 @@ impl AppState {
 
     fn finish_job(&self, id: u64, ok: bool, output: String) {
         let mut jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        // The ring goes under the same lock hold (lock order:
+        // `jobs` → `progress`): once the job is terminal it must stop
+        // appearing on the progress endpoint, and late lines from a drain
+        // task that outlived the command must not resurrect it.
+        self.progress
+            .lock()
+            .expect("progress mutex poisoned")
+            .remove(&id);
         if let Some(job) = jobs.get_mut(&id) {
             job.status = if ok { JobStatus::Ok } else { JobStatus::Failed };
             job.output = output;
@@ -892,8 +999,8 @@ impl AppState {
             // terminal state after the broadcast went out, so no client
             // can see "failed" before the open streams got their push.
             // `send` never blocks and cannot re-enter the job map; this
-            // is the only place that takes `failures` while holding
-            // `jobs`, so the lock order is unambiguous.
+            // is the only place holding `jobs` while taking `progress`
+            // or `failures`, so the lock order is unambiguous.
             if !ok
                 && let Some(tx) = self
                     .failures
@@ -1304,13 +1411,34 @@ pub async fn stack_action(
     };
     state.insert_job(job.clone());
 
+    // Live progress: the action's compose output lines stream into a
+    // bounded channel; a drain task moves them into the job's ring, which
+    // `GET /api/stacks/{name}/jobs` serves while the job runs. Best-effort
+    // end to end — a full channel drops lines and a stalled drain is capped
+    // below — so progress can never slow or break the action itself.
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::channel::<String>(PROGRESS_CHANNEL_CAP);
+    let drain_state = Arc::clone(&state);
+    let drain = tokio::spawn(async move {
+        while let Some(line) = progress_rx.recv().await {
+            drain_state.push_progress(id, line);
+        }
+    });
+
     let lock = state.lock(&name);
     let jobs_state = Arc::clone(&state);
     tokio::spawn(async move {
         // Serialize per stack: a second action on the same stack waits.
         let _guard = lock.lock().await;
         jobs_state.set_job_running(id);
-        let result = action.run(&compose, &stack).await;
+        let result = action.run(&compose, &stack, Some(progress_tx)).await;
+        // Give the drain task a moment to move the command's last lines
+        // into the ring before the job goes terminal (finish_job drops the
+        // ring). Normally the channel closes the instant the command's pipe
+        // readers finish, so this resolves in microseconds; the cap only
+        // guards the pathological case of a timed-out action's detached
+        // readers still trickling lines.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
         // Refresh this stack's status before the job is marked finished:
         // the client refreshes the moment it sees a terminal job, and a
         // stale cache would make the action look like it did nothing. One
@@ -1323,6 +1451,21 @@ pub async fn stack_action(
     });
 
     (StatusCode::ACCEPTED, Json(job)).into_response()
+}
+
+/// GET /api/stacks/{name}/jobs — the stack's in-flight action jobs
+/// (`queued`/`running`), each with its recent compose output lines, oldest
+/// first. The UI polls this while a detail page is open so a long action
+/// (a big image pull) shows live progress instead of a silent spinner;
+/// finished jobs are absent — their full output is in `GET /api/jobs/{id}`.
+pub async fn stack_jobs(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    if state.find_stack(&name).is_none() {
+        return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
+    }
+    (StatusCode::OK, Json(state.active_jobs(&name))).into_response()
 }
 
 /// GET /api/jobs/{id} — poll the status of an action started via POST.
@@ -1819,20 +1962,23 @@ mod tests {
     /// and the failure makes it visible. `config` writes stderr noise —
     /// structured `time=…` log lines and a classic `WARN[…]` note —
     /// mimicking what real compose emits; dockrs must parse stdout only,
-    /// or the noise shows up as phantom services in the UI. Two more
-    /// markers flip behaviour for the failure-surfacing tests: `failfile`
+    /// or the noise shows up as phantom services in the UI. Three more
+    /// markers flip behaviour for the action-progress tests: `failfile`
     /// makes stack actions exit 1 (a failed job), `holdfile` holds
     /// `logs` open until removed (bounded, so a stuck assertion can never
     /// hang the suite) so an action can fail while the stream is being
-    /// read. The paths are baked into the script because edition 2024
-    /// makes `env::set_var` unsafe and the script runs in its own process
-    /// anyway.
+    /// read, and `slowfile` makes stack actions emit progress lines with
+    /// pauses between them, so the live-progress endpoint can be observed
+    /// mid-action. The paths are baked into the script because edition
+    /// 2024 makes `env::set_var` unsafe and the script runs in its own
+    /// process anyway.
     fn write_fake_compose(
         base: &Path,
         log_path: &Path,
         qfile: &Path,
         failfile: &Path,
         holdfile: &Path,
+        slowfile: &Path,
     ) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -1879,6 +2025,18 @@ case "${{1:-}}" in
       echo "fake-compose: error while applying fake changes" >&2
       exit 1
     fi
+    if [ -f '{slowfile}' ]; then
+      echo "Pulling fake layer 1"
+      sleep 0.15
+      echo "Pulling fake layer 2"
+      sleep 0.15
+      echo "Extracting fake layer"
+      # Pause before the closing line: a test polling the progress
+      # endpoint can observe the full mid-run ring deterministically
+      # (the job's finish drops the ring, so the very last line is by
+      # design not guaranteed to be seen live).
+      sleep 0.4
+    fi
     echo "ok" ;;
   logs)
     # Held open until the marker is removed (bounded wait), so the
@@ -1894,7 +2052,8 @@ esac
                 log = log_path.display(),
                 qfile = qfile.display(),
                 failfile = failfile.display(),
-                holdfile = holdfile.display()
+                holdfile = holdfile.display(),
+                slowfile = slowfile.display()
             ),
         )
         .unwrap();
@@ -2184,6 +2343,9 @@ esac
         failfile: PathBuf,
         /// Marker file that holds the fake's `logs` stream open.
         holdfile: PathBuf,
+        /// Marker file that makes the fake's stack actions emit progress
+        /// lines with pauses between them (live-progress tests).
+        slowfile: PathBuf,
         docker: FakeDocker,
         _tmp: TempDir,
     }
@@ -2201,7 +2363,15 @@ esac
             let qfile = tmp.path().join("has-containers");
             let failfile = tmp.path().join("fail-action");
             let holdfile = tmp.path().join("hold-logs");
-            let fake = write_fake_compose(tmp.path(), &log_path, &qfile, &failfile, &holdfile);
+            let slowfile = tmp.path().join("slow-action");
+            let fake = write_fake_compose(
+                tmp.path(),
+                &log_path,
+                &qfile,
+                &failfile,
+                &holdfile,
+                &slowfile,
+            );
             let docker = FakeDocker::start(tmp.path());
 
             let cmd = stacks::ComposeCmd::new(
@@ -2230,6 +2400,7 @@ esac
                 qfile,
                 failfile,
                 holdfile,
+                slowfile,
                 docker,
                 _tmp: tmp,
             }
@@ -2248,6 +2419,7 @@ esac
                 &h.qfile,
                 &h.failfile,
                 &h.holdfile,
+                &h.slowfile,
             );
             let cmd = stacks::ComposeCmd::new(
                 fake.to_str().unwrap(),
@@ -2301,6 +2473,14 @@ esac
         /// exit 1 with a diagnostic, as a broken compose file would.
         fn mark_action_fails(&self) {
             std::fs::write(&self.failfile, "1").unwrap();
+        }
+
+        /// Creates the marker file that makes the fake's stack actions emit
+        /// progress lines with pauses between them — a stand-in for a slow
+        /// pull or build, so the live-progress endpoint can be observed
+        /// mid-action.
+        fn mark_slow(&self) {
+            std::fs::write(&self.slowfile, "1").unwrap();
         }
 
         /// Holds the fake's `logs` stream open until [`Harness::release_logs`]
@@ -2546,6 +2726,103 @@ esac
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert!(v["output"].as_str().unwrap().contains("unknown action"));
+    }
+
+    /// While an action runs, `GET /api/stacks/{name}/jobs` lists it with
+    /// its compose output lines arriving in emission order (the fake's
+    /// slow path pauses between lines, like a real pull). Once it
+    /// finishes the endpoint no longer lists it, and the job's own
+    /// endpoint never carries a `progress` key.
+    #[tokio::test]
+    async fn stack_jobs_endpoint_shows_live_action_progress() {
+        let h = Harness::new();
+        h.mark_slow();
+
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+
+        // Poll the endpoint while the action runs. The fake emits three
+        // progress lines (brief pauses between them, like a real pull),
+        // then pauses before its closing line — so the full mid-run ring
+        // is observable before the job finishes and drops it. The ring
+        // only grows while the job runs, so each snapshot extends the
+        // previous one — merging them reconstructs every line seen, in
+        // order.
+        let mut merged: Vec<String> = Vec::new();
+        let mut saw_running = false;
+        for _ in 0..400 {
+            let (status, _, body) = h
+                .send(request(Method::GET, "/api/stacks/faketest/jobs", "", &[]))
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            let jobs: Vec<Value> = serde_json::from_slice(&body).unwrap();
+            match jobs.iter().find(|j| j["id"].as_u64() == Some(id)) {
+                Some(mine) => {
+                    saw_running |= mine["status"].as_str() == Some("running");
+                    for line in mine["progress"].as_array().unwrap() {
+                        let line = line.as_str().unwrap().to_string();
+                        if !merged.contains(&line) {
+                            merged.push(line);
+                        }
+                    }
+                    // All three mid-run lines seen; the fake now pauses,
+                    // so this is the whole ring. Stop here — the closing
+                    // line lands as the job finishes, and the ring is gone
+                    // by then by design (a finished job's full output is
+                    // in its `output` field, checked below).
+                    if merged.len() >= 3 {
+                        break;
+                    }
+                }
+                // The job finished before all three lines were seen — a
+                // regression (the fake pauses precisely to prevent it).
+                // Break so the assertion below reports what was seen.
+                None => break,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(saw_running, "never observed the job running");
+
+        // The lines arrived in emission order.
+        assert_eq!(
+            merged,
+            vec![
+                "Pulling fake layer 1",
+                "Pulling fake layer 2",
+                "Extracting fake layer",
+            ]
+        );
+
+        // The job finishes ok, and its own endpoint stays free of the ring.
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+        assert!(
+            final_job.get("progress").is_none(),
+            "the job endpoint must not carry a progress ring: {final_job}"
+        );
+
+        // With the job finished, the stack has no active jobs left.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/jobs", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let jobs: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert!(jobs.is_empty(), "expected no active jobs, got {jobs:?}");
+
+        // Unknown stacks are 404.
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks/nosuchstack/jobs", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// `docker compose restart` exits 0 doing nothing when the project has

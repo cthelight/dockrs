@@ -185,7 +185,7 @@ impl ComposeCmd {
         for (bin, prefix) in candidates {
             let mut probe = prefix.clone();
             probe.push("version".to_string());
-            if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5)).await
+            if let Ok(out) = run_cmd(bin, &probe, None, Duration::from_secs(5), None).await
                 && out.ok
             {
                 let version = out.stdout.lines().next().unwrap_or("").trim().to_string();
@@ -217,11 +217,15 @@ impl ComposeCmd {
         }
     }
 
+    /// `progress`, when given, receives the command's output lines as they
+    /// arrive (see [`ProgressSink`]) — used for stack actions, which the UI
+    /// shows live progress for. Probes and parsed calls pass `None`.
     async fn run(
         &self,
         stack: &Stack,
         args: &[String],
         timeout: Duration,
+        progress: Option<ProgressSink>,
     ) -> Result<CommandOutput> {
         let mut full = self.prefix.clone();
         full.push("--project-name".into());
@@ -231,7 +235,7 @@ impl ComposeCmd {
             full.push(f.clone());
         }
         full.extend(args.iter().cloned());
-        run_cmd(&self.bin, &full, Some(&stack.dir), timeout).await
+        run_cmd(&self.bin, &full, Some(&stack.dir), timeout, progress).await
     }
 }
 
@@ -259,18 +263,57 @@ pub struct CommandOutput {
 /// job map's memory without limit.
 const OUTPUT_CAP: usize = 64 * 1024;
 
+/// Live progress sink: receives each complete stdout/stderr line of a
+/// command as it arrives (ANSI-stripped and trimmed), so the API layer can
+/// show what a long-running action is doing while it runs. Delivery is
+/// best-effort — a full or closed channel skips the line — and the final
+/// [`CommandOutput`] still carries the complete tail.
+pub type ProgressSink = tokio::sync::mpsc::Sender<String>;
+
+/// Longest progress line kept. Compose's non-TTY output is line-based, so
+/// a "line" that never ends is pathological; capping the accumulation
+/// bounds the sink's memory without affecting real output.
+const PROGRESS_LINE_CAP: usize = 400;
+
+/// One complete line into the progress sink: ANSI-stripped, trimmed, and
+/// dropped when blank (compose pads progress lines and separates phases
+/// with empty lines — neither says anything). `try_send`: a full or closed
+/// channel skips the line rather than blocking the pipe drain, which would
+/// back the command up.
+fn send_progress_line(sink: &ProgressSink, bytes: &[u8]) {
+    let text = ansi::strip_ansi(&String::from_utf8_lossy(bytes));
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let text = if text.len() > PROGRESS_LINE_CAP {
+        let cut: String = text.chars().take(PROGRESS_LINE_CAP).collect();
+        format!("{cut}…")
+    } else {
+        text.to_string()
+    };
+    let _ = sink.try_send(text);
+}
+
 /// Drains a pipe, keeping only its last `cap` bytes: the buffer is allowed
 /// to grow to 2×cap before the front is drained back down to cap, so the
 /// front copy is amortized — one memmove per doubling instead of one per
 /// chunk. A cut escape or UTF-8 sequence at the boundary is cosmetic (the
 /// job output is display-only; parsing reads whole commands' output, which
 /// is far below the cap).
-async fn tail_read<R>(mut pipe: R, cap: usize) -> Vec<u8>
+///
+/// With a `sink`, complete lines are also forwarded to it as they arrive
+/// (see [`send_progress_line`]); a trailing partial line — the child exited
+/// without a final newline — is flushed at EOF.
+async fn tail_read<R>(mut pipe: R, cap: usize, mut sink: Option<ProgressSink>) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
+    // Bytes of the line being assembled for the sink; complete lines are
+    // cut out as they arrive, so this stays short for real output.
+    let mut line: Vec<u8> = Vec::new();
     loop {
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
@@ -279,8 +322,25 @@ where
                 if buf.len() >= 2 * cap {
                     buf.drain(..buf.len() - cap);
                 }
+                if let Some(sink) = sink.as_mut() {
+                    line.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = line.iter().position(|&b| b == b'\n') {
+                        let complete: Vec<u8> = line.drain(..=pos).collect();
+                        send_progress_line(sink, &complete);
+                    }
+                    // Pathological guard: a "line" with no newline for far
+                    // longer than any real progress line is emitted (truncated)
+                    // and the accumulation restarted.
+                    if line.len() > 16 * PROGRESS_LINE_CAP {
+                        send_progress_line(sink, &line);
+                        line.clear();
+                    }
+                }
             }
         }
+    }
+    if let Some(sink) = sink.as_mut() {
+        send_progress_line(sink, &line);
     }
     buf
 }
@@ -290,6 +350,7 @@ async fn run_cmd(
     args: &[String],
     cwd: Option<&Path>,
     timeout: Duration,
+    progress: Option<ProgressSink>,
 ) -> Result<CommandOutput> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
@@ -306,11 +367,16 @@ async fn run_cmd(
 
     // Both pipes are drained by tasks that keep only the last OUTPUT_CAP
     // bytes each (`wait_with_output` would buffer the whole output). The
-    // tasks also prevent the deadlock a full pipe buffer would cause.
+    // tasks also prevent the deadlock a full pipe buffer would cause. With
+    // a progress sink, each task also forwards its stream's lines as they
+    // arrive; on the timeout path the tasks are detached and keep the
+    // sink clones alive only until the killed child's pipes hit EOF.
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let stdout_task = tokio::spawn(tail_read(stdout, OUTPUT_CAP));
-    let stderr_task = tokio::spawn(tail_read(stderr, OUTPUT_CAP));
+    let stdout_task =
+        tokio::spawn(tail_read(stdout, OUTPUT_CAP, progress.clone()));
+    let stderr_task =
+        tokio::spawn(tail_read(stderr, OUTPUT_CAP, progress));
 
     // On timeout the future — with the child handle inside it — is dropped:
     // `kill_on_drop` terminates the process, the pipes hit EOF, and the
@@ -361,16 +427,26 @@ impl Action {
         }
     }
 
-    pub async fn run(self, cmd: &ComposeCmd, stack: &Stack) -> Result<CommandOutput> {
+    /// `progress`, when given, receives every command's output lines as
+    /// they arrive (see [`ProgressSink`]). The restart container probe is
+    /// excluded — its container-ID output would be noise in the strip.
+    pub async fn run(
+        self,
+        cmd: &ComposeCmd,
+        stack: &Stack,
+        progress: Option<ProgressSink>,
+    ) -> Result<CommandOutput> {
         let up_args = [
             "up".to_string(),
             "-d".to_string(),
             "--remove-orphans".to_string(),
         ];
         match self {
-            Self::Start => cmd.run(stack, &up_args, Duration::from_secs(180)).await,
+            Self::Start => {
+                cmd.run(stack, &up_args, Duration::from_secs(180), progress).await
+            }
             Self::Stop => {
-                cmd.run(stack, &["stop".to_string()], Duration::from_secs(180))
+                cmd.run(stack, &["stop".to_string()], Duration::from_secs(180), progress)
                     .await
             }
             Self::Restart => {
@@ -386,10 +462,15 @@ impl Action {
                         stack,
                         &["ps".to_string(), "-q".to_string(), "--all".to_string()],
                         Duration::from_secs(15),
+                        // No progress sink: the probe prints container IDs,
+                        // which would be noise in the action's strip.
+                        None,
                     )
                     .await?;
                 if probe.ok && probe.stdout.trim().is_empty() {
-                    let up = cmd.run(stack, &up_args, Duration::from_secs(180)).await?;
+                    let up = cmd
+                        .run(stack, &up_args, Duration::from_secs(180), progress.clone())
+                        .await?;
                     return Ok(CommandOutput {
                         ok: up.ok,
                         code: up.code,
@@ -404,13 +485,20 @@ impl Action {
                 // Containers exist (or the probe failed — let `restart`
                 // report whatever is actually wrong).
                 let r = cmd
-                    .run(stack, &["restart".to_string()], Duration::from_secs(180))
+                    .run(
+                        stack,
+                        &["restart".to_string()],
+                        Duration::from_secs(180),
+                        progress.clone(),
+                    )
                     .await?;
                 if r.ok {
                     return Ok(r);
                 }
                 // Nothing running to restart — bring it up instead.
-                let up = cmd.run(stack, &up_args, Duration::from_secs(180)).await?;
+                let up = cmd
+                    .run(stack, &up_args, Duration::from_secs(180), progress.clone())
+                    .await?;
                 Ok(CommandOutput {
                     ok: up.ok,
                     code: up.code,
@@ -425,8 +513,15 @@ impl Action {
             Self::Update => {
                 // Best-effort pull (build-only services have nothing to pull),
                 // then rebuild buildable services and recreate what changed.
+                // Both commands feed the same progress sink: the strip shows
+                // whichever phase is running.
                 let pull = cmd
-                    .run(stack, &["pull".to_string()], Duration::from_secs(600))
+                    .run(
+                        stack,
+                        &["pull".to_string()],
+                        Duration::from_secs(600),
+                        progress.clone(),
+                    )
                     .await;
                 let up = cmd
                     .run(
@@ -438,6 +533,7 @@ impl Action {
                             "--remove-orphans".to_string(),
                         ],
                         Duration::from_secs(900),
+                        progress,
                     )
                     .await?;
                 let pull_txt = match pull {
@@ -457,6 +553,7 @@ impl Action {
                     stack,
                     &["down".to_string(), "--remove-orphans".to_string()],
                     Duration::from_secs(180),
+                    progress,
                 )
                 .await
             }
@@ -550,7 +647,10 @@ pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
 /// transient error doesn't stick around until the compose file changes.
 pub async fn config_services(cmd: &ComposeCmd, stack: &Stack) -> Option<Vec<String>> {
     let cfg_args = ["config".to_string(), "--services".to_string()];
-    let cfg = cmd.run(stack, &cfg_args, Duration::from_secs(15)).await.ok()?;
+    let cfg = cmd
+        .run(stack, &cfg_args, Duration::from_secs(15), None)
+        .await
+        .ok()?;
     if !cfg.ok {
         return None;
     }
@@ -1207,9 +1307,15 @@ mod tests {
             printf 'line %07d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; \
             printf 'err %07d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i >&2; \
             i=$((i+1)); done; echo STDOUT-END; echo STDERR-END >&2";
-        let out = run_cmd("/bin/sh", &["-c".into(), script.into()], None, Duration::from_secs(30))
-            .await
-            .unwrap();
+        let out = run_cmd(
+            "/bin/sh",
+            &["-c".into(), script.into()],
+            None,
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(out.ok);
         assert_eq!(out.code, 0);
         // Bounded independently of the command's verbosity: each stream
@@ -1235,11 +1341,69 @@ mod tests {
 
         // Under the cap, output passes through untouched (the parsed
         // subcommands — service lists, container IDs — all live here).
-        let out = run_cmd("/bin/sh", &["-c".into(), "echo web; echo db".into()], None, Duration::from_secs(10))
-            .await
-            .unwrap();
+        let out = run_cmd(
+            "/bin/sh",
+            &["-c".into(), "echo web; echo db".into()],
+            None,
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.stdout, "web\ndb");
         assert_eq!(out.output, "web\ndb");
+    }
+
+    /// With a progress sink, every complete line of both streams arrives as
+    /// it is emitted: ANSI-stripped and trimmed, blank lines skipped, and a
+    /// trailing partial line (no final newline) flushed at EOF.
+    #[tokio::test]
+    async fn run_cmd_streams_progress_lines() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        // One stdout line (color-wrapped and padded, as compose writes its
+        // progress lines), one blank line, one stderr line, and a final line
+        // without a newline. The ESC bytes are literal (`\x1b` in the script
+        // text) — printf passes them through in any shell.
+        let script = format!(
+            "printf '  \x1b[32mImage x Pulled\x1b[0m  \\n\\n'; \
+             printf 'warn: something\\n' >&2; printf 'no trailing newline'"
+        );
+        let out = run_cmd(
+            "/bin/sh",
+            &["-c".into(), script.into()],
+            None,
+            Duration::from_secs(10),
+            Some(tx),
+        )
+        .await
+        .unwrap();
+        assert!(out.ok);
+        // Every sender is gone once `run_cmd` returned: the channel closes
+        // after the last line.
+        let mut lines = Vec::new();
+        while let Some(line) = rx.recv().await {
+            lines.push(line);
+        }
+        assert!(
+            lines.contains(&"Image x Pulled".to_string()),
+            "expected a stripped, trimmed line, got {lines:?}"
+        );
+        assert!(lines.contains(&"warn: something".to_string()), "got {lines:?}");
+        assert!(
+            lines.contains(&"no trailing newline".to_string()),
+            "the trailing partial line must be flushed, got {lines:?}"
+        );
+        // Blank lines say nothing and are skipped.
+        assert!(!lines.iter().any(|l| l.is_empty()), "got {lines:?}");
+        assert_eq!(lines.len(), 3, "got {lines:?}");
+        // Within one stream the order is preserved (stdout here: the two
+        // streams interleave arbitrarily, so only this pair is ordered).
+        let pulled = lines.iter().position(|l| l == "Image x Pulled").unwrap();
+        let tail = lines
+            .iter()
+            .position(|l| l == "no trailing newline")
+            .unwrap();
+        assert!(pulled < tail, "got {lines:?}");
     }
 
     /// The action timeout still fires with the pipes drained by detached
@@ -1259,6 +1423,7 @@ mod tests {
             &["-c".into(), script],
             None,
             Duration::from_millis(300),
+            None,
         )
         .await
         .unwrap_err();
