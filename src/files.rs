@@ -523,8 +523,7 @@ pub fn create_entry(stack_dir: &Path, name: &str) -> Result<CreatedEntry> {
         return Err(Conflict(format!("`{name}` already exists in this stack")).into());
     }
     if is_dir {
-        fs::create_dir(&target)
-            .with_context(|| format!("failed to create directory `{name}`"))?;
+        fs::create_dir(&target).with_context(|| format!("failed to create directory `{name}`"))?;
     } else {
         // create_new fails rather than truncating, so a race with another
         // creator can't clobber the winner's file.
@@ -623,10 +622,9 @@ pub fn delete_entry(stack_dir: &Path, name: &str) -> Result<()> {
             Ok(()) => Ok(()),
             // remove_dir fails on a non-empty directory: that is the
             // refusal, mapped to a precise status — the contents stay.
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(Conflict(
-                format!("`{name}` is not empty — delete its files first"),
-            )
-            .into()),
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                Err(Conflict(format!("`{name}` is not empty — delete its files first")).into())
+            }
             Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete `{name}`"))),
         }
     } else if meta.is_file() {
@@ -918,7 +916,16 @@ mod tests {
         let dir = tmpdir("create-unsafe");
         // (`a/./b` is deliberately absent: Rust's Path — like safe_join's
         // component check — normalizes interior `.` away, so it is safe.)
-        for bad in ["", "/", "///", "../evil", "a/../b", "/etc/passwd", ".", "./x"] {
+        for bad in [
+            "",
+            "/",
+            "///",
+            "../evil",
+            "a/../b",
+            "/etc/passwd",
+            ".",
+            "./x",
+        ] {
             let e = create_entry(&dir, bad).unwrap_err();
             assert!(e.downcast_ref::<BadRequest>().is_some(), "`{bad}` → {e}");
         }
@@ -988,7 +995,10 @@ mod tests {
         let r = rename_entry(&dir, "old", "deep/new/old").unwrap();
         assert!(r.is_dir);
         assert_eq!(r.to, "deep/new/old");
-        assert_eq!(fs::read_to_string(dir.join("deep/new/old/inner.txt")).unwrap(), "y");
+        assert_eq!(
+            fs::read_to_string(dir.join("deep/new/old/inner.txt")).unwrap(),
+            "y"
+        );
         assert!(!dir.join("old").exists());
         let _ = fs::remove_dir_all(&dir);
     }

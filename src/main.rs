@@ -271,7 +271,8 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = [0u8; 256];
             let _ = s.read(&mut buf);
-            s.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n").unwrap();
+            s.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
+                .unwrap();
         });
         assert_eq!(http_get_status("127.0.0.1", port).unwrap(), 503);
     }

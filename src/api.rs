@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use axum::Json;
@@ -144,13 +144,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/vendor/xterm/xterm.css",
             get(|headers: HeaderMap| async move {
-                serve_asset(&headers, "vendor/xterm/xterm.css", "text/css; charset=utf-8")
+                serve_asset(
+                    &headers,
+                    "vendor/xterm/xterm.css",
+                    "text/css; charset=utf-8",
+                )
             }),
         )
         .route(
             "/vendor/xterm/xterm.js",
             get(|headers: HeaderMap| async move {
-                serve_asset(&headers, "vendor/xterm/xterm.js", "text/javascript; charset=utf-8")
+                serve_asset(
+                    &headers,
+                    "vendor/xterm/xterm.js",
+                    "text/javascript; charset=utf-8",
+                )
             }),
         )
         .route(
@@ -273,11 +281,7 @@ async fn collect_tick(state: &Arc<AppState>) {
             // error — but only when it would have sampled at all (idle:
             // it is stopped).
             if active {
-                record_list_error(
-                    state,
-                    &found,
-                    &format!("docker engine list failed: {e}"),
-                );
+                record_list_error(state, &found, &format!("docker engine list failed: {e}"));
             }
             state.prune_caches(&found);
             return;
@@ -299,13 +303,9 @@ fn record_list_error(state: &AppState, found: &[stacks::Stack], err: &str) {
         .lock()
         .expect("stats cache mutex poisoned");
     for stack in found {
-        cache
-            .entry(stack.name.clone())
-            .or_default()
-            .error = Some(err.to_string());
+        cache.entry(stack.name.clone()).or_default().error = Some(err.to_string());
     }
-    let seen: std::collections::BTreeSet<String> =
-        found.iter().map(|s| s.name.clone()).collect();
+    let seen: std::collections::BTreeSet<String> = found.iter().map(|s| s.name.clone()).collect();
     cache.retain(|name, _| seen.contains(name));
 }
 
@@ -351,8 +351,7 @@ async fn merge_usage(
             entry.history.pop_front();
         }
     }
-    let seen: std::collections::BTreeSet<String> =
-        found.iter().map(|s| s.name.clone()).collect();
+    let seen: std::collections::BTreeSet<String> = found.iter().map(|s| s.name.clone()).collect();
     cache.retain(|name, _| seen.contains(name));
 }
 
@@ -397,10 +396,7 @@ fn cached_usage(state: &AppState, name: &str, since: Option<u64>) -> Option<Usag
         .unwrap_or_default();
     // Oldest first: the front is the oldest sample, so an empty deque or
     // an all-aged-out window means the view is empty.
-    let empty = entry
-        .history
-        .front()
-        .is_none_or(|s| s.t < cutoff);
+    let empty = entry.history.front().is_none_or(|s| s.t < cutoff);
     Some(UsageView {
         history,
         latest,
@@ -445,7 +441,10 @@ fn latest_usage(state: &AppState, name: &str) -> Option<Vec<engine::ContainerSta
 /// Without an engine — or when its list call fails — every stack reports
 /// `unknown` and nothing is cached, so the next poll re-samples and
 /// recovers as soon as the engine answers again.
-pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> Vec<stacks::StackStatus> {
+pub async fn sample_statuses(
+    state: &Arc<AppState>,
+    found: &[stacks::Stack],
+) -> Vec<stacks::StackStatus> {
     if found.is_empty() {
         return Vec::new();
     }
@@ -568,8 +567,7 @@ async fn sample_statuses_with(
 /// picks the full rate back up on the next tick.
 pub fn spawn_collector(state: Arc<AppState>) {
     tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_millis(COLLECT_MS));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(COLLECT_MS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
@@ -583,11 +581,7 @@ pub fn spawn_collector(state: Arc<AppState>) {
 /// must not keep the collectors at full rate while nobody watches the UI.
 /// The collectors read the stamp via `AppState::is_active`; the first
 /// request after an idle period wakes them on their next tick.
-async fn track_activity(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn track_activity(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if req.uri().path() != "/api/health" {
         state.note_activity();
     }
@@ -981,10 +975,7 @@ impl AppState {
     /// exits — e.g. a timed-out action's detached pipe readers — and its
     /// trailing lines must not reappear on the strip.
     fn push_progress(&self, id: u64, line: String) {
-        let mut ring = self
-            .progress
-            .lock()
-            .expect("progress mutex poisoned");
+        let mut ring = self.progress.lock().expect("progress mutex poisoned");
         if let Some(lines) = ring.get_mut(&id) {
             lines.push_back(line);
             while lines.len() > PROGRESS_LINES {
@@ -1003,8 +994,7 @@ impl AppState {
         let mut out: Vec<JobWithProgress> = jobs
             .values()
             .filter(|j| {
-                j.stack == stack
-                    && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                j.stack == stack && matches!(j.status, JobStatus::Queued | JobStatus::Running)
             })
             .map(|j| JobWithProgress {
                 progress: ring
@@ -1072,10 +1062,7 @@ impl AppState {
     /// channel on first use. `stack_logs_live` merges these events with
     /// the container log stream; `finish_job` publishes to them.
     fn failure_channel(&self, name: &str) -> tokio::sync::broadcast::Receiver<Job> {
-        let mut map = self
-            .failures
-            .lock()
-            .expect("failures mutex poisoned");
+        let mut map = self.failures.lock().expect("failures mutex poisoned");
         map.entry(name.to_string())
             .or_insert_with(|| tokio::sync::broadcast::channel(FAILURE_CHANNEL_CAP).0)
             .subscribe()
@@ -1109,7 +1096,11 @@ impl AppState {
     fn cached_defined(
         &self,
         found: &[stacks::Stack],
-    ) -> Vec<(stacks::Stack, stacks::Fingerprint, Option<stacks::StackConfig>)> {
+    ) -> Vec<(
+        stacks::Stack,
+        stacks::Fingerprint,
+        Option<stacks::StackConfig>,
+    )> {
         let cache = self
             .defined_cache
             .lock()
@@ -1176,7 +1167,10 @@ impl AppState {
         let mut stale = Vec::new();
         for s in found {
             match cache.get(&s.name) {
-                Some(e) if e.fingerprint == stacks::compose_fingerprint(s) && e.sampled_ms >= cutoff => {
+                Some(e)
+                    if e.fingerprint == stacks::compose_fingerprint(s)
+                        && e.sampled_ms >= cutoff =>
+                {
                     hit.insert(s.name.clone(), e.status.clone());
                 }
                 _ => stale.push(s.clone()),
@@ -1287,7 +1281,10 @@ pub struct CreateStack {
 /// compose or engine involved — so it works even while `list_stacks` is
 /// unavailable (503 until Docker is reachable). The client then navigates
 /// to the new stack's detail page, where the editor takes over.
-pub async fn create_stack(State(state): State<Arc<AppState>>, Json(body): Json<CreateStack>) -> Response {
+pub async fn create_stack(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateStack>,
+) -> Response {
     let name = match stacks::check_new_stack_name(&body.name) {
         Ok(name) => name,
         Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
@@ -1408,7 +1405,9 @@ pub async fn stack_stats_live(
     // The error only counts when the whole window is empty: a caught-up
     // incremental poll (`history` empty because nothing is newer than its
     // cursor) must not turn into a 500.
-    if view.empty && let Some(err) = view.error {
+    if view.empty
+        && let Some(err) = view.error
+    {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
     let mut body = json!({
@@ -1462,8 +1461,7 @@ fn spawn_action_job(
     // `GET /api/stacks/{name}/jobs` serves while the job runs. Best-effort
     // end to end — a full channel drops lines and a stalled drain is capped
     // below — so progress can never slow or break the action itself.
-    let (progress_tx, mut progress_rx) =
-        tokio::sync::mpsc::channel::<String>(PROGRESS_CHANNEL_CAP);
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<String>(PROGRESS_CHANNEL_CAP);
     let drain_state = Arc::clone(&state);
     let drain = tokio::spawn(async move {
         while let Some(line) = progress_rx.recv().await {
@@ -1584,19 +1582,20 @@ pub async fn stack_service_action(
             .into_response();
     }
 
-    let action = match stacks::ServiceAction::parse(&action_name) {
-        Some(a) => a,
-        None => return (
-            StatusCode::BAD_REQUEST,
-            Json(ActionResponse {
-                ok: false,
-                output: format!(
-                    "unknown service action `{action_name}` (expected: start, stop, restart)"
-                ),
-            }),
-        )
-            .into_response(),
-    };
+    let action =
+        match stacks::ServiceAction::parse(&action_name) {
+            Some(a) => a,
+            None => return (
+                StatusCode::BAD_REQUEST,
+                Json(ActionResponse {
+                    ok: false,
+                    output: format!(
+                        "unknown service action `{action_name}` (expected: start, stop, restart)"
+                    ),
+                }),
+            )
+                .into_response(),
+        };
 
     let Some(compose) = state.compose() else {
         return (
@@ -1651,10 +1650,7 @@ pub async fn stack_service_action(
 /// first. The UI polls this while a detail page is open so a long action
 /// (a big image pull) shows live progress instead of a silent spinner;
 /// finished jobs are absent — their full output is in `GET /api/jobs/{id}`.
-pub async fn stack_jobs(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Response {
+pub async fn stack_jobs(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     if state.find_stack(&name).is_none() {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     }
@@ -1807,9 +1803,8 @@ pub async fn stack_logs_live(
     // adapt one with unfold. A lagged receiver (the 16-event cap
     // exceeded) skips events instead of ending the log stream — the
     // next open replays recent failures from the job map anyway.
-    let live_failures = futures_util::stream::unfold(
-        state.failure_channel(&name),
-        |mut rx| async move {
+    let live_failures =
+        futures_util::stream::unfold(state.failure_channel(&name), |mut rx| async move {
             loop {
                 match rx.recv().await {
                     Ok(job) => {
@@ -1821,8 +1816,7 @@ pub async fn stack_logs_live(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
             }
-        },
-    );
+        });
     let logs = FailureMerge {
         logs: Box::pin(stacks::sse_logs(child)),
         failures: Box::pin(live_failures),
@@ -2067,8 +2061,7 @@ pub async fn put_file(
         mtime_ms,
     } = body;
     let dir = stack.dir;
-    let written =
-        blocking_files(move || files::write_file(&dir, &path, &content, mtime_ms)).await;
+    let written = blocking_files(move || files::write_file(&dir, &path, &content, mtime_ms)).await;
     match written {
         Ok((size, mtime_ms)) => (
             StatusCode::OK,
@@ -2330,10 +2323,7 @@ esac
 
         /// How many container-stats requests the engine has served.
         fn stats_count(&self) -> usize {
-            self.log()
-                .iter()
-                .filter(|l| l.contains("/stats"))
-                .count()
+            self.log().iter().filter(|l| l.contains("/stats")).count()
         }
 
         fn mark(&self, name: &str) {
@@ -2360,11 +2350,8 @@ esac
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read(&mut byte),
-            )
-            .await
+            match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut byte))
+                .await
             {
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(_)) => {
@@ -2432,15 +2419,9 @@ esac
                     r#"{"message":"fake list failure"}"#.to_string(),
                 )
             } else if dir.join("stopped").exists() {
-                (
-                    "HTTP/1.1 200 OK",
-                    stopped_list_body(),
-                )
+                ("HTTP/1.1 200 OK", stopped_list_body())
             } else {
-                (
-                    "HTTP/1.1 200 OK",
-                    running_list_body(),
-                )
+                ("HTTP/1.1 200 OK", running_list_body())
             }
         } else if request_line.contains("/stats") {
             if dir.join("stats-fail").exists() {
@@ -2450,10 +2431,7 @@ esac
                 )
             } else {
                 let n = stats_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                (
-                    "HTTP/1.1 200 OK",
-                    stats_body(n),
-                )
+                ("HTTP/1.1 200 OK", stats_body(n))
             }
         } else if request_line.contains("/exec/") && request_line.contains("/json") {
             // Inspect: the exec has already ended by the time anything
@@ -2525,11 +2503,7 @@ esac
             let _ = stream.shutdown().await;
             return;
         }
-        if stream
-            .write_all(b"fake-shell: ready\r\n")
-            .await
-            .is_err()
-        {
+        if stream.write_all(b"fake-shell: ready\r\n").await.is_err() {
             return;
         }
         if dir.join("term-close").exists() {
@@ -2542,11 +2516,8 @@ esac
         // Bounded so a stuck assertion can never hang the suite.
         let mut buf = [0u8; 4096];
         loop {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                stream.read(&mut buf),
-            )
-            .await
+            match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf))
+                .await
             {
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(n)) => {
@@ -2706,17 +2677,11 @@ esac
             );
             // The engine connects lazily, so a fresh client against the
             // fake socket is all it takes.
-            let docker_client = Docker::connect_with_host(&format!(
-                "unix://{}",
-                docker.socket.display()
-            ))
-            .expect("fake docker connect");
+            let docker_client =
+                Docker::connect_with_host(&format!("unix://{}", docker.socket.display()))
+                    .expect("fake docker connect");
             let engine = engine::Engine::from_docker(docker_client);
-            let state = Arc::new(AppState::new(
-                stacks_dir,
-                Some(cmd),
-                Some(Arc::new(engine)),
-            ));
+            let state = Arc::new(AppState::new(stacks_dir, Some(cmd), Some(Arc::new(engine))));
             Harness {
                 state: Arc::clone(&state),
                 router: router(Arc::clone(&state)),
@@ -3031,7 +2996,10 @@ esac
         assert_eq!(job["status"], "queued");
         // Stack-level jobs carry an explicit null service (always
         // serialized, like `finished_ms`).
-        assert!(job["service"].is_null(), "job should carry a null service: {job}");
+        assert!(
+            job["service"].is_null(),
+            "job should carry a null service: {job}"
+        );
         let id = job["id"].as_u64().unwrap();
 
         // Poll until the background task finishes.
@@ -3063,9 +3031,7 @@ esac
             h.docker.log()
         );
         let before = h.docker.list_count();
-        let (status, _, _) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             before,
@@ -3183,7 +3149,12 @@ esac
 
         // Unknown stacks are 404.
         let (status, _, _) = h
-            .send(request(Method::GET, "/api/stacks/nosuchstack/jobs", "", &[]))
+            .send(request(
+                Method::GET,
+                "/api/stacks/nosuchstack/jobs",
+                "",
+                &[],
+            ))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -3375,9 +3346,7 @@ esac
             "expected a `restart web` invocation, got {invocations:?}"
         );
         assert!(
-            !invocations
-                .iter()
-                .any(|i| i.contains("up -d")),
+            !invocations.iter().any(|i| i.contains("up -d")),
             "a service with containers must not be brought up again: {invocations:?}"
         );
     }
@@ -3436,9 +3405,7 @@ esac
         let h = Harness::new();
         // Warm the definitions cache so the service check has something
         // to consult (the list endpoint samples inline on a cold cache).
-        let (status, _, _) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
 
         // Unknown action: 400 listing the valid ones; nothing spawned.
@@ -3452,7 +3419,12 @@ esac
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert!(v["output"].as_str().unwrap().contains("unknown service action"));
+        assert!(
+            v["output"]
+                .as_str()
+                .unwrap()
+                .contains("unknown service action")
+        );
 
         // Invalid service name (a leading `-` would parse as a compose
         // flag): 400. Stack-only verbs are not per-service actions.
@@ -3466,7 +3438,12 @@ esac
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert!(v["output"].as_str().unwrap().contains("invalid service name"));
+        assert!(
+            v["output"]
+                .as_str()
+                .unwrap()
+                .contains("invalid service name")
+        );
         let (status, _, _) = h
             .send(request(
                 Method::POST,
@@ -3500,7 +3477,12 @@ esac
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert!(v["output"].as_str().unwrap().contains("does not define service"));
+        assert!(
+            v["output"]
+                .as_str()
+                .unwrap()
+                .contains("does not define service")
+        );
         assert!(
             !h.invocations().iter().any(|i| i.contains("nosuch")),
             "no compose verb should name the unknown service"
@@ -3634,16 +3616,20 @@ esac
     #[tokio::test]
     async fn status_polls_hit_the_cache_until_compose_files_change() {
         let h = Harness::new();
-        let poll = || async {
-            h.send(request(Method::GET, "/api/stacks", "", &[]))
-                .await
-        };
+        let poll = || async { h.send(request(Method::GET, "/api/stacks", "", &[])).await };
 
         // First poll: nothing cached, so the status is sampled inline —
         // one engine list plus one compose config.
         let (status, _, body) = poll().await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(h.docker.list_count(), 1);
 
         // Second poll: cache hit — no new engine call, no compose spawn.
@@ -3896,7 +3882,7 @@ esac
             .unwrap()
             .history
             .clear();
-        let (status, _, body) = h
+        let (status, _, _body) = h
             .send(request(
                 Method::GET,
                 &format!("/api/stacks/faketest/stats?since={}", now + 60_000),
@@ -3964,12 +3950,7 @@ esac
     async fn logs_endpoint_forwards_stderr_as_named_events() {
         let h = Harness::new();
         let (status, _, body) = h
-            .send(request(
-                Method::GET,
-                "/api/stacks/faketest/logs",
-                "",
-                &[],
-            ))
+            .send(request(Method::GET, "/api/stacks/faketest/logs", "", &[]))
             .await;
         assert_eq!(status, StatusCode::OK);
         let s = String::from_utf8(body).unwrap();
@@ -4017,12 +3998,7 @@ esac
         );
 
         let (status, _, body) = h
-            .send(request(
-                Method::GET,
-                "/api/stacks/faketest/logs",
-                "",
-                &[],
-            ))
+            .send(request(Method::GET, "/api/stacks/faketest/logs", "", &[]))
             .await;
         assert_eq!(status, StatusCode::OK);
         let s = String::from_utf8(body).unwrap();
@@ -4073,12 +4049,7 @@ esac
         let res = h
             .router
             .clone()
-            .oneshot(request(
-                Method::GET,
-                "/api/stacks/faketest/logs",
-                "",
-                &[],
-            ))
+            .oneshot(request(Method::GET, "/api/stacks/faketest/logs", "", &[]))
             .await
             .expect("router call");
         let body = res.into_body();
@@ -4100,13 +4071,10 @@ esac
 
         // Let the fake's `logs` finish, then drain the stream to its end.
         h.release_logs();
-        let collected = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            body.collect(),
-        )
-        .await
-        .expect("stream stalled before ending")
-        .expect("body collect failed");
+        let collected = tokio::time::timeout(std::time::Duration::from_secs(15), body.collect())
+            .await
+            .expect("stream stalled before ending")
+            .expect("body collect failed");
         let s = String::from_utf8(collected.to_bytes().to_vec()).unwrap();
         // The pushed failure arrived...
         assert_eq!(s.matches("event: action").count(), 1, "{s}");
@@ -4128,9 +4096,7 @@ esac
 
         // The status poll overlays the collector's rows on the running
         // stack — the overview cards' usage line.
-        let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let stacks = v.as_array().unwrap();
@@ -4147,9 +4113,7 @@ esac
         // on the stopped stack's card (the overlay is gated on running).
         h.mark_stopped();
         let _job = run_action_ok(&h, "stop").await;
-        let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let stacks = v.as_array().unwrap();
@@ -4168,9 +4132,7 @@ esac
     #[tokio::test]
     async fn stacks_endpoint_503_without_an_engine() {
         let h = Harness::without_engine();
-        let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 0);
@@ -4205,7 +4167,10 @@ esac
         let dir = h.state.stacks_dir.join("My.New_App");
         let seed = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
         assert!(seed.contains("services: {}"), "seed: {seed:?}");
-        assert!(seed.contains("My.New_App"), "seed should name the dir: {seed:?}");
+        assert!(
+            seed.contains("My.New_App"),
+            "seed should name the dir: {seed:?}"
+        );
 
         // Discovery sees it as a normal stack from here on.
         let found = stacks::discover(&h.state.stacks_dir);
@@ -4220,7 +4185,11 @@ esac
             "creation must not run compose: {:?}",
             h.invocations()
         );
-        assert_eq!(h.docker.list_count(), 0, "creation must not query the engine");
+        assert_eq!(
+            h.docker.list_count(),
+            0,
+            "creation must not query the engine"
+        );
     }
 
     /// Invalid names are rejected with 400 and create nothing.
@@ -4298,9 +4267,7 @@ esac
     #[tokio::test]
     async fn create_stack_works_without_an_engine() {
         let h = Harness::without_engine();
-        let (status, _, _) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
         let (status, _, body) = h
@@ -4330,9 +4297,7 @@ esac
     async fn status_poll_reports_unknown_when_the_engine_list_fails() {
         let h = Harness::new();
         h.docker.mark("list-fail");
-        let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let stacks = v.as_array().unwrap();
@@ -4343,9 +4308,7 @@ esac
         // The failure was not cached: with the engine answering again, the
         // very next poll samples real state.
         h.docker.unmark("list-fail");
-        let (status, _, body) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let stacks = v.as_array().unwrap();
@@ -4368,7 +4331,9 @@ esac
 
         // Idle, but a sample just landed (inline or background): hold off
         // until the idle interval has passed.
-        state.last_activity.store(now - IDLE_AFTER_MS - 1, Ordering::Relaxed);
+        state
+            .last_activity
+            .store(now - IDLE_AFTER_MS - 1, Ordering::Relaxed);
         state.last_status_sample.store(now - 1, Ordering::Relaxed);
         assert!(!state.status_due(now));
 
@@ -4397,9 +4362,7 @@ esac
         // monitor must not keep the collectors busy.
         h.state.last_activity.store(0, Ordering::Relaxed);
         assert!(!h.state.is_active());
-        let (status, _, _) = h
-            .send(request(Method::GET, "/api/health", "", &[]))
-            .await;
+        let (status, _, _) = h.send(request(Method::GET, "/api/health", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             !h.state.is_active(),
@@ -4408,9 +4371,7 @@ esac
 
         // Any other request does — and the collectors pick the full rate
         // back up on their next tick.
-        let (status, _, _) = h
-            .send(request(Method::GET, "/api/stacks", "", &[]))
-            .await;
+        let (status, _, _) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         assert!(h.state.is_active());
     }
@@ -4631,11 +4592,7 @@ esac
         let body = json!({"name": "x.txt"});
         // Unknown stack → 404.
         let (status, _, _) = h
-            .send(post_json(
-                "/api/stacks/nope/files",
-                &body.to_string(),
-                CSRF,
-            ))
+            .send(post_json("/api/stacks/nope/files", &body.to_string(), CSRF))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // Missing CSRF header → 403, before the handler runs.
@@ -4818,7 +4775,12 @@ esac
         // Guards: missing `path` is a 400, unknown stack a 404, and the
         // CSRF gate applies like every mutating route.
         let (status, _, _) = h
-            .send(request(Method::DELETE, "/api/stacks/faketest/files", "", CSRF))
+            .send(request(
+                Method::DELETE,
+                "/api/stacks/faketest/files",
+                "",
+                CSRF,
+            ))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _, _) = h
@@ -4894,9 +4856,7 @@ esac
     /// fails with something other than an HTTP response.
     async fn attach_http_error(uri: &str) -> StatusCode {
         match tokio_tungstenite::connect_async(uri).await {
-            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-                response.status()
-            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status(),
             Err(e) => panic!("expected an HTTP error response, got {e:?}"),
             Ok(_) => panic!("expected the handshake to be rejected"),
         }
@@ -4906,11 +4866,10 @@ esac
     async fn attach_bridges_a_tty_session_over_websocket() {
         let h = Harness::new();
         let addr = spawn_ws_server(h.router.clone()).await;
-        let uri = format!(
-            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
-        );
-        let (mut ws, response) =
-            tokio_tungstenite::connect_async(&uri).await.expect("handshake");
+        let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh");
+        let (mut ws, response) = tokio_tungstenite::connect_async(&uri)
+            .await
+            .expect("handshake");
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 
         // The fake shell greets, then echoes everything back verbatim.
@@ -4933,7 +4892,11 @@ esac
         .unwrap();
         let mut resized = false;
         for _ in 0..100 {
-            if h.docker.log().iter().any(|l| l.contains("/exec/exec1/resize")) {
+            if h.docker
+                .log()
+                .iter()
+                .any(|l| l.contains("/exec/exec1/resize"))
+            {
                 resized = true;
                 break;
             }
@@ -4948,11 +4911,10 @@ esac
         // The marker makes the fake shell exit right after its banner.
         h.docker.mark("term-close");
         let addr = spawn_ws_server(h.router.clone()).await;
-        let uri = format!(
-            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
-        );
-        let (mut ws, _response) =
-            tokio_tungstenite::connect_async(&uri).await.expect("handshake");
+        let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh");
+        let (mut ws, _response) = tokio_tungstenite::connect_async(&uri)
+            .await
+            .expect("handshake");
 
         let Some(Ok(Message::Binary(banner))) = ws.next().await else {
             panic!("expected the shell banner");
@@ -4970,9 +4932,7 @@ esac
     async fn attach_rejects_a_cross_site_origin() {
         let h = Harness::new();
         let addr = spawn_ws_server(h.router.clone()).await;
-        let uri = format!(
-            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
-        );
+        let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh");
         // A browser page from another origin cannot complete the
         // handshake: the Origin does not match the request's Host, so the
         // server answers 403 before the upgrade. The request carries the
@@ -5005,8 +4965,7 @@ esac
         let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach");
         assert_eq!(attach_http_error(&uri).await, StatusCode::BAD_REQUEST);
         // Empty value: the handler's own 400.
-        let uri =
-            format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=");
+        let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=");
         assert_eq!(attach_http_error(&uri).await, StatusCode::BAD_REQUEST);
     }
 
@@ -5015,9 +4974,7 @@ esac
         let h = Harness::new();
         h.docker.mark("stopped");
         let addr = spawn_ws_server(h.router.clone()).await;
-        let uri = format!(
-            "ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh"
-        );
+        let uri = format!("ws://{addr}/api/stacks/faketest/services/web/attach?shell=/bin/sh");
         assert_eq!(attach_http_error(&uri).await, StatusCode::NOT_FOUND);
     }
 

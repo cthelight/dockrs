@@ -119,20 +119,22 @@ pub async fn probe_shells(
         }
     };
 
-    let (shells, probed) =
-        match tokio::time::timeout(PROBE_TIMEOUT, probe_container_shells(&engine, &container.id))
-            .await
-        {
-            Ok(Ok(out)) => (parse_shell_lines(&out), true),
-            Ok(Err(e)) => {
-                tracing::debug!("shell probe for {} failed: {e}", container.id);
-                (Vec::new(), false)
-            }
-            Err(_) => {
-                tracing::debug!("shell probe for {} timed out", container.id);
-                (Vec::new(), false)
-            }
-        };
+    let (shells, probed) = match tokio::time::timeout(
+        PROBE_TIMEOUT,
+        probe_container_shells(&engine, &container.id),
+    )
+    .await
+    {
+        Ok(Ok(out)) => (parse_shell_lines(&out), true),
+        Ok(Err(e)) => {
+            tracing::debug!("shell probe for {} failed: {e}", container.id);
+            (Vec::new(), false)
+        }
+        Err(_) => {
+            tracing::debug!("shell probe for {} timed out", container.id);
+            (Vec::new(), false)
+        }
+    };
     let mut body = json!({ "shells": shells });
     if !probed || body["shells"].as_array().is_some_and(Vec::is_empty) {
         body["note"] = json!("no shells found in the container");
@@ -328,23 +330,23 @@ async fn bridge(socket: WebSocket, engine: Arc<engine::Engine>, exec_id: String)
                         // sends. Anything unparseable is ignored — a terminal
                         // that keeps running at its old size beats one that
                         // dies over a bad frame.
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
-                            if v.get("type").and_then(|t| t.as_str()) == Some("resize") {
-                                let cols = v
-                                    .get("cols")
-                                    .and_then(|c| c.as_u64())
-                                    .unwrap_or(80)
-                                    .clamp(1, 512) as i32;
-                                let rows = v
-                                    .get("rows")
-                                    .and_then(|r| r.as_u64())
-                                    .unwrap_or(24)
-                                    .clamp(1, 512) as i32;
-                                // A failed resize is not fatal either.
-                                let _ = docker
-                                    .resize_exec(&exec_id, ResizeExecOptions { h: rows, w: cols })
-                                    .await;
-                            }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                            && v.get("type").and_then(|t| t.as_str()) == Some("resize")
+                        {
+                            let cols = v
+                                .get("cols")
+                                .and_then(|c| c.as_u64())
+                                .unwrap_or(80)
+                                .clamp(1, 512) as i32;
+                            let rows = v
+                                .get("rows")
+                                .and_then(|r| r.as_u64())
+                                .unwrap_or(24)
+                                .clamp(1, 512) as i32;
+                            // A failed resize is not fatal either.
+                            let _ = docker
+                                .resize_exec(&exec_id, ResizeExecOptions { h: rows, w: cols })
+                                .await;
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
@@ -414,9 +416,7 @@ async fn probe_container_shells(
             },
         )
         .await?;
-    let StartExecResults::Attached {
-        mut output, ..
-    } = engine
+    let StartExecResults::Attached { mut output, .. } = engine
         .docker()
         .start_exec(
             &exec.id,
@@ -472,9 +472,7 @@ fn valid_shell_path(s: &str) -> Result<(), String> {
         return Err("shell path must not be empty".into());
     }
     if s.len() > MAX_SHELL_PATH {
-        return Err(format!(
-            "shell path too long (max {MAX_SHELL_PATH} bytes)"
-        ));
+        return Err(format!("shell path too long (max {MAX_SHELL_PATH} bytes)"));
     }
     if s.chars().any(char::is_control) {
         return Err("shell path must not contain control characters".into());
@@ -490,10 +488,7 @@ fn valid_shell_path(s: &str) -> Result<(), String> {
 /// default, so the check exists solely to stop drive-by browsers, which
 /// always identify themselves.
 fn origin_allowed(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
     // `null` is what sandboxed iframes and file:// pages send — never a real
@@ -501,10 +496,7 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
     if origin == "null" {
         return false;
     }
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
     // Origin is `scheme://authority`; only the authority matters — the app is
@@ -557,7 +549,7 @@ mod tests {
         // A path with spaces is fine — it is one argv element, no parsing.
         assert!(valid_shell_path("/opt/my shells/bash").is_ok());
         assert!(valid_shell_path("").is_err());
-        assert!(valid_shell_path(&"/bin/\u{1}").is_err());
+        assert!(valid_shell_path("/bin/\u{1}").is_err());
         assert!(valid_shell_path(&"x".repeat(MAX_SHELL_PATH + 1)).is_err());
         // Exactly at the cap is allowed.
         assert!(valid_shell_path(&"x".repeat(MAX_SHELL_PATH)).is_ok());
@@ -578,7 +570,10 @@ mod tests {
             Some("127.0.0.1:9000"),
         )));
         // Sandboxed iframe / file:// pages send `null`.
-        assert!(!origin_allowed(&headers(Some("null"), Some("127.0.0.1:9000"))));
+        assert!(!origin_allowed(&headers(
+            Some("null"),
+            Some("127.0.0.1:9000")
+        )));
         // An Origin with no Host to compare against cannot be verified.
         assert!(!origin_allowed(&headers(Some("http://x.example"), None)));
     }

@@ -73,7 +73,9 @@ pub fn check_new_stack_name(raw: &str) -> Result<String, String> {
         return Err("name must not be empty".to_string());
     }
     if name.len() > MAX_NEW_STACK_NAME_LEN {
-        return Err(format!("name must be at most {MAX_NEW_STACK_NAME_LEN} characters"));
+        return Err(format!(
+            "name must be at most {MAX_NEW_STACK_NAME_LEN} characters"
+        ));
     }
     let mut chars = name.chars();
     let first = chars.next().expect("non-empty");
@@ -81,7 +83,9 @@ pub fn check_new_stack_name(raw: &str) -> Result<String, String> {
         return Err("name must start with a letter or digit".to_string());
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
-        return Err("name may only contain letters, digits, dots, underscores and dashes".to_string());
+        return Err(
+            "name may only contain letters, digits, dots, underscores and dashes".to_string(),
+        );
     }
     Ok(name.to_string())
 }
@@ -373,10 +377,8 @@ async fn run_cmd(
     // sink clones alive only until the killed child's pipes hit EOF.
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let stdout_task =
-        tokio::spawn(tail_read(stdout, OUTPUT_CAP, progress.clone()));
-    let stderr_task =
-        tokio::spawn(tail_read(stderr, OUTPUT_CAP, progress));
+    let stdout_task = tokio::spawn(tail_read(stdout, OUTPUT_CAP, progress.clone()));
+    let stderr_task = tokio::spawn(tail_read(stderr, OUTPUT_CAP, progress));
 
     // On timeout the future — with the child handle inside it — is dropped:
     // `kill_on_drop` terminates the process, the pipes hit EOF, and the
@@ -445,11 +447,17 @@ impl Action {
         ];
         match self {
             Self::Start => {
-                cmd.run(stack, &up_args, Duration::from_secs(180), progress).await
+                cmd.run(stack, &up_args, Duration::from_secs(180), progress)
+                    .await
             }
             Self::Stop => {
-                cmd.run(stack, &["stop".to_string()], Duration::from_secs(180), progress)
-                    .await
+                cmd.run(
+                    stack,
+                    &["stop".to_string()],
+                    Duration::from_secs(180),
+                    progress,
+                )
+                .await
             }
             Self::Restart => {
                 // `docker compose restart` exits 0 having done nothing when
@@ -557,8 +565,13 @@ impl Action {
                 // action is a clean no-op there too. Same 900 s budget as
                 // Update's `up --build`: a cold build of a big image can
                 // take a while.
-                cmd.run(stack, &["build".to_string()], Duration::from_secs(900), progress)
-                    .await
+                cmd.run(
+                    stack,
+                    &["build".to_string()],
+                    Duration::from_secs(900),
+                    progress,
+                )
+                .await
             }
             Self::Down => {
                 cmd.run(
@@ -614,11 +627,17 @@ impl ServiceAction {
             Self::Start => {
                 // `up -d --no-deps` creates and starts just this service —
                 // a service that is already up is a clean no-op (exit 0).
-                cmd.run(stack, &up_args, Duration::from_secs(180), progress).await
+                cmd.run(stack, &up_args, Duration::from_secs(180), progress)
+                    .await
             }
             Self::Stop => {
-                cmd.run(stack, &["stop".to_string(), service.to_string()], Duration::from_secs(180), progress)
-                    .await
+                cmd.run(
+                    stack,
+                    &["stop".to_string(), service.to_string()],
+                    Duration::from_secs(180),
+                    progress,
+                )
+                .await
             }
             Self::Restart => {
                 // Same trap as [`Action::Restart`]: `restart <svc>` exits 0
@@ -1195,7 +1214,9 @@ mod tests {
         assert_eq!(check_new_stack_name("  My_API.v2  ").unwrap(), "My_API.v2");
         assert_eq!(check_new_stack_name("9lives").unwrap(), "9lives");
         assert_eq!(
-            check_new_stack_name(&"a".repeat(MAX_NEW_STACK_NAME_LEN)).unwrap().len(),
+            check_new_stack_name(&"a".repeat(MAX_NEW_STACK_NAME_LEN))
+                .unwrap()
+                .len(),
             MAX_NEW_STACK_NAME_LEN
         );
         // Everything the charset allows, in both cases the first char.
@@ -1246,8 +1267,14 @@ mod tests {
     #[test]
     fn seed_compose_is_valid_and_self_documenting() {
         let seed = seed_compose("webapp");
-        assert!(seed.contains("webapp"), "header should name the dir: {seed:?}");
-        assert!(seed.contains("services: {}"), "must be a valid empty service map: {seed:?}");
+        assert!(
+            seed.contains("webapp"),
+            "header should name the dir: {seed:?}"
+        );
+        assert!(
+            seed.contains("services: {}"),
+            "must be a valid empty service map: {seed:?}"
+        );
         // `services: {}` is the part compose accepts (an empty or
         // comment-only file fails `config --services`); the header is a
         // comment, so the file stays valid with it.
@@ -1467,10 +1494,7 @@ mod tests {
     #[test]
     fn aggregate_unhealthy_and_starting_do_not_count_as_running() {
         let cfg = config_of(&["web", "db"]);
-        let containers = [
-            info(Some("web"), "unhealthy"),
-            info(Some("db"), "starting"),
-        ];
+        let containers = [info(Some("web"), "unhealthy"), info(Some("db"), "starting")];
         let s = aggregate_status("ft", &cfg, &containers);
         // Up but not healthy: containers exist, none counts as running —
         // strict parity with the compose-based aggregation.
@@ -1643,13 +1667,11 @@ mod tests {
         // progress lines), one blank line, one stderr line, and a final line
         // without a newline. The ESC bytes are literal (`\x1b` in the script
         // text) — printf passes them through in any shell.
-        let script = format!(
-            "printf '  \x1b[32mImage x Pulled\x1b[0m  \\n\\n'; \
-             printf 'warn: something\\n' >&2; printf 'no trailing newline'"
-        );
+        let script = "printf '  \x1b[32mImage x Pulled\x1b[0m  \\n\\n'; \
+                      printf 'warn: something\\n' >&2; printf 'no trailing newline'";
         let out = run_cmd(
             "/bin/sh",
-            &["-c".into(), script.into()],
+            &["-c".into(), script.to_string()],
             None,
             Duration::from_secs(10),
             Some(tx),
@@ -1667,7 +1689,10 @@ mod tests {
             lines.contains(&"Image x Pulled".to_string()),
             "expected a stripped, trimmed line, got {lines:?}"
         );
-        assert!(lines.contains(&"warn: something".to_string()), "got {lines:?}");
+        assert!(
+            lines.contains(&"warn: something".to_string()),
+            "got {lines:?}"
+        );
         assert!(
             lines.contains(&"no trailing newline".to_string()),
             "the trailing partial line must be flushed, got {lines:?}"
@@ -1695,8 +1720,10 @@ mod tests {
         let out_file = base.with_extension("out");
         let _ = std::fs::remove_file(&out_file);
         // Writes a line every second, forever.
-        let script =
-            format!("while true; do echo tick >> '{}'; sleep 1; done", out_file.display());
+        let script = format!(
+            "while true; do echo tick >> '{}'; sleep 1; done",
+            out_file.display()
+        );
         let err = run_cmd(
             "/bin/sh",
             &["-c".into(), script],

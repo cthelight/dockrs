@@ -30,13 +30,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{
     ContainerStatsResponse, ContainerSummary, ContainerSummaryHealthStatusEnum,
     ContainerSummaryStateEnum,
 };
 use bollard::query_parameters::{ListContainersOptionsBuilder, StatsOptionsBuilder};
-use bollard::Docker;
 use futures_util::{StreamExt, future::join_all};
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -173,10 +173,7 @@ impl Engine {
                 // The permit bounds in-flight requests and is held for the
                 // whole (timed) request, so a wedged container can never
                 // monopolise the cap.
-                let _permit = permits
-                    .acquire()
-                    .await
-                    .expect("stats semaphore closed");
+                let _permit = permits.acquire().await.expect("stats semaphore closed");
                 match one_shot_stats(&docker, &info.id).await {
                     Ok(stats) => Some((info, stats)),
                     Err(e) => {
@@ -256,10 +253,7 @@ impl Engine {
     /// (a response without readable CPU stats must not erase the baseline
     /// the next tick diffs against).
     fn prev_sample(&self, id: &str, sample: Option<CpuSample>) -> Option<CpuSample> {
-        let mut map = self
-            .prev_cpu
-            .lock()
-            .expect("cpu sample mutex poisoned");
+        let mut map = self.prev_cpu.lock().expect("cpu sample mutex poisoned");
         let prev = map.get(id).copied();
         if let Some(s) = sample {
             map.insert(id.to_string(), s);
@@ -273,17 +267,19 @@ impl Engine {
 async fn one_shot_stats(docker: &Docker, id: &str) -> Result<ContainerStatsResponse, Error> {
     let fetch = async {
         // Box::pin: the stream's opaque type doesn't advertise `Unpin`.
-        let mut stream = Box::pin(docker.stats(
-            id,
-            Some(
-                StatsOptionsBuilder::default()
-                    .stream(false)
-                    // A single sample: the daemon answers once and closes.
-                    // Without this it would wait for a second cycle.
-                    .one_shot(true)
-                    .build(),
+        let mut stream = Box::pin(
+            docker.stats(
+                id,
+                Some(
+                    StatsOptionsBuilder::default()
+                        .stream(false)
+                        // A single sample: the daemon answers once and closes.
+                        // Without this it would wait for a second cycle.
+                        .one_shot(true)
+                        .build(),
+                ),
             ),
-        ));
+        );
         stream
             .next()
             .await
