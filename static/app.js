@@ -11,10 +11,10 @@ const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update
 const ACTION_TITLES = {
   start: "up -d (create + start)",
   stop: "stop containers",
-  restart: "restart containers (starts the stack if it is stopped)",
+  restart: "restart containers (starts it if stopped)",
   update: "pull, then up -d --build (recreate changed)",
-  build: "build the stack's images (docker compose build)",
-  down: "stop & remove containers (volumes kept) — asks to confirm",
+  build: "build images (docker compose build)",
+  down: "stop & remove containers (volumes kept)",
 };
 
 /* Per-service actions: the same verbs as the stack-level buttons, scoped
@@ -23,9 +23,9 @@ const ACTION_TITLES = {
    service chip and on hover over the overview cards' service rows. */
 const SVC_ACTIONS = ["start", "stop", "restart"];
 const SVC_ACTION_TITLES = {
-  start: "start this service (up -d, dependencies untouched)",
+  start: "start this service (dependencies untouched)",
   stop: "stop this service",
-  restart: "restart this service (starts it if it isn't running)",
+  restart: "restart this service (starts it if stopped)",
 };
 
 /* The hammer, shared by the Build action button and the small marker on
@@ -266,8 +266,8 @@ function confirmLeaveDetail() {
   return askConfirm({
     title: "Discard unsaved changes?",
     body: currentFile
-      ? `“${currentFile.path}” has unsaved edits — leaving now throws them away.`
-      : "The open file has unsaved edits — leaving now throws them away.",
+      ? `“${currentFile.path}” has unsaved edits.`
+      : "The open file has unsaved edits.",
     okLabel: "Discard",
   });
 }
@@ -397,8 +397,8 @@ function updateBanner() {
   b.classList.remove("hidden");
   // A network failure is not the same as a missing compose binary; say which.
   $("banner-text").innerHTML = apiFailed
-    ? "<strong>can't reach the dockrs server</strong> — data couldn't be loaded. Retrying automatically…"
-    : "<strong>docker compose not found</strong> — install Docker (with the compose plugin) on this host. Actions stay disabled until then; dockrs re-checks every 30 s.";
+    ? "<strong>can't reach the dockrs server</strong> — retrying automatically…"
+    : "<strong>docker compose not found</strong> — install Docker with the compose plugin. Actions stay disabled until then; dockrs re-checks every 30 s.";
 }
 
 function updateChip() {
@@ -614,8 +614,8 @@ function detailTermBtn(s) {
     svc.length === 1
       ? `open a terminal in ${svc[0].name}'s container`
       : svc.length > 1
-        ? "open a terminal in one of the stack's running containers"
-        : "no running containers — nothing to attach to";
+        ? "open a terminal in a running container"
+        : "no running containers";
   return `<button class="btn" data-act="term" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}${ACTION_LABELS.term}</button>`;
 }
 
@@ -647,7 +647,7 @@ function serviceInner(sv) {
     html:
       `<span class="svc-name${sv.defined ? "" : " dim"}" title="${esc(sv.name)}">${esc(sv.name)}</span>` +
       (sv.builds
-        ? `<span class="svc-build" title="builds from a Dockerfile (docker compose build)">${SVC_BUILD_SVG}</span>`
+        ? `<span class="svc-build" title="builds from a Dockerfile">${SVC_BUILD_SVG}</span>`
         : "") +
       mid,
   };
@@ -935,7 +935,7 @@ async function onAction(name, act, svc) {
   if (act === "down") {
     const ok = await askConfirm({
       title: `Take down “${name}”?`,
-      body: "This stops and removes the stack's containers. Named volumes and data are kept.",
+      body: "Stops and removes the containers. Named volumes and data are kept.",
       okLabel: "Take it down",
       focus: { stack: name, act: "down" },
     });
@@ -1169,11 +1169,11 @@ async function submitAddStack() {
   if (adding) return;
   const name = $("add-name").value.trim();
   if (!name) {
-    showAddError("Please enter a stack name.");
+    showAddError("Enter a stack name.");
     return;
   }
   if (!ADD_NAME_RE.test(name)) {
-    showAddError("Letters, digits, dots, underscores and dashes only — and the first character must be a letter or digit.");
+    showAddError("Letters, digits, dots, underscores and dashes only; must start with a letter or digit.");
     return;
   }
   clearAddError();
@@ -1262,7 +1262,7 @@ async function submitNewFile() {
   if (creatingFile) return;
   const name = $("newfile-name").value.trim();
   if (!name) {
-    showNewFileError("Please enter a file or directory name.");
+    showNewFileError("Enter a file or directory name.");
     return;
   }
   // Captured before the request: if the user navigates to another stack
@@ -1361,7 +1361,7 @@ async function submitRename() {
   const from = currentFile.path;
   const to = $("rename-path").value.trim();
   if (!to) {
-    showRenameError("Please enter a new path.");
+    showRenameError("Enter a new path.");
     return;
   }
   if (to === from) {
@@ -1424,9 +1424,9 @@ async function deleteCurrentFile() {
   const path = currentFile.path;
   const ok = await askConfirm({
     title: "Delete file",
-    body: `“${path}” will be deleted from the stack's directory.` +
-      (dirty ? " Its unsaved changes will be lost." : "") +
-      " This cannot be undone.",
+    body: `“${path}” will be deleted` +
+      (dirty ? ", including its unsaved changes" : "") +
+      ". This cannot be undone.",
     okLabel: "Delete",
   });
   // The selection may have moved while the dialog was up (a refresh, a
@@ -1653,7 +1653,7 @@ let termSvcStack = null; // stack the open picker belongs to
 function openTermFlow(stack) {
   const svc = attachableServices(stacks.find((x) => x.name === stack));
   if (svc.length === 0) {
-    toast(`No running containers in “${stack}” — nothing to attach to`, "error");
+    toast(`No running containers in “${stack}”`, "error");
     return;
   }
   if (svc.length === 1) return openTermDialog(stack, svc[0].name);
@@ -1665,7 +1665,7 @@ function openTermSvcPicker(stack) {
   // The state may have moved between the render and the click: re-check
   // and take the short-circuit path if the choice has disappeared.
   if (svc.length === 0) {
-    toast(`No running containers in “${stack}” — nothing to attach to`, "error");
+    toast(`No running containers in “${stack}”`, "error");
     return;
   }
   if (svc.length === 1) return openTermDialog(stack, svc[0].name);
@@ -1707,9 +1707,9 @@ function openTermDialog(stack, svc) {
   termService = svc;
   termExited = false;
   $("term-title").textContent = `Terminal — ${stack} · ${svc}`;
-  $("term-pick-hint").innerHTML =
-    `Opening a shell in <b>${esc(stack)} · ${esc(svc)}</b>. ` +
-    "Pick a suggestion or type any path.";
+  // The title already names the stack and service; the hint only has to
+  // say what the field wants.
+  $("term-pick-hint").textContent = "Pick a shell or type any path.";
   $("term-shell").value = TERM_DEFAULT_SHELL;
   $("term-shell").classList.remove("invalid");
   clearTermPickError();
@@ -1818,7 +1818,7 @@ async function connectTerm() {
   if (termConnecting || termRunning()) return;
   const shell = $("term-shell").value.trim();
   if (!shell) {
-    showTermPickError("Enter a shell path — or pick one of the suggestions.");
+    showTermPickError("Enter a shell path, or pick a suggestion.");
     return;
   }
   clearTermPickError();
@@ -2822,7 +2822,7 @@ async function loadFileList() {
   const compose = d.files.find((f) => COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase()));
   const target = compose || d.files.find((f) => f.is_text);
   if (target) await selectFile(target.path);
-  else showNotice("No text files found in this stack directory.");
+  else showNotice("No text files in this stack directory.");
 }
 
 function markActiveFile() {
@@ -2857,7 +2857,7 @@ async function selectFile(path) {
     // render binaries.
     $("files-rename").disabled = false;
     $("files-delete").disabled = false;
-    showNotice(`“${path}” does not look like a text file — nothing to preview or edit.`, "binary");
+    showNotice(`“${path}” does not look like a text file.`, "binary");
     return;
   }
   currentFile = { path, isText: true, size: d.size, mtimeMs: d.mtime_ms, content: d.content };
@@ -3005,7 +3005,7 @@ async function saveCurrent() {
       toast(
         `“${currentFile.path}” changed on disk`,
         "error",
-        "Reload the file to see the new version (your edits are still in the editor)."
+        "Reload to see the new version — your edits are still in the editor."
       );
     } else {
       toast(`Save failed`, "error", d.error || `HTTP ${r.status}`);

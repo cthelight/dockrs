@@ -71,7 +71,7 @@
         <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
       </div>
       <h2>No stacks found</h2>
-      <p>Create one with the <strong>+</strong> button above, or drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
+      <p>Create one with the <strong>+</strong> button, or drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code>.</p>
     </div>
 
     <div id="no-match" class="empty hidden">
@@ -138,7 +138,7 @@
                   <option value="1000">1000 lines</option>
                 </select>
                 <button class="btn" id="logs-clear" title="Clear view">Clear</button>
-                <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
+                <button class="btn" id="logs-copy" title="Copy the visible log">Copy</button>
               </div>
             </div>
             <!-- In-flight stack actions: live progress lines polled from
@@ -216,7 +216,7 @@
                    #files-list so list re-renders never wipe it. -->
               <div class="files-side">
                 <div class="files-side-head">
-                  <button class="btn" id="files-new" title="New file or directory — end the name with / for a directory" aria-label="New file or directory">
+                  <button class="btn" id="files-new" title="New file or directory" aria-label="New file or directory">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                   </button>
                 </div>
@@ -275,7 +275,7 @@
 <div id="newfile-overlay" class="overlay hidden">
   <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="newfile-title" tabindex="-1">
     <h2 id="newfile-title">New file</h2>
-    <p class="add-hint">Created inside this stack&rsquo;s directory; parent directories are made as needed. End the name with <code>/</code> to create a directory instead.</p>
+    <p class="add-hint">Created inside this stack&rsquo;s directory. End the name with <code>/</code> to create a directory instead.</p>
     <label class="add-label" for="newfile-name">File or directory path</label>
     <input id="newfile-name" class="add-input" type="text" placeholder="conf.d/app.conf" autocomplete="off" spellcheck="false">
     <p class="add-error hidden" id="newfile-error" role="alert"></p>
@@ -293,7 +293,7 @@
 <div id="rename-overlay" class="overlay hidden">
   <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="rename-title" tabindex="-1">
     <h2 id="rename-title">Rename file</h2>
-    <p class="add-hint">New path, relative to this stack&rsquo;s directory; parent directories are made as needed. An existing path is never overwritten.</p>
+    <p class="add-hint">New path, relative to this stack&rsquo;s directory. An existing path is never overwritten.</p>
     <label class="add-label" for="rename-path">New path</label>
     <input id="rename-path" class="add-input" type="text" placeholder="conf.d/app.conf" autocomplete="off" spellcheck="false">
     <p class="add-error hidden" id="rename-error" role="alert"></p>
@@ -316,7 +316,7 @@
       <li><span class="help-keys"><kbd>n</kbd></span><span class="help-desc">New stack</span></li>
       <li><span class="help-keys"><kbd>?</kbd></span><span class="help-desc">Show this help</span></li>
       <li><span class="help-keys"><kbd>Esc</kbd></span><span class="help-desc">Close dialogs · back to overview</span></li>
-      <li><span class="help-keys"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>S</kbd></span><span class="help-desc">Save the open file (editor)</span></li>
+      <li><span class="help-keys"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>S</kbd></span><span class="help-desc">Save file (editor)</span></li>
       <li><span class="help-keys"><kbd>Tab</kbd></span><span class="help-desc">Indent (editor)</span></li>
     </ul>
     <div class="confirm-actions">
@@ -331,7 +331,7 @@
 <div id="term-svc-overlay" class="overlay hidden">
   <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="term-svc-title" tabindex="-1">
     <h2 id="term-svc-title">Terminal</h2>
-    <p class="add-hint">Which service&rsquo;s container do you want to attach to?</p>
+    <p class="add-hint">Attach to which service?</p>
     <div id="term-svc-list" class="term-svc-list" role="group" aria-label="Services with running containers"></div>
     <div class="confirm-actions">
       <button class="btn" id="term-svc-cancel">Cancel</button>
