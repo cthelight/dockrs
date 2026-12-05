@@ -14,6 +14,7 @@ use rust_embed::RustEmbed;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::engine;
 use crate::files::{self, FileRead};
 use crate::stacks;
 
@@ -151,32 +152,49 @@ pub fn spawn_compose_reprobe(state: Arc<AppState>) {
     });
 }
 
-/// One collector pass: runs `compose stats` for every discovered stack
-/// concurrently and merges the results into the cache. A failed stack
-/// keeps its previous samples (they age out of the window on their own)
-/// and records the error; stacks that disappeared are dropped. Public so
-/// tests can drive a pass instead of waiting on the background ticker.
+/// One collector pass: a single Engine API list plus one-shot stats for
+/// every running container, grouped per discovered stack and merged into
+/// the cache. A failed list records the error against every discovered
+/// stack and keeps their previous samples (they age out of the window on
+/// their own); stacks that disappeared are dropped. Public so tests can
+/// drive a pass instead of waiting on the background ticker.
 pub async fn collect_usage(state: &Arc<AppState>) {
-    let Some(cmd) = state.compose() else {
-        return; // compose missing; the re-probe task re-enables sampling
+    let Some(engine) = state.engine() else {
+        return; // no engine; requests report 503 until Docker is reachable
     };
     let found = stacks::discover(&state.stacks_dir);
-    let mut handles = Vec::with_capacity(found.len());
-    for stack in &found {
-        let cmd = cmd.clone();
-        let stack = stack.clone();
-        handles.push(tokio::spawn(async move {
-            let name = stack.name.clone();
-            (name, stacks::stack_stats(&cmd, &stack).await)
-        }));
-    }
+    let containers = match engine.list_containers().await {
+        Ok(c) => c,
+        Err(e) => {
+            let err = format!("docker engine list failed: {e}");
+            let mut cache = state
+                .stats_cache
+                .lock()
+                .expect("stats cache mutex poisoned");
+            for stack in &found {
+                cache
+                    .entry(stack.name.clone())
+                    .or_default()
+                    .error = Some(err.clone());
+            }
+            let seen: std::collections::BTreeSet<String> =
+                found.iter().map(|s| s.name.clone()).collect();
+            cache.retain(|name, _| seen.contains(name));
+            return;
+        }
+    };
 
-    // Awaited before the lock is taken: a `MutexGuard` held across an
-    // await would make the future !Send (and stall every reader).
-    let mut results = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(r) = h.await {
-            results.push(r);
+    // Group the usage rows per stack through the containers' compose
+    // project labels; a row whose container has no project label cannot
+    // be placed on a stack and is dropped.
+    let project_of: HashMap<&str, &str> = containers
+        .iter()
+        .filter_map(|c| Some((c.name.as_str(), c.project.as_deref()?)))
+        .collect();
+    let mut grouped: HashMap<String, Vec<engine::ContainerStats>> = HashMap::new();
+    for row in engine.sample_stats(&containers).await {
+        if let Some(project) = project_of.get(row.name.as_str()) {
+            grouped.entry((*project).to_string()).or_default().push(row);
         }
     }
 
@@ -186,15 +204,16 @@ pub async fn collect_usage(state: &Arc<AppState>) {
         .stats_cache
         .lock()
         .expect("stats cache mutex poisoned");
-    for (name, result) in results {
-        let entry = cache.entry(name).or_default();
-        match result {
-            Ok(rows) => {
-                entry.error = None;
-                entry.history.push_back(UsageSample { t: now, rows });
-            }
-            Err(e) => entry.error = Some(e.to_string()),
-        }
+    for stack in &found {
+        let entry = cache.entry(stack.name.clone()).or_default();
+        entry.error = None;
+        // Stacks with nothing running still get an (empty) sample so the
+        // window slides and the last error clears — the Engine API path's
+        // equivalent of `compose stats` exiting 0 with no output.
+        entry.history.push_back(UsageSample {
+            t: now,
+            rows: grouped.remove(&stack.name).unwrap_or_default(),
+        });
         while entry.history.front().is_some_and(|s| s.t < cutoff) {
             entry.history.pop_front();
         }
@@ -230,7 +249,7 @@ fn cached_usage(state: &AppState, name: &str) -> Option<UsageView> {
 }
 
 /// Spawns the background usage collector: every `STATS_COLLECT_MS` it
-/// samples `compose stats` for all stacks and keeps a short per-stack
+/// samples the Engine API for all containers and keeps a short per-stack
 /// history that the API serves. The first tick fires immediately, so the
 /// cache is warm moments after startup; later ticks that fall behind are
 /// delayed, never piled up.
@@ -246,32 +265,72 @@ pub fn spawn_stats_collector(state: Arc<AppState>) {
     });
 }
 
-/// One status-sampling pass: runs `compose ps` for each of the given stacks
-/// (concurrently, reusing the `defined` cache via compose-file fingerprints)
-/// and stores the results in the status cache. Driven by the background
-/// ticker and, inline, by `list_stacks` for stacks the cache can't serve
-/// (never sampled, compose files edited, entry aged out) and by stack
-/// actions, which resample so the client's post-job refresh sees the new
-/// state. Returns the sampled statuses. Pruning is the caller's job (only
-/// full passes know the complete discovered set).
+/// One status-sampling pass: a single Engine API list for all containers,
+/// grouped per stack through the compose project label and aggregated
+/// with the fingerprint-cached service lists (`compose config --services`
+/// spawns only on cache miss). Results are stored in the status cache.
+/// Driven by the background ticker and, inline, by `list_stacks` for
+/// stacks the cache can't serve (never sampled, compose files edited,
+/// entry aged out) and by stack actions, which resample so the client's
+/// post-job refresh sees the new state. Returns the sampled statuses.
+/// Pruning is the caller's job (only full passes know the complete
+/// discovered set).
+///
+/// Without an engine — or when its list call fails — every stack reports
+/// `unknown` and nothing is cached, so the next poll re-samples and
+/// recovers as soon as the engine answers again.
 pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> Vec<stacks::StackStatus> {
-    let Some(cmd) = state.compose() else {
-        return Vec::new();
-    };
     if found.is_empty() {
         return Vec::new();
     }
+    let Some(engine) = state.engine() else {
+        return found
+            .iter()
+            .map(|s| stacks::unknown_status(&s.name))
+            .collect();
+    };
+    let containers = match engine.list_containers().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("engine list failed, reporting unknown status: {e}");
+            return found
+                .iter()
+                .map(|s| stacks::unknown_status(&s.name))
+                .collect();
+        }
+    };
 
     // Attach cached service lists (skips `compose config` while the compose
     // files are unchanged); the cache guard lives in a sync helper so the
     // handler's future stays Send.
     let tasks = state.cached_defined(found);
+    let containers = Arc::new(containers);
 
     let mut handles = Vec::with_capacity(tasks.len());
     for (stack, fp, defined) in tasks {
-        let cmd = cmd.clone();
+        let state = state.clone();
+        let containers = Arc::clone(&containers);
         handles.push(tokio::spawn(async move {
-            let (status, to_cache) = stacks::stack_status(&cmd, &stack, defined).await;
+            // Cache hit: the cached list stands. Miss: recompute via
+            // compose when available; a failed recompute yields an empty
+            // list that is deliberately not cached.
+            let (defined, to_cache) = match defined {
+                Some(d) => (d, None),
+                None => {
+                    let computed = match state.compose() {
+                        Some(cmd) => stacks::config_services(&cmd, &stack).await,
+                        None => None,
+                    };
+                    let d = computed.clone().unwrap_or_default();
+                    (d, computed)
+                }
+            };
+            let mine: Vec<engine::ContainerInfo> = containers
+                .iter()
+                .filter(|c| c.project.as_deref() == Some(stack.name.as_str()))
+                .cloned()
+                .collect();
+            let status = stacks::aggregate_status(&stack.name, &defined, &mine);
             (stack, fp, status, to_cache)
         }));
     }
@@ -313,10 +372,10 @@ pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> 
 }
 
 /// Spawns the background status collector: every `STATUS_COLLECT_MS` it
-/// re-samples `compose ps` for every discovered stack, so the list endpoint
-/// can serve status from memory instead of spawning a compose process per
-/// stack per poll. The first tick fires immediately, so the cache is warm
-/// moments after startup.
+/// re-samples the Engine API for every discovered stack, so the list
+/// endpoint can serve status from memory instead of spawning a compose
+/// process per stack per poll. The first tick fires immediately, so the
+/// cache is warm moments after startup.
 pub fn spawn_status_collector(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut ticker =
@@ -387,10 +446,10 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// How often the background collector samples container usage. The
-/// `compose stats` run itself takes a second or two, so a tick that falls
-/// behind is delayed rather than piled up; clients read whatever the
-/// collector last saw.
+/// How often the background collector samples container usage via the
+/// Engine API (one list plus one-shot stats for the running containers).
+/// A tick that falls behind is delayed rather than piled up; clients read
+/// whatever the collector last saw.
 const STATS_COLLECT_MS: u64 = 2000;
 
 /// Sliding window of usage samples kept per stack. Matches the client's
@@ -398,9 +457,9 @@ const STATS_COLLECT_MS: u64 = 2000;
 /// recent past instead of a chart that fills up over two minutes.
 const STATS_WINDOW_MS: u64 = 120_000;
 
-/// How often the background status collector re-samples `compose ps` for
-/// every discovered stack. `ps` is fast (~50 ms) next to `stats` (seconds),
-/// so it gets its own ticker and the list endpoint serves status from
+/// How often the background status collector re-samples the Engine API for
+/// every discovered stack. The list call is a single fast HTTP round-trip,
+/// so status gets its own ticker and the list endpoint serves state from
 /// memory instead of spawning a compose process per stack per poll.
 const STATUS_COLLECT_MS: u64 = 2000;
 
@@ -414,7 +473,7 @@ const STATUS_MAX_AGE_MS: u64 = STATUS_COLLECT_MS * 5;
 pub struct UsageSample {
     /// Milliseconds since the UNIX epoch, on the server's clock.
     pub t: u64,
-    pub rows: Vec<stacks::ContainerStats>,
+    pub rows: Vec<engine::ContainerStats>,
 }
 
 /// Background-collected usage state for one stack.
@@ -422,9 +481,9 @@ pub struct UsageSample {
 struct StatsEntry {
     /// Samples within `STATS_WINDOW_MS`, oldest first.
     history: VecDeque<UsageSample>,
-    /// Most recent collection error (e.g. compose too old for
-    /// `--format json`); cleared on success. The stats endpoint reports it
-    /// only when there is no history to show.
+    /// Most recent collection error (e.g. the Engine API list call failed);
+    /// cleared on success. The stats endpoint reports it only when there is
+    /// no history to show.
     error: Option<String>,
 }
 
@@ -433,11 +492,11 @@ struct StatsEntry {
 #[derive(Debug)]
 struct UsageView {
     history: Vec<UsageSample>,
-    latest: Vec<stacks::ContainerStats>,
+    latest: Vec<engine::ContainerStats>,
     error: Option<String>,
 }
 
-/// Background-collected status for one stack: the last `compose ps` sample,
+/// Background-collected status for one stack: the last status sample,
 /// the compose-file fingerprint it was taken for (a changed fingerprint
 /// means the service list may be stale), and when it was sampled.
 #[derive(Debug)]
@@ -450,6 +509,12 @@ struct StatusEntry {
 pub struct AppState {
     pub stacks_dir: PathBuf,
     compose: Mutex<Option<stacks::ComposeCmd>>,
+    /// Native Docker Engine API client for live state and usage, shared
+    /// with the background collectors. `None` only when the connection
+    /// could not be constructed at all (an unparseable `DOCKER_HOST`); a
+    /// daemon that is down — or appears later — needs no re-plumbing, the
+    /// lazily-connecting client heals per request.
+    engine: Option<Arc<engine::Engine>>,
     /// Per-stack action locks so concurrent clicks can't interleave commands.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Background stack actions, polled via `GET /api/jobs/{id}`.
@@ -462,24 +527,27 @@ pub struct AppState {
     defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, Vec<String>)>>,
     /// Per-stack usage history gathered by the background collector
     /// (`spawn_stats_collector`): stack name → recent samples. Status and
-    /// stats requests read from here and never spawn `compose stats`
-    /// themselves — a stats run takes a second or two and must not sit on
-    /// a request's critical path.
+    /// stats requests read from here and never sample themselves.
     stats_cache: Mutex<HashMap<String, StatsEntry>>,
     /// Per-stack status gathered by the background collector
-    /// (`spawn_status_collector`): stack name → last `compose ps` sample.
-    /// The list endpoint serves status from here and only samples inline
-    /// for stacks the cache can't serve (never seen, compose files edited,
-    /// or entry aged past `STATUS_MAX_AGE_MS`) — a warm poll never spawns
-    /// compose.
+    /// (`spawn_status_collector`): stack name → last status sample
+    /// (Engine API list aggregated per stack). The list endpoint serves
+    /// status from here and only samples inline for stacks the cache
+    /// can't serve (never seen, compose files edited, or entry aged past
+    /// `STATUS_MAX_AGE_MS`) — a warm poll is pure memory.
     status_cache: Mutex<HashMap<String, StatusEntry>>,
 }
 
 impl AppState {
-    pub fn new(stacks_dir: PathBuf, compose: Option<stacks::ComposeCmd>) -> Self {
+    pub fn new(
+        stacks_dir: PathBuf,
+        compose: Option<stacks::ComposeCmd>,
+        engine: Option<Arc<engine::Engine>>,
+    ) -> Self {
         Self {
             stacks_dir,
             compose: Mutex::new(compose),
+            engine,
             locks: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(0),
@@ -491,6 +559,10 @@ impl AppState {
 
     fn compose(&self) -> Option<stacks::ComposeCmd> {
         self.compose.lock().expect("compose mutex poisoned").clone()
+    }
+
+    fn engine(&self) -> Option<Arc<engine::Engine>> {
+        self.engine.clone()
     }
 
     fn set_compose(&self, cmd: stacks::ComposeCmd) {
@@ -659,7 +731,11 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
 }
 
 pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.compose().is_none() {
+    // Both halves are required: compose maps containers to stacks
+    // (service definitions) and performs actions; the engine supplies the
+    // live state. Missing either, the list cannot be served — the client
+    // retries and picks the data up once it appears.
+    if state.compose().is_none() || state.engine().is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(Vec::<stacks::StackStatus>::new()),
@@ -709,9 +785,9 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
 /// GET /api/stacks/{name}/stats — the stack's usage window from the
 /// background collector's cache: the latest per-container rows plus the
 /// full sample history, so a client that opens the Usage tab (or
-/// reconnects) immediately sees the recent past. Never spawns compose.
-/// A stack the collector cannot sample at all (older compose rejecting
-/// `--format json`) reports the error once there is no history to show.
+/// reconnects) immediately sees the recent past. Never samples inline.
+/// A stack the collector cannot sample at all (the engine's list call
+/// failing) reports the error once there is no history to show.
 pub async fn stack_stats_live(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -817,7 +893,7 @@ pub async fn stack_action(
         // Refresh this stack's status before the job is marked finished:
         // the client refreshes the moment it sees a terminal job, and a
         // stale cache would make the action look like it did nothing. One
-        // `compose ps` (~50 ms) — negligible next to the action itself.
+        // Engine API list — negligible next to the action itself.
         sample_statuses(&jobs_state, std::slice::from_ref(&stack)).await;
         match result {
             Ok(out) => jobs_state.finish_job(id, out.ok, out.output),
@@ -1024,22 +1100,29 @@ fn human_size(n: u64) -> String {
 /* ---------- router integration tests ----------
  *
  * The whole app is driven in-process: each test builds a temp tree with one
- * stack, points a `ComposeCmd` at a fake compose script, and sends requests
- * through a clone of the real `router()` (tower `oneshot`, no listener).
- * The fake records every invocation, so tests can assert on the exact
- * compose commands the handlers produce.
+ * stack, points a `ComposeCmd` at a fake compose script and an
+ * [`Engine`] at a [`FakeDocker`] (a minimal Docker Engine API server on a
+ * unix socket), and sends requests through a clone of the real `router()`
+ * (tower `oneshot`, no listener). The fakes record every call, so tests
+ * can assert on the exact compose commands and Engine API requests the
+ * handlers produce — in particular that status and usage polling never
+ * shells out to compose.
  *
  * In-crate on purpose: the harness needs the `cfg(test)` `ComposeCmd`
  * constructor, which an external `tests/` binary cannot see. Unix-only:
- * the fake compose is a `/bin/sh` script. */
+ * the fake compose is a `/bin/sh` script and the fake engine speaks over
+ * a unix socket. */
 #[cfg(all(test, unix))]
 mod tests {
     use std::path::{Path, PathBuf};
 
     use axum::body::Body;
     use axum::http::{Method, Request};
+    use bollard::Docker;
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
     use tower::ServiceExt;
 
     use super::*;
@@ -1075,21 +1158,15 @@ mod tests {
     /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
     /// dispatch sees the bare subcommand, then answers the subcommands
     /// dockrs uses. `ps -q --all` (the restart probe) prints container IDs
-    /// only while the `qfile` marker exists; the `stopfile` marker flips
-    /// every container to exited, simulating a stopped stack. `config` and
-    /// `ps` also write stderr noise — structured `time=…` log lines and a
-    /// classic `WARN[…]` note — mimicking what real compose emits; dockrs
-    /// must parse stdout only, or the noise shows up as phantom services in
-    /// the UI. The paths are baked into the script because edition 2024
-    /// makes `env::set_var` unsafe and the script runs in its own process
-    /// anyway.
-    fn write_fake_compose(
-        base: &Path,
-        log_path: &Path,
-        qfile: &Path,
-        sfile: &Path,
-        stopfile: &Path,
-    ) -> PathBuf {
+    /// only while the `qfile` marker exists; a bare `ps` now exits 1 —
+    /// status comes from the Engine API, so any `ps` call is a regression
+    /// and the failure makes it visible. `config` writes stderr noise —
+    /// structured `time=…` log lines and a classic `WARN[…]` note —
+    /// mimicking what real compose emits; dockrs must parse stdout only,
+    /// or the noise shows up as phantom services in the UI. The paths are
+    /// baked into the script because edition 2024 makes `env::set_var`
+    /// unsafe and the script runs in its own process anyway.
+    fn write_fake_compose(base: &Path, log_path: &Path, qfile: &Path) -> PathBuf {
         let bin_dir = base.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let script = bin_dir.join("fake-compose");
@@ -1116,36 +1193,23 @@ case "${{1:-}}" in
     printf 'web\ndb\n'
     ;;
   ps)
-    printf 'time=2026-12-04T09:00:00.000Z level=info msg="probing containers"\n' >&2
     if [ "${{2:-}}" = "-q" ]; then
       # Restart probe: container IDs, but only if the marker file exists.
       if [ -f '{qfile}' ]; then
         printf 'fakectr1\nfakectr2\n'
       fi
-    elif [ -f '{stopfile}' ]; then
-      # The stop marker flips every container to exited.
-      echo '[{{"Service":"web","State":"exited"}},{{"Service":"db","State":"exited"}}]'
     else
-      echo '[{{"Service":"web","State":"running"}},{{"Service":"db","State":"exited"}}]'
-    fi
-    ;;
-  stats)
-    # One running container's usage; the marker file simulates an older
-    # compose that rejects `--format json` (exit 1, message on stderr).
-    if [ -f '{sfile}' ]; then
-      echo "unknown shorthand flag: 'f' in -format" >&2
+      # Status polling must use the Engine API, never compose ps.
+      echo "fake-compose: ps is not supported; use the Docker Engine API" >&2
       exit 1
     fi
-    echo '{{"Name":"faketest-web-1","CPUPerc":"1.50%","MemUsage":"10MiB / 2GiB","MemPerc":"0.49%"}}'
     ;;
   up|stop|restart|pull|down) echo "ok" ;;
   *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
 esac
 "#,
                 log = log_path.display(),
-                qfile = qfile.display(),
-                sfile = sfile.display(),
-                stopfile = stopfile.display()
+                qfile = qfile.display()
             ),
         )
         .unwrap();
@@ -1154,9 +1218,275 @@ esac
         script
     }
 
-    /// Router + state wired to a fake compose binary, plus the temp tree:
-    /// `stacks/faketest/compose.yml`, `bin/fake-compose`, `invocations.log`.
-    /// The binary and log live outside `stacks/` so discovery never sees them.
+    /// A minimal fake Docker Engine API server on a unix socket. Answers
+    /// the two endpoints the engine uses — `GET /containers/json` and
+    /// `GET /containers/{id}/stats` — and logs every request line to
+    /// `engine.log`, so tests can assert on the exact Engine API calls
+    /// the handlers produce. Marker files baked into the directory flip
+    /// behaviour:
+    ///
+    /// - `list-fail`: the list endpoint answers 500 (engine down).
+    /// - `stats-fail`: the stats endpoint answers 409 (container stopped).
+    /// - `stopped`: the list reports every container exited (no running
+    ///   ones to sample), simulating a stopped stack.
+    ///
+    /// The stats fixture advances a counter on every call, so consecutive
+    /// samples carry different CPU deltas (the first sample has no
+    /// baseline and reports 0.0%) and memory bytes.
+    struct FakeDocker {
+        socket: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl FakeDocker {
+        fn start(dir: &Path) -> Self {
+            let socket = dir.join("docker.sock");
+            let _ = std::fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).unwrap();
+            // The stats counter is shared by every connection task: each
+            // stats request advances it, so consecutive samples carry
+            // different CPU deltas.
+            let stats_calls = Arc::new(AtomicU64::new(0));
+            let dir_owned = dir.to_path_buf();
+            let dir_task = dir_owned.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let stats_calls = Arc::clone(&stats_calls);
+                    let dir = dir_task.clone();
+                    tokio::spawn(async move {
+                        handle_connection(stream, stats_calls, dir).await;
+                    });
+                }
+            });
+            Self {
+                socket,
+                dir: dir_owned,
+            }
+        }
+
+        /// Every request line the engine server has seen so far, oldest
+        /// first. The line is appended *before* the response is sent, so
+        /// an in-flight request is already visible.
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("engine.log"))
+                .map(|s| s.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        }
+
+        /// How many container-list requests the engine has served.
+        fn list_count(&self) -> usize {
+            self.log()
+                .iter()
+                .filter(|l| l.contains("/containers/json"))
+                .count()
+        }
+
+        /// How many container-stats requests the engine has served.
+        fn stats_count(&self) -> usize {
+            self.log()
+                .iter()
+                .filter(|l| l.contains("/stats"))
+                .count()
+        }
+
+        fn mark(&self, name: &str) {
+            std::fs::write(self.dir.join(name), "1").unwrap();
+        }
+
+        fn unmark(&self, name: &str) {
+            let _ = std::fs::remove_file(self.dir.join(name));
+        }
+    }
+
+    /// Serves one Engine API connection: reads until the header
+    /// terminator, logs the request line, then answers with a canned JSON
+    /// body and closes. One request per connection mirrors how the real
+    /// client behaves for these endpoints (and keeps the fake trivial).
+    async fn handle_connection(
+        mut stream: tokio::net::UnixStream,
+        stats_calls: Arc<AtomicU64>,
+        dir: PathBuf,
+    ) {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut byte),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(_)) => {
+                    buf.push(byte[0]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        let request_line = String::from_utf8_lossy(&buf)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+
+        // Log before responding: a test that observes the response can
+        // always see the request that caused it.
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("engine.log"))
+        {
+            let _ = writeln!(f, "{request_line}");
+        }
+
+        let (status, body) = if request_line.contains("/containers/json") {
+            if dir.join("list-fail").exists() {
+                (
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"message":"fake list failure"}"#.to_string(),
+                )
+            } else if dir.join("stopped").exists() {
+                (
+                    "HTTP/1.1 200 OK",
+                    stopped_list_body(),
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    running_list_body(),
+                )
+            }
+        } else if request_line.contains("/stats") {
+            if dir.join("stats-fail").exists() {
+                (
+                    "HTTP/1.1 409 Conflict",
+                    r#"{"message":"container is not running"}"#.to_string(),
+                )
+            } else {
+                let n = stats_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    "HTTP/1.1 200 OK",
+                    stats_body(n),
+                )
+            }
+        } else {
+            (
+                "HTTP/1.1 404 Not Found",
+                r#"{"message":"not found"}"#.to_string(),
+            )
+        };
+
+        let response = format!(
+            "{status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    /// The default fixture: one running container (`ctrweb`, service
+    /// `web`) and one exited one (`ctrdb`, service `db`), both in the
+    /// `faketest` project.
+    fn running_list_body() -> String {
+        json!([
+            {
+                "Id": "ctrweb",
+                "Names": ["/ctrweb"],
+                "Image": "web:latest",
+                "State": "running",
+                "Status": "Up 2 seconds",
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "web",
+                },
+            },
+            {
+                "Id": "ctrdb",
+                "Names": ["/ctrdb"],
+                "Image": "db:latest",
+                "State": "exited",
+                "Status": "Exited (0) a minute ago",
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "db",
+                },
+            },
+        ])
+        .to_string()
+    }
+
+    /// The `stopped` fixture: both containers exited.
+    fn stopped_list_body() -> String {
+        json!([
+            {
+                "Id": "ctrweb",
+                "Names": ["/ctrweb"],
+                "Image": "web:latest",
+                "State": "exited",
+                "Status": "Exited (0) a second ago",
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "web",
+                },
+            },
+            {
+                "Id": "ctrdb",
+                "Names": ["/ctrdb"],
+                "Image": "db:latest",
+                "State": "exited",
+                "Status": "Exited (0) a minute ago",
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "db",
+                },
+            },
+        ])
+        .to_string()
+    }
+
+    /// A one-shot stats fixture for the running container. The nth call
+    /// reports `cpu 1e6*n` user + `1e8*n` system nanoseconds and 4 online
+    /// CPUs, so the delta between two consecutive samples is exactly
+    /// `1e6/1e8 × 4 × 100 = 4.0%`; memory is a constant 10 MiB against a
+    /// 2 GiB limit (0.49%).
+    fn stats_body(n: u64) -> String {
+        json!({
+            "cpu_stats": {
+                "cpu_usage": {
+                    "total_usage": 1_000_000 * n,
+                    "percpu_usage": [],
+                },
+                "system_cpu_usage": 100_000_000 * n,
+                "online_cpus": 4,
+            },
+            "precpu_stats": {
+                "cpu_usage": {
+                    "total_usage": 0,
+                    "percpu_usage": [],
+                },
+                "system_cpu_usage": 0,
+            },
+            "memory_stats": {
+                "usage": 10_485_760u64,
+                "limit": 2_147_483_648u64,
+                "stats": {},
+            },
+            "name": "/ctrweb",
+        })
+        .to_string()
+    }
+
+    /// Router + state wired to a fake compose binary and a fake Docker
+    /// Engine API, plus the temp tree: `stacks/faketest/compose.yml`,
+    /// `bin/fake-compose`, `invocations.log`, `docker.sock`, `engine.log`.
+    /// The fakes live outside `stacks/` so discovery never sees them.
     struct Harness {
         state: Arc<AppState>,
         router: Router,
@@ -1165,12 +1495,7 @@ esac
         /// Marker file the fake's `ps -q --all` probe checks to decide
         /// whether the stack has containers.
         qfile: PathBuf,
-        /// Marker file that makes the fake's `stats` fail like an older
-        /// compose that rejects `--format json`.
-        sfile: PathBuf,
-        /// Marker file that flips the fake's `ps` to all-exited, as if the
-        /// stack had been stopped.
-        stopfile: PathBuf,
+        docker: FakeDocker,
         _tmp: TempDir,
     }
 
@@ -1185,32 +1510,64 @@ esac
 
             let log_path = tmp.path().join("invocations.log");
             let qfile = tmp.path().join("has-containers");
-            let sfile = tmp.path().join("stats-fail");
-            let stopfile = tmp.path().join("stopped");
-            let fake =
-                write_fake_compose(tmp.path(), &log_path, &qfile, &sfile, &stopfile);
+            let fake = write_fake_compose(tmp.path(), &log_path, &qfile);
+            let docker = FakeDocker::start(tmp.path());
 
             let cmd = stacks::ComposeCmd::new(
                 fake.to_str().unwrap(),
                 Vec::new(),
                 "Docker Compose version v9.9.9-fake",
             );
-            let state = Arc::new(AppState::new(stacks_dir, Some(cmd)));
+            // The engine connects lazily, so a fresh client against the
+            // fake socket is all it takes.
+            let docker_client = Docker::connect_with_host(&format!(
+                "unix://{}",
+                docker.socket.display()
+            ))
+            .expect("fake docker connect");
+            let engine = engine::Engine::from_docker(docker_client);
+            let state = Arc::new(AppState::new(
+                stacks_dir,
+                Some(cmd),
+                Some(Arc::new(engine)),
+            ));
             Harness {
                 state: Arc::clone(&state),
                 router: router(Arc::clone(&state)),
                 stack_dir,
                 log_path,
                 qfile,
-                sfile,
-                stopfile,
+                docker,
                 _tmp: tmp,
             }
         }
 
-        /// One background-collector pass (`compose stats` for every stack
-        /// into the cache). Tests drive the collector directly instead of
-        /// waiting on the background ticker.
+        /// A harness without an engine, for the 503 path.
+        fn without_engine() -> Self {
+            let mut h = Self::new();
+            // Replace the state with an engine-less twin; the router is
+            // rebuilt against it.
+            let tmp = &h._tmp;
+            let stacks_dir = tmp.path().join("stacks");
+            let fake = write_fake_compose(
+                tmp.path(),
+                &h.log_path,
+                &h.qfile,
+            );
+            let cmd = stacks::ComposeCmd::new(
+                fake.to_str().unwrap(),
+                Vec::new(),
+                "Docker Compose version v9.9.9-fake",
+            );
+            let state = Arc::new(AppState::new(stacks_dir, Some(cmd), None));
+            h.state = Arc::clone(&state);
+            h.router = router(Arc::clone(&state));
+            h
+        }
+
+        /// One background-collector pass (Engine API list + stats for every
+        /// stack into the cache). Tests drive the collector directly instead
+        /// of waiting on the background ticker.
         async fn collect(&self) {
             collect_usage(&self.state).await;
         }
@@ -1238,10 +1595,10 @@ esac
             std::fs::write(&self.qfile, "1").unwrap();
         }
 
-        /// Creates the marker file that flips the fake's `ps` to all-exited,
-        /// as if the stack had been stopped.
+        /// Flips the engine fixture to all-exited, as if the stack had been
+        /// stopped: no running containers, so no usage samples.
         fn mark_stopped(&self) {
-            std::fs::write(&self.stopfile, "1").unwrap();
+            self.docker.mark("stopped");
         }
     }
 
@@ -1429,25 +1786,27 @@ esac
             "expected an `up -d --remove-orphans` invocation, got {invocations:?}"
         );
 
-        // The job resampled the stack's status before finishing, so the
-        // client's post-job refresh sees the new state — and the next list
-        // poll is served from that fresh cache without spawning compose.
+        // The job resampled the stack's status before finishing — via the
+        // Engine API, not compose — so the client's post-job refresh sees
+        // the new state, and the next list poll is served from that fresh
+        // cache without new engine calls.
         assert!(
-            invocations
+            h.docker
+                .log()
                 .iter()
-                .any(|i| i.ends_with("ps --all --format json")),
-            "expected a post-action status resample, got {invocations:?}"
+                .any(|l| l.contains("/containers/json")),
+            "expected a post-action status resample, got {:?}",
+            h.docker.log()
         );
-        let before = invocations.len();
+        let before = h.docker.list_count();
         let (status, _, _) = h
             .send(request(Method::GET, "/api/stacks", "", &[]))
             .await;
         assert_eq!(status, StatusCode::OK);
-        let after = h.invocations();
         assert_eq!(
             before,
-            after.len(),
-            "the list poll must not spawn compose after the resample: {after:?}"
+            h.docker.list_count(),
+            "the list poll must not re-sample after the resample"
         );
 
         // Unknown jobs and actions are rejected.
@@ -1545,30 +1904,50 @@ esac
         assert_eq!(services[1]["running"], 0);
         assert_eq!(services[1]["states"], json!(["exited"]));
 
-        // Usage row: empty until the collector has a sample — the status
-        // poll itself must never spawn the slow `compose stats`.
+        // Usage row: empty until the collector has a sample. The status
+        // poll itself queries the engine once (the list) and spawns compose
+        // once (the service definitions) — nothing else.
         assert_eq!(s["stats"].as_array().unwrap().len(), 0);
         let invocations = h.invocations();
-        assert!(
-            !invocations
+        assert_eq!(
+            invocations
                 .iter()
-                .any(|i| i.ends_with("stats --no-stream --format json")),
-            "the status poll must not run stats: {invocations:?}"
+                .filter(|i| i.ends_with("config --services"))
+                .count(),
+            1,
+            "config should run once for the first status sample: {invocations:?}"
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains(" ps")),
+            "the status poll must not run compose ps: {invocations:?}"
+        );
+        assert_eq!(
+            h.docker.list_count(),
+            1,
+            "one engine list per status sample: {:?}",
+            h.docker.log()
+        );
+        assert_eq!(
+            h.docker.stats_count(),
+            0,
+            "the status poll must not sample usage: {:?}",
+            h.docker.log()
         );
 
         // One collector pass, then poll again: the usage row comes from
-        // the cache, `config` stays cached, and `stats` ran only inside
-        // the collector.
+        // the cache, `config` stays cached, and the engine was queried
+        // only by the collector.
         h.collect().await;
         let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let stats = v[0]["stats"].as_array().unwrap();
         assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0]["name"], "faketest-web-1");
-        assert!((stats[0]["cpu_pct"].as_f64().unwrap() - 1.5).abs() < 1e-9);
-        assert_eq!(stats[0]["mem_used"], 10 * 1024 * 1024i64);
-        assert_eq!(stats[0]["mem_limit"], 2 * 1024 * 1024 * 1024i64);
+        assert_eq!(stats[0]["name"], "ctrweb");
+        // First sample: no CPU baseline to diff against yet.
+        assert_eq!(stats[0]["cpu_pct"], 0.0);
+        assert_eq!(stats[0]["mem_used"], 10_485_760i64);
+        assert_eq!(stats[0]["mem_limit"], 2_147_483_648i64);
         assert!((stats[0]["mem_pct"].as_f64().unwrap() - 0.49).abs() < 1e-9);
 
         let invocations = h.invocations();
@@ -1581,26 +1960,23 @@ esac
             "config should run once, then be cached: {invocations:?}"
         );
         assert_eq!(
-            invocations
-                .iter()
-                .filter(|i| i.ends_with("ps --all --format json"))
-                .count(),
-            1,
-            "the second poll should be served from the status cache, not spawn ps: {invocations:?}"
+            h.docker.list_count(),
+            2,
+            "one list per status sample plus the collector pass: {:?}",
+            h.docker.log()
         );
         assert_eq!(
-            invocations
-                .iter()
-                .filter(|i| i.ends_with("stats --no-stream --format json"))
-                .count(),
+            h.docker.stats_count(),
             1,
-            "stats should run only inside the collector: {invocations:?}"
+            "stats only inside the collector, for the one running container: {:?}",
+            h.docker.log()
         );
     }
 
     /// The list endpoint serves repeated polls from the status cache — no
-    /// compose process per poll — and re-samples inline when a stack's
-    /// compose files change (the cached service list may be stale).
+    /// engine call, no compose process per poll — and re-samples inline
+    /// when a stack's compose files change (the cached service list may be
+    /// stale).
     #[tokio::test]
     async fn status_polls_hit_the_cache_until_compose_files_change() {
         let h = Harness::new();
@@ -1608,27 +1984,28 @@ esac
             h.send(request(Method::GET, "/api/stacks", "", &[]))
                 .await
         };
-        let ps_count = |h: &Harness| {
-            h.invocations()
-                .iter()
-                .filter(|i| i.ends_with("ps --all --format json"))
-                .count()
-        };
 
-        // First poll: nothing cached, so the status is sampled inline.
+        // First poll: nothing cached, so the status is sampled inline —
+        // one engine list plus one compose config.
         let (status, _, body) = poll().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap().as_array().unwrap().len(), 1);
-        assert_eq!(ps_count(&h), 1);
+        assert_eq!(h.docker.list_count(), 1);
 
-        // Second poll: cache hit — no new compose process.
+        // Second poll: cache hit — no new engine call, no compose spawn.
         let (status, _, _) = poll().await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(ps_count(&h), 1, "a warm poll must not spawn ps");
+        assert_eq!(
+            h.docker.list_count(),
+            1,
+            "a warm poll must not re-sample: {:?}",
+            h.docker.log()
+        );
 
         // Editing the compose file invalidates the entry: the next poll
-        // re-samples (config + ps). The fake's `config` output is fixed, so
-        // the service list is unchanged — the re-sample is what's asserted.
+        // re-samples (config + engine list). The fake's `config` output is
+        // fixed, so the service list is unchanged — the re-sample is what's
+        // asserted.
         std::fs::write(
             h.stack_dir.join("compose.yml"),
             "services:\n  web:\n  db:\n",
@@ -1636,7 +2013,12 @@ esac
         .unwrap();
         let (status, _, _) = poll().await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(ps_count(&h), 2, "a changed compose file must re-sample");
+        assert_eq!(
+            h.docker.list_count(),
+            2,
+            "a changed compose file must re-sample: {:?}",
+            h.docker.log()
+        );
         assert_eq!(
             h.invocations()
                 .iter()
@@ -1650,7 +2032,7 @@ esac
         // And the fresh sample is cached again.
         let (status, _, _) = poll().await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(ps_count(&h), 2);
+        assert_eq!(h.docker.list_count(), 2);
     }
 
     #[tokio::test]
@@ -1668,7 +2050,9 @@ esac
         assert_eq!(v["history"].as_array().unwrap().len(), 0);
 
         // One collector pass: the endpoint serves the latest rows plus the
-        // sample history that seeds the client's charts.
+        // sample history that seeds the client's charts. The first sample
+        // has no CPU baseline yet (0.0%); memory is served as the daemon
+        // reported it.
         h.collect().await;
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
@@ -1678,18 +2062,21 @@ esac
         assert_eq!(v["ok"], true);
         let containers = v["containers"].as_array().unwrap();
         assert_eq!(containers.len(), 1);
-        assert_eq!(containers[0]["name"], "faketest-web-1");
-        assert!((containers[0]["cpu_pct"].as_f64().unwrap() - 1.5).abs() < 1e-9);
-        assert_eq!(containers[0]["mem_used"], 10 * 1024 * 1024i64);
-        assert_eq!(containers[0]["mem_limit"], 2 * 1024 * 1024 * 1024i64);
+        assert_eq!(containers[0]["name"], "ctrweb");
+        assert_eq!(containers[0]["cpu_pct"], 0.0);
+        assert_eq!(containers[0]["mem_used"], 10_485_760i64);
+        assert_eq!(containers[0]["mem_limit"], 2_147_483_648i64);
         assert!((containers[0]["mem_pct"].as_f64().unwrap() - 0.49).abs() < 1e-9);
         let history = v["history"].as_array().unwrap();
         assert_eq!(history.len(), 1);
         assert!(history[0]["t"].as_u64().unwrap() > 0);
-        assert_eq!(history[0]["rows"][0]["name"], "faketest-web-1");
+        assert_eq!(history[0]["rows"][0]["name"], "ctrweb");
 
         // Samples accumulate across passes — a client connecting later
-        // sees the whole window, not just the newest sample.
+        // sees the whole window, not just the newest sample. The second
+        // sample carries a real CPU delta: the fixture's counters advance
+        // by 1e6 ns user / 1e8 ns system per call on 4 online CPUs, so
+        // the delta is exactly 4.0%.
         h.collect().await;
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
@@ -1697,11 +2084,13 @@ esac
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["history"].as_array().unwrap().len(), 2);
+        assert!((v["containers"][0]["cpu_pct"].as_f64().unwrap() - 4.0).abs() < 1e-9);
 
-        // A failing later pass keeps the previous samples (they age out of
-        // the window on their own) and records the error; with history to
-        // show, the endpoint keeps serving it.
-        std::fs::write(&h.sfile, "1").unwrap();
+        // A stats call that fails (the container stopped between the list
+        // and the stats fetch) is silently dropped: the sample lands
+        // empty, the previous error clears, and the earlier samples stay
+        // in the window.
+        h.docker.mark("stats-fail");
         h.collect().await;
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
@@ -1709,13 +2098,27 @@ esac
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], true);
-        assert_eq!(v["history"].as_array().unwrap().len(), 2);
+        assert_eq!(v["containers"].as_array().unwrap().len(), 0);
+        assert_eq!(v["history"].as_array().unwrap().len(), 3);
 
-        // A compose that rejects `--format json` from the start never has
-        // history: the endpoint reports the failure instead of crashing or
-        // hanging.
+        // A failing list records the error against the stack but keeps the
+        // previous samples (they age out of the window on their own); with
+        // history to show, the endpoint keeps serving it.
+        h.docker.unmark("stats-fail");
+        h.docker.mark("list-fail");
+        h.collect().await;
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["history"].as_array().unwrap().len(), 3);
+
+        // An engine that fails from the start never has history: the
+        // endpoint reports the failure instead of crashing or hanging.
         let h2 = Harness::new();
-        std::fs::write(&h2.sfile, "1").unwrap();
+        h2.docker.mark("list-fail");
         h2.collect().await;
         let (status, _, body) = h2
             .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
@@ -1723,7 +2126,13 @@ esac
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], false);
-        assert!(v["error"].as_str().unwrap().contains("stats"), "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("docker engine list failed"),
+            "{v}"
+        );
     }
 
     #[tokio::test]
@@ -1767,6 +2176,58 @@ esac
             0,
             "a stopped stack must not show stale usage"
         );
+    }
+
+    /// Without an engine connection the list endpoint cannot serve live
+    /// state: 503 with an empty array — the client retries and picks the
+    /// data up once Docker is reachable again. Nothing is sampled in the
+    /// meantime.
+    #[tokio::test]
+    async fn stacks_endpoint_503_without_an_engine() {
+        let h = Harness::without_engine();
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 0);
+        assert_eq!(
+            h.docker.list_count(),
+            0,
+            "an engine-less app must not query the engine: {:?}",
+            h.docker.log()
+        );
+    }
+
+    /// When the engine's list call fails, every stack reports `unknown`
+    /// and nothing is cached — the next poll re-samples and recovers as
+    /// soon as the engine answers again.
+    #[tokio::test]
+    async fn status_poll_reports_unknown_when_the_engine_list_fails() {
+        let h = Harness::new();
+        h.docker.mark("list-fail");
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let stacks = v.as_array().unwrap();
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0]["state"], "unknown");
+        assert_eq!(stacks[0]["services"].as_array().unwrap().len(), 0);
+
+        // The failure was not cached: with the engine answering again, the
+        // very next poll samples real state.
+        h.docker.unmark("list-fail");
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let stacks = v.as_array().unwrap();
+        assert_eq!(stacks[0]["state"], "partial");
+        assert_eq!(stacks[0]["running"], 1);
+        assert_eq!(stacks[0]["containers"], 2);
     }
 
     #[tokio::test]

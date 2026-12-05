@@ -1,5 +1,6 @@
 mod ansi;
 mod api;
+mod engine;
 mod files;
 mod stacks;
 
@@ -160,6 +161,23 @@ async fn server() -> anyhow::Result<()> {
         }
     };
 
+    // Native Docker Engine API client for live state and usage. The
+    // underlying client connects lazily, so this only fails on an
+    // unparseable DOCKER_HOST; a daemon that is down (or comes back later)
+    // surfaces per request and heals on its own — no re-probe needed.
+    let engine = match engine::Engine::connect_with_defaults() {
+        Ok(e) => {
+            tracing::info!("docker engine API available");
+            Some(Arc::new(e))
+        }
+        Err(e) => {
+            tracing::error!(
+                "docker engine connection failed: {e} — the UI will load, but stack status and usage will be unavailable"
+            );
+            None
+        }
+    };
+
     let found = stacks::discover(&stacks_dir);
     tracing::info!(
         "dockrs ready — {} stack(s) in {}",
@@ -167,16 +185,16 @@ async fn server() -> anyhow::Result<()> {
         stacks_dir.display()
     );
 
-    let state = Arc::new(api::AppState::new(stacks_dir.clone(), compose));
+    let state = Arc::new(api::AppState::new(stacks_dir.clone(), compose, engine));
     // Pick up a Docker install that happened after startup without a restart.
     api::spawn_compose_reprobe(state.clone());
-    // Background usage collector: samples `compose stats` for every stack
-    // and keeps a short history, so status/stats requests stay instant
-    // instead of spawning the (slow) stats command per poll.
+    // Background usage collector: one Engine API pass (container list +
+    // one-shot stats for the running ones) feeds a short per-stack history,
+    // so status/stats requests stay instant.
     api::spawn_stats_collector(state.clone());
-    // Background status collector: samples `compose ps` for every stack,
-    // so the list endpoint serves status from memory instead of spawning
-    // a compose process per stack per poll.
+    // Background status collector: the same Engine API list feeds every
+    // stack's status, so the list endpoint serves state from memory
+    // instead of spawning a compose process per stack per poll.
     api::spawn_status_collector(state.clone());
     let app = api::router(state);
 

@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::time::{Instant, sleep_until};
 
 use crate::ansi;
+use crate::engine;
 
 pub const COMPOSE_FILENAMES: &[&str] = &[
     "compose.yaml",
@@ -405,72 +406,7 @@ pub struct StackStatus {
     /// collector's cache (empty when it has no fresh sample). Feeds the
     /// overview cards' usage row; the detail page's usage charts use the
     /// stats endpoint, which serves the collector's sample history.
-    pub stats: Vec<ContainerStats>,
-}
-
-/// Resource usage of one container, parsed from
-/// `docker compose stats --no-stream --format json`.
-#[derive(Debug, Clone, Serialize)]
-pub struct ContainerStats {
-    /// Full container name (e.g. `mystack-web-1`).
-    pub name: String,
-    /// CPU usage in percent; 0.0 when compose reported `--` (unavailable).
-    pub cpu_pct: f64,
-    /// Memory used in bytes; `None` when compose reported `--`.
-    pub mem_used: Option<u64>,
-    /// Memory limit in bytes; `None` when compose reported `--` or the
-    /// container has no limit.
-    pub mem_limit: Option<u64>,
-    /// Memory usage in percent; 0.0 when compose reported `--`.
-    pub mem_pct: f64,
-}
-
-struct ParsedContainer {
-    service: String,
-    state: String,
-}
-
-/// Parses `docker compose ps --all --format json` output. Tolerates both a
-/// JSON array and newline-delimited objects, plus case-variant field names.
-fn nonempty(v: Option<&str>) -> Option<&str> {
-    // Compose v5 emits empty strings for absent fields; treat those as missing.
-    v.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn parse_ps(output: &str) -> Vec<ParsedContainer> {
-    let text = output.trim();
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    let mut objects: Vec<serde_json::Value> = Vec::new();
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v) if v.is_array() => objects = v.as_array().unwrap().clone(),
-        Ok(v) if v.is_object() => objects.push(v),
-        Ok(_) => {}
-        Err(_) => objects.extend(
-            text.lines()
-                .filter_map(|l| serde_json::from_str(l.trim()).ok()),
-        ),
-    }
-
-    objects
-        .into_iter()
-        .filter_map(|o| {
-            let service = field(&o, "Service", "service")?.to_string();
-            let mut state = nonempty(field(&o, "State", "state"))
-                .or_else(|| nonempty(field(&o, "Status", "status")))
-                .unwrap_or("unknown")
-                .to_string();
-            let health = nonempty(field(&o, "Health", "health"))
-                .unwrap_or("none")
-                .to_string();
-            if state == "running" && health != "none" && health != "healthy" {
-                state = health; // "starting" or "unhealthy"
-            }
-            Some(ParsedContainer { service, state })
-        })
-        .collect()
+    pub stats: Vec<engine::ContainerStats>,
 }
 
 /// True when `s` has the shape compose accepts as a service name: its own
@@ -493,104 +429,6 @@ fn parse_services(output: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| is_service_name(l))
         .map(str::to_string)
-        .collect()
-}
-
-fn field<'a>(o: &'a serde_json::Value, a: &str, b: &str) -> Option<&'a str> {
-    o.get(a)
-        .and_then(|v| v.as_str())
-        .or_else(|| o.get(b).and_then(|v| v.as_str()))
-}
-
-/// Parses a docker size string (`10MiB`, `1.5GiB`, `512B`, `300kB`) into
-/// bytes. Docker's humanizer emits decimal suffixes (kB/MB/…, base 1000)
-/// and binary ones (KiB/MiB/…, base 1024); both are accepted. `--` (compose's
-/// "unavailable" marker) and anything unparseable give `None`.
-fn parse_docker_size(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if s.is_empty() || s == "--" {
-        return None;
-    }
-    // Split the numeric prefix from the unit suffix at the first letter.
-    let cut = s.find(|c: char| c.is_ascii_alphabetic())?;
-    let (num, unit) = s.split_at(cut);
-    let value: f64 = num.trim().parse().ok()?;
-    let mult = match unit.trim().to_ascii_lowercase().as_str() {
-        "b" => 1.0,
-        "kb" | "k" => 1_000.0,
-        "mb" | "m" => 1_000.0f64.powi(2),
-        "gb" | "g" => 1_000.0f64.powi(3),
-        "tb" | "t" => 1_000.0f64.powi(4),
-        "pb" | "p" => 1_000.0f64.powi(5),
-        "kib" => 1_024.0,
-        "mib" => 1_024.0f64.powi(2),
-        "gib" => 1_024.0f64.powi(3),
-        "tib" => 1_024.0f64.powi(4),
-        "pib" => 1_024.0f64.powi(5),
-        _ => return None,
-    };
-    Some((value * mult) as u64)
-}
-
-/// Parses a compose percentage (`1.50%`, `0.00%`) into a float; `--` and
-/// garbage give `None`.
-fn parse_docker_pct(s: &str) -> Option<f64> {
-    let s = s.trim().strip_suffix('%')?.trim();
-    if s.is_empty() || s == "--" {
-        return None;
-    }
-    s.parse().ok()
-}
-
-/// Parses `docker compose stats --no-stream --format json` output: NDJSON,
-/// one object per running container (a JSON array is tolerated too). Same
-/// belt-and-braces as [`parse_ps`] — only lines that are JSON objects with
-/// a `Name` field count, so stray output can never become a phantom row.
-fn parse_stats(output: &str) -> Vec<ContainerStats> {
-    let text = output.trim();
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    let mut objects: Vec<serde_json::Value> = Vec::new();
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v) if v.is_array() => objects = v.as_array().unwrap().clone(),
-        Ok(v) if v.is_object() => objects.push(v),
-        Ok(_) => {}
-        Err(_) => objects.extend(
-            text.lines()
-                .filter_map(|l| serde_json::from_str(l.trim()).ok()),
-        ),
-    }
-
-    objects
-        .into_iter()
-        .filter_map(|o| {
-            let name = nonempty(field(&o, "Name", "name"))?.to_string();
-            let cpu_pct = field(&o, "CPUPerc", "cpuperc")
-                .and_then(parse_docker_pct)
-                .unwrap_or(0.0);
-            let mem_pct = field(&o, "MemPerc", "memperc")
-                .and_then(parse_docker_pct)
-                .unwrap_or(0.0);
-            // "10MiB / 2GiB" = used / limit; either side may be `--`.
-            let (mem_used, mem_limit) = field(&o, "MemUsage", "memusage")
-                .map(|s| {
-                    let mut parts = s.split('/');
-                    (
-                        parts.next().and_then(parse_docker_size),
-                        parts.next().and_then(parse_docker_size),
-                    )
-                })
-                .unwrap_or((None, None));
-            Some(ContainerStats {
-                name,
-                cpu_pct,
-                mem_used,
-                mem_limit,
-                mem_pct,
-            })
-        })
         .collect()
 }
 
@@ -618,77 +456,49 @@ pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
     v
 }
 
-/// Live per-container CPU/memory usage for a stack, via
-/// `docker compose stats --no-stream --format json` (needs compose ≥ v2.21).
-/// `Err` when compose could not be run at all or exited non-zero — older
-/// compose versions reject the `--format` flag, and callers degrade
-/// gracefully instead of failing the whole request.
-///
-/// Only the background usage collector calls this: a stats run takes a
-/// second or two, so it must never sit on a request's critical path.
-pub async fn stack_stats(cmd: &ComposeCmd, stack: &Stack) -> Result<Vec<ContainerStats>> {
-    let args = [
-        "stats".to_string(),
-        "--no-stream".to_string(),
-        "--format".to_string(),
-        "json".to_string(),
-    ];
-    let out = cmd.run(stack, &args, Duration::from_secs(10)).await?;
-    if !out.ok {
-        let detail = out.output.trim();
-        let detail = detail.lines().next().unwrap_or("");
-        anyhow::bail!("`{} stats` failed: {}", cmd.bin, detail);
+/// The service names a stack defines, via `docker compose config
+/// --services`. `None` when the call failed (compose missing, bad file,
+/// timeout) — callers treat that as "unknown" and do not cache it, so a
+/// transient error doesn't stick around until the compose file changes.
+pub async fn config_services(cmd: &ComposeCmd, stack: &Stack) -> Option<Vec<String>> {
+    let cfg_args = ["config".to_string(), "--services".to_string()];
+    let cfg = cmd.run(stack, &cfg_args, Duration::from_secs(15)).await.ok()?;
+    if !cfg.ok {
+        return None;
     }
-    Ok(parse_stats(&out.stdout))
+    Some(parse_services(&cfg.stdout))
 }
 
-/// Status of a stack for the UI. `defined` may carry a cached list of
-/// service names (from `docker compose config --services`, see
-/// [`compose_fingerprint`]); when `Some`, the config call is skipped.
-/// Returns the status plus the freshly computed service list to cache —
-/// `Some` only when the config call succeeded; failed calls are not cached
-/// so a transient error doesn't stick around until the file changes.
+/// Status of a stack for the UI, aggregated from the engine's container
+/// list: `defined` carries the stack's service names (from
+/// [`config_services`], usually cached), `containers` the engine-reported
+/// containers of this stack (already filtered by project by the caller).
 ///
-/// Usage is deliberately *not* part of this: the slow `compose stats` run
-/// belongs to the background collector (see `api::collect_usage`), and the
-/// list endpoint overlays its cached sample onto the status.
-pub async fn stack_status(
-    cmd: &ComposeCmd,
-    stack: &Stack,
-    defined: Option<Vec<String>>,
-) -> (StackStatus, Option<Vec<String>>) {
-    let ps_args = [
-        "ps".to_string(),
-        "--all".to_string(),
-        "--format".to_string(),
-        "json".to_string(),
-    ];
-
-    let (defined, to_cache) = match defined {
-        Some(d) => (d, None),
-        None => {
-            let cfg_args = ["config".to_string(), "--services".to_string()];
-            let cfg = cmd.run(stack, &cfg_args, Duration::from_secs(15)).await;
-            let computed = match cfg {
-                Ok(o) if o.ok => Some(parse_services(&o.stdout)),
-                _ => None,
-            };
-            let defined = computed.clone().unwrap_or_default();
-            (defined, computed)
-        }
-    };
-
-    let ps = cmd.run(stack, &ps_args, Duration::from_secs(15)).await;
-    let containers = parse_ps(ps.as_ref().map(|o| o.stdout.as_str()).unwrap_or(""));
-
+/// A container counts toward `running` only when its display state is
+/// exactly `running` — `unhealthy` and `starting` containers are up but
+/// not healthy, and the old compose-based aggregation never counted them.
+/// Containers without a service label are skipped (they cannot be placed
+/// on a service row).
+///
+/// Usage is deliberately *not* part of this: it belongs to the background
+/// collector (see `api::collect_usage`), and the list endpoint overlays
+/// its cached sample onto the status.
+pub fn aggregate_status(
+    name: &str,
+    defined: &[String],
+    containers: &[engine::ContainerInfo],
+) -> StackStatus {
     let mut services: Vec<ServiceStatus> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    for name in &defined {
-        let i = slot(&mut services, &mut index, name, true);
+    for svc in defined {
+        let i = slot(&mut services, &mut index, svc, true);
         services[i].defined = true;
     }
-    for c in &containers {
-        let i = slot(&mut services, &mut index, &c.service, false);
+    for c in containers {
+        let Some(service) = c.service.as_deref() else {
+            continue; // no service label: cannot place it on a row
+        };
+        let i = slot(&mut services, &mut index, service, false);
         services[i].containers += 1;
         if c.state == "running" {
             services[i].running += 1;
@@ -708,17 +518,31 @@ pub async fn stack_status(
         StackState::Partial
     };
 
-    let status = StackStatus {
-        name: stack.name.clone(),
+    StackStatus {
+        name: name.to_string(),
         state,
         services,
         running,
         containers: total,
         // Filled in by the list endpoint from the collector's cache; see
-        // the field docs and `stack_status`'s own.
+        // the field docs.
         stats: Vec::new(),
-    };
-    (status, to_cache)
+    }
+}
+
+/// Status for a stack the engine cannot report on right now (no engine
+/// connection, list call failed): "unknown" with no service detail. The
+/// status cache is *not* written for these, so the next poll re-samples
+/// and recovers as soon as the engine answers again.
+pub fn unknown_status(name: &str) -> StackStatus {
+    StackStatus {
+        name: name.to_string(),
+        state: StackState::Unknown,
+        services: Vec::new(),
+        running: 0,
+        containers: 0,
+        stats: Vec::new(),
+    }
 }
 
 fn slot(
@@ -993,36 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_ps_array() {
-        let json = r#"[
-            {"Name":"a-1","Service":"web","State":"running","Health":"healthy"},
-            {"Name":"db-1","Service":"db","State":"exited","Health":"none"}
-        ]"#;
-        let v = parse_ps(json);
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[0].service, "web");
-        assert_eq!(v[0].state, "running");
-        assert_eq!(v[1].state, "exited");
-    }
-
-    #[test]
-    fn parse_ps_ndjson_and_unhealthy() {
-        let text = "{\"Service\":\"a\",\"State\":\"running\",\"Health\":\"unhealthy\"}\n{\"Service\":\"b\",\"State\":\"running\",\"Health\":\"healthy\"}";
-        let v = parse_ps(text);
-        assert_eq!(v[0].state, "unhealthy");
-        assert_eq!(v[1].state, "running");
-    }
-
-    #[test]
-    fn parse_ps_empty_fields_treated_as_missing() {
-        // Compose v5 emits "" for absent Health/State fields.
-        let json = r#"{"Service":"web","State":"running","Health":""}"#;
-        let v = parse_ps(json);
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].state, "running");
-    }
-
-    #[test]
     fn parse_services_keeps_only_real_service_names() {
         // Plain output: one name per line, blanks ignored.
         assert_eq!(parse_services("web\ndb\n\n"), ["web", "db"]);
@@ -1045,95 +839,102 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_ps_ignores_log_lines_mixed_with_ndjson() {
-        // Even if a log line rides along with the NDJSON output, only the
-        // JSON objects with a Service field count as containers.
-        let text = concat!(
-            "time=2026-12-04T09:00:00.000Z level=info msg=\"starting\"\n",
-            "{\"Service\":\"web\",\"State\":\"running\"}\n",
-        );
-        let v = parse_ps(text);
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].service, "web");
+    /// An engine-reported container of the `ft` project.
+    fn info(service: Option<&str>, state: &str) -> engine::ContainerInfo {
+        engine::ContainerInfo {
+            id: format!("id-{}", service.unwrap_or("none")),
+            name: format!("ft-{}-1", service.unwrap_or("x")),
+            service: service.map(str::to_string),
+            project: Some("ft".to_string()),
+            state: state.to_string(),
+            running: state == "running",
+        }
     }
 
     #[test]
-    fn parse_docker_size_handles_decimal_and_binary_units() {
-        // Binary (KiB/MiB/…): base 1024.
-        assert_eq!(parse_docker_size("10MiB"), Some(10 * 1024 * 1024));
-        assert_eq!(parse_docker_size("2GiB"), Some(2 * 1024 * 1024 * 1024));
-        // Decimal (kB/MB/…): base 1000, fractions allowed.
-        assert_eq!(parse_docker_size("300kB"), Some(300_000));
-        assert_eq!(parse_docker_size("1.5GB"), Some(1_500_000_000));
-        assert_eq!(parse_docker_size("512B"), Some(512));
-        // Whitespace is tolerated; unavailable/missing markers are None.
-        assert_eq!(parse_docker_size("  10MiB "), Some(10 * 1024 * 1024));
-        assert_eq!(parse_docker_size("--"), None);
-        assert_eq!(parse_docker_size(""), None);
-        assert_eq!(parse_docker_size("garbage"), None);
-        assert_eq!(parse_docker_size("10XB"), None);
+    fn aggregate_counts_running_and_partial() {
+        let defined = ["web".to_string(), "db".to_string()];
+        let containers = [info(Some("web"), "running"), info(Some("db"), "exited")];
+        let s = aggregate_status("ft", &defined, &containers);
+        assert_eq!(s.state, StackState::Partial);
+        assert_eq!(s.running, 1);
+        assert_eq!(s.containers, 2);
+        // Defined services keep their slots even with no container.
+        assert_eq!(s.services.len(), 2);
+        assert!(s.services.iter().all(|sv| sv.defined));
+        assert_eq!(s.services[0].states, ["running"]);
+        assert_eq!(s.services[1].states, ["exited"]);
     }
 
     #[test]
-    fn parse_docker_pct_parses_plain_percents() {
-        assert_eq!(parse_docker_pct("1.50%"), Some(1.5));
-        assert_eq!(parse_docker_pct("0.00%"), Some(0.0));
-        assert_eq!(parse_docker_pct("  42% "), Some(42.0));
-        // Compose's "unavailable" marker and malformed input give None.
-        assert_eq!(parse_docker_pct("--"), None);
-        assert_eq!(parse_docker_pct("1.50"), None); // missing %
-        assert_eq!(parse_docker_pct("abc%"), None);
+    fn aggregate_defined_but_absent_is_stopped() {
+        let defined = ["web".to_string()];
+        let s = aggregate_status("ft", &defined, &[]);
+        assert_eq!(s.state, StackState::Stopped);
+        assert_eq!(s.containers, 0);
+        assert_eq!(s.services[0].name, "web");
+        assert!(s.services[0].defined);
     }
 
     #[test]
-    fn parse_stats_parses_ndjson_rows() {
-        let text = concat!(
-            "{\"Name\":\"mystack-web-1\",\"CPUPerc\":\"1.50%\",\"MemUsage\":\"10MiB / 2GiB\",\"MemPerc\":\"0.49%\"}\n",
-            "{\"Name\":\"mystack-db-1\",\"CPUPerc\":\"0.00%\",\"MemUsage\":\"512MiB / 1GiB\",\"MemPerc\":\"50.00%\"}\n",
-        );
-        let v = parse_stats(text);
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[0].name, "mystack-web-1");
-        assert!((v[0].cpu_pct - 1.5).abs() < 1e-9);
-        assert_eq!(v[0].mem_used, Some(10 * 1024 * 1024));
-        assert_eq!(v[0].mem_limit, Some(2 * 1024 * 1024 * 1024));
-        assert!((v[0].mem_pct - 0.49).abs() < 1e-9);
-        // Second row: same shape, different numbers.
-        assert_eq!(v[1].mem_used, Some(512 * 1024 * 1024));
-        assert_eq!(v[1].mem_limit, Some(1024 * 1024 * 1024));
+    fn aggregate_observed_service_without_definition_gets_a_slot() {
+        // A container whose service is not in the (possibly stale) defined
+        // list still shows up — as an undefined row.
+        let containers = [info(Some("ghost"), "running")];
+        let s = aggregate_status("ft", &[], &containers);
+        assert_eq!(s.state, StackState::Running); // 1 of 1 running
+        assert_eq!(s.services.len(), 1);
+        assert!(!s.services[0].defined);
+        assert_eq!(s.services[0].name, "ghost");
     }
 
     #[test]
-    fn parse_stats_handles_unavailable_and_malformed() {
-        // `--` (compose's "stats not available yet") must not panic: cpu
-        // falls back to 0.0, memory to None.
-        let text = "{\"Name\":\"web-1\",\"CPUPerc\":\"--\",\"MemUsage\":\"-- / --\",\"MemPerc\":\"--\"}";
-        let v = parse_stats(text);
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].cpu_pct, 0.0);
-        assert_eq!(v[0].mem_pct, 0.0);
-        assert_eq!(v[0].mem_used, None);
-        assert_eq!(v[0].mem_limit, None);
+    fn aggregate_skips_containers_without_a_service() {
+        let defined = ["web".to_string()];
+        let mut orphan = info(Some("web"), "running");
+        orphan.service = None;
+        let s = aggregate_status("ft", &defined, &[orphan]);
+        // The only container has no service label: nothing observed, so the
+        // stack reads as stopped — no phantom row is created for it.
+        assert_eq!(s.state, StackState::Stopped);
+        assert_eq!(s.containers, 0);
+        assert_eq!(s.services.len(), 1);
+        assert!(s.services[0].states.is_empty());
+    }
 
-        // A JSON array is tolerated too (some compose versions).
-        let arr = "[{\"Name\":\"a-1\",\"CPUPerc\":\"2%\",\"MemUsage\":\"1MB / 10MB\",\"MemPerc\":\"10%\"}]";
-        assert_eq!(parse_stats(arr).len(), 1);
+    #[test]
+    fn aggregate_unhealthy_and_starting_do_not_count_as_running() {
+        let defined = ["web".to_string(), "db".to_string()];
+        let containers = [
+            info(Some("web"), "unhealthy"),
+            info(Some("db"), "starting"),
+        ];
+        let s = aggregate_status("ft", &defined, &containers);
+        // Up but not healthy: containers exist, none counts as running —
+        // strict parity with the compose-based aggregation.
+        assert_eq!(s.state, StackState::Stopped);
+        assert_eq!(s.containers, 2);
+        assert_eq!(s.running, 0);
+        assert_eq!(s.services[0].states, ["unhealthy"]);
+        assert_eq!(s.services[1].states, ["starting"]);
+    }
 
-        // Stray non-JSON lines and rows without a Name are skipped.
-        let noisy = concat!(
-            "WARN[0000] something\n",
-            "{\"Name\":\"web-1\",\"CPUPerc\":\"1%\",\"MemUsage\":\"1MB / 10MB\",\"MemPerc\":\"10%\"}\n",
-            "not json\n",
-            "{\"CPUPerc\":\"1%\"}\n",
-        );
-        let v = parse_stats(noisy);
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].name, "web-1");
+    #[test]
+    fn aggregate_without_services_is_unknown() {
+        let s = aggregate_status("ft", &[], &[]);
+        assert_eq!(s.state, StackState::Unknown);
+        assert_eq!(s.services.len(), 0);
+    }
 
-        // Empty output → no rows.
-        assert!(parse_stats("").is_empty());
-        assert!(parse_stats("   \n ").is_empty());
+    #[test]
+    fn unknown_status_is_unknown_without_detail() {
+        let s = unknown_status("ft");
+        assert_eq!(s.name, "ft");
+        assert_eq!(s.state, StackState::Unknown);
+        assert!(s.services.is_empty());
+        assert_eq!(s.running, 0);
+        assert_eq!(s.containers, 0);
+        assert!(s.stats.is_empty());
     }
 
     #[test]
