@@ -158,47 +158,92 @@ pub fn spawn_compose_reprobe(state: Arc<AppState>) {
     });
 }
 
-/// One collector pass: a single Engine API list plus one-shot stats for
-/// every running container, grouped per discovered stack and merged into
-/// the cache. A failed list records the error against every discovered
-/// stack and keeps their previous samples (they age out of the window on
-/// their own); stacks that disappeared are dropped. Public so tests can
-/// drive a pass instead of waiting on the background ticker.
-pub async fn collect_usage(state: &Arc<AppState>) {
-    let Some(engine) = state.engine() else {
-        return; // no engine; requests report 503 until Docker is reachable
-    };
+/// One collector tick: the body of [`spawn_collector`]'s loop, split out
+/// so tests can drive a pass instead of waiting on the background ticker.
+/// A single Engine API list feeds both caches — every discovered stack's
+/// status and the per-stack usage window. The usage half runs only while
+/// a client is active (idle: it stops and the window ages out); the
+/// status half runs at full rate while active and, once idle, at most
+/// every `IDLE_STATUS_COLLECT_MS`.
+async fn collect_tick(state: &Arc<AppState>) {
+    let active = state.is_active();
+    // Active clients get both halves at full rate; while idle the status
+    // half runs at the slow interval and the usage half is stopped.
+    // (`status_due` is always true while active.)
+    if !active && !state.status_due(now_ms()) {
+        return;
+    }
     let found = state.discover();
+    // Any pass — even one that finds no engine — counts for the idle
+    // gate's spacing, so background passes stay paced like the inline
+    // ones (see `sample_statuses`).
+    state.last_status_sample.store(now_ms(), Ordering::Relaxed);
+    let Some(engine) = state.engine() else {
+        state.prune_caches(&found);
+        return;
+    };
     let containers = match engine.list_containers().await {
-        Ok(c) => c,
+        Ok(c) => Arc::new(c),
         Err(e) => {
-            let err = format!("docker engine list failed: {e}");
-            let mut cache = state
-                .stats_cache
-                .lock()
-                .expect("stats cache mutex poisoned");
-            for stack in &found {
-                cache
-                    .entry(stack.name.clone())
-                    .or_default()
-                    .error = Some(err.clone());
+            tracing::debug!("engine list failed: {e}");
+            // The status half caches nothing (the next poll re-samples);
+            // the usage half keeps its previous samples but records the
+            // error — but only when it would have sampled at all (idle:
+            // it is stopped).
+            if active {
+                record_list_error(
+                    state,
+                    &found,
+                    &format!("docker engine list failed: {e}"),
+                );
             }
-            let seen: std::collections::BTreeSet<String> =
-                found.iter().map(|s| s.name.clone()).collect();
-            cache.retain(|name, _| seen.contains(name));
+            state.prune_caches(&found);
             return;
         }
     };
+    if active {
+        merge_usage(state, &engine, &found, &containers).await;
+    }
+    sample_statuses_with(state, &found, Arc::clone(&containers)).await;
+    state.prune_caches(&found);
+}
 
-    // Group the usage rows per stack through the containers' compose
-    // project labels; a row whose container has no project label cannot
-    // be placed on a stack and is dropped.
+/// Records a failed Engine API list against every discovered stack in the
+/// usage cache and keeps their previous samples (they age out of the
+/// window on their own); stacks that disappeared are dropped.
+fn record_list_error(state: &AppState, found: &[stacks::Stack], err: &str) {
+    let mut cache = state
+        .stats_cache
+        .lock()
+        .expect("stats cache mutex poisoned");
+    for stack in found {
+        cache
+            .entry(stack.name.clone())
+            .or_default()
+            .error = Some(err.to_string());
+    }
+    let seen: std::collections::BTreeSet<String> =
+        found.iter().map(|s| s.name.clone()).collect();
+    cache.retain(|name, _| seen.contains(name));
+}
+
+/// Groups a freshly listed container set into per-stack usage rows and
+/// merges the samples into the cache: one-shot stats for every running
+/// container, grouped per discovered stack through the compose project
+/// labels. A row whose container has no project label cannot be placed on
+/// a stack and is dropped.
+async fn merge_usage(
+    state: &Arc<AppState>,
+    engine: &engine::Engine,
+    found: &[stacks::Stack],
+    containers: &[engine::ContainerInfo],
+) {
     let project_of: HashMap<&str, &str> = containers
         .iter()
         .filter_map(|c| Some((c.name.as_str(), c.project.as_deref()?)))
         .collect();
     let mut grouped: HashMap<String, Vec<engine::ContainerStats>> = HashMap::new();
-    for row in engine.sample_stats(&containers).await {
+    for row in engine.sample_stats(containers).await {
         if let Some(project) = project_of.get(row.name.as_str()) {
             grouped.entry((*project).to_string()).or_default().push(row);
         }
@@ -210,7 +255,7 @@ pub async fn collect_usage(state: &Arc<AppState>) {
         .stats_cache
         .lock()
         .expect("stats cache mutex poisoned");
-    for stack in &found {
+    for stack in found {
         let entry = cache.entry(stack.name.clone()).or_default();
         entry.error = None;
         // Stacks with nothing running still get an (empty) sample so the
@@ -254,33 +299,11 @@ fn cached_usage(state: &AppState, name: &str) -> Option<UsageView> {
     })
 }
 
-/// Spawns the background usage collector: every `STATS_COLLECT_MS` it
-/// samples the Engine API for all containers and keeps a short per-stack
-/// history that the API serves. The first tick fires immediately, so the
-/// cache is warm moments after startup; later ticks that fall behind are
-/// delayed, never piled up. While idle (no API request for `IDLE_AFTER_MS`)
-/// sampling stops entirely — the window ages out on its own, and the first
-/// request restarts it on the next tick.
-pub fn spawn_stats_collector(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_millis(STATS_COLLECT_MS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if !state.is_active() {
-                continue;
-            }
-            collect_usage(&state).await;
-        }
-    });
-}
-
 /// One status-sampling pass: a single Engine API list for all containers,
 /// grouped per stack through the compose project label and aggregated
 /// with the fingerprint-cached service lists (`compose config --services`
 /// spawns only on cache miss). Results are stored in the status cache.
-/// Driven by the background ticker and, inline, by `list_stacks` for
+/// Driven by the background collector and, inline, by `list_stacks` for
 /// stacks the cache can't serve (never sampled, compose files edited,
 /// entry aged out) and by stack actions, which resample so the client's
 /// post-job refresh sees the new state. Returns the sampled statuses.
@@ -314,12 +337,23 @@ pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> 
                 .collect();
         }
     };
+    sample_statuses_with(state, found, Arc::new(containers)).await
+}
 
+/// The aggregation half of [`sample_statuses`]: groups an already-fetched
+/// container list per stack and caches the result. The background
+/// collector drives this directly with the list it shares with the usage
+/// half; [`sample_statuses`] wraps it with the list fetch for inline
+/// callers.
+async fn sample_statuses_with(
+    state: &Arc<AppState>,
+    found: &[stacks::Stack],
+    containers: Arc<Vec<engine::ContainerInfo>>,
+) -> Vec<stacks::StackStatus> {
     // Attach cached service lists (skips `compose config` while the compose
     // files are unchanged); the cache guard lives in a sync helper so the
     // handler's future stays Send.
     let tasks = state.cached_defined(found);
-    let containers = Arc::new(containers);
 
     let mut handles = Vec::with_capacity(tasks.len());
     for (stack, fp, defined) in tasks {
@@ -386,26 +420,28 @@ pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> 
     out
 }
 
-/// Spawns the background status collector: every `STATUS_COLLECT_MS` it
-/// re-samples the Engine API for every discovered stack, so the list
-/// endpoint can serve status from memory instead of spawning a compose
-/// process per stack per poll. The first tick fires immediately, so the
-/// cache is warm moments after startup. While idle (no API request for
-/// `IDLE_AFTER_MS`) sampling slows to `IDLE_STATUS_COLLECT_MS` and the
-/// first request picks the full rate back up on the next tick.
-pub fn spawn_status_collector(state: Arc<AppState>) {
+/// Spawns the background collector: every `COLLECT_MS` it re-samples the
+/// Engine API once — a single container list plus one-shot stats for the
+/// running ones — and feeds both caches from it: every stack's status
+/// (so the list endpoint serves state from memory instead of spawning a
+/// compose process per stack per poll) and a short per-stack usage
+/// history (so the Usage tab is instant too). One list per tick, no
+/// status/usage skew between the two caches. The first tick fires
+/// immediately, so the caches are warm moments after startup; later ticks
+/// that fall behind are delayed, never piled up.
+///
+/// Idle backoff: while no API request has arrived for `IDLE_AFTER_MS`,
+/// usage sampling stops entirely (the window ages out on its own) and
+/// status sampling slows to `IDLE_STATUS_COLLECT_MS`; the first request
+/// picks the full rate back up on the next tick.
+pub fn spawn_collector(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut ticker =
-            tokio::time::interval(std::time::Duration::from_millis(STATUS_COLLECT_MS));
+            tokio::time::interval(std::time::Duration::from_millis(COLLECT_MS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if !state.status_due(now_ms()) {
-                continue;
-            }
-            let found = state.discover();
-            sample_statuses(&state, &found).await;
-            state.prune_caches(&found);
+            collect_tick(&state).await;
         }
     });
 }
@@ -482,27 +518,21 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// How often the background collector samples container usage via the
-/// Engine API (one list plus one-shot stats for the running containers).
-/// A tick that falls behind is delayed rather than piled up; clients read
-/// whatever the collector last saw.
-const STATS_COLLECT_MS: u64 = 2000;
+/// How often the background collector samples the Engine API: one list
+/// plus one-shot stats for the running containers, feeding both the
+/// status and the usage caches. A tick that falls behind is delayed
+/// rather than piled up; clients read whatever the collector last saw.
+const COLLECT_MS: u64 = 2000;
 
 /// Sliding window of usage samples kept per stack. Matches the client's
 /// chart window, so a client that opens the Usage tab mid-session sees the
 /// recent past instead of a chart that fills up over two minutes.
 const STATS_WINDOW_MS: u64 = 120_000;
 
-/// How often the background status collector re-samples the Engine API for
-/// every discovered stack. The list call is a single fast HTTP round-trip,
-/// so status gets its own ticker and the list endpoint serves state from
-/// memory instead of spawning a compose process per stack per poll.
-const STATUS_COLLECT_MS: u64 = 2000;
-
 /// A status entry older than this is treated as stale and re-sampled inline
 /// by the list endpoint — self-healing if the collector task died or keeps
-/// failing (five missed ticks at `STATUS_COLLECT_MS`).
-const STATUS_MAX_AGE_MS: u64 = STATUS_COLLECT_MS * 5;
+/// failing (five missed ticks at `COLLECT_MS`).
+const STATUS_MAX_AGE_MS: u64 = COLLECT_MS * 5;
 
 /// A server that sees no API request for this long counts as idle: the
 /// background collectors back off (status sampling slows to
@@ -510,8 +540,7 @@ const STATUS_MAX_AGE_MS: u64 = STATUS_COLLECT_MS * 5;
 /// The UI polls every couple of seconds while a tab is open, so idle means
 /// "nobody is watching" — a closed dashboard, or a background tab whose
 /// polling the browser throttles. The first request wakes the collectors
-/// on their next tick, at most `STATUS_COLLECT_MS` / `STATS_COLLECT_MS`
-/// away.
+/// on their next tick, at most `COLLECT_MS` away.
 const IDLE_AFTER_MS: u64 = 15_000;
 
 /// How often the status collector samples while idle. Slow enough that an
@@ -589,11 +618,11 @@ pub struct AppState {
     /// is unchanged — see `stacks::compose_fingerprint`.
     defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, Vec<String>)>>,
     /// Per-stack usage history gathered by the background collector
-    /// (`spawn_stats_collector`): stack name → recent samples. Status and
+    /// (`spawn_collector`): stack name → recent samples. Status and
     /// stats requests read from here and never sample themselves.
     stats_cache: Mutex<HashMap<String, StatsEntry>>,
     /// Per-stack status gathered by the background collector
-    /// (`spawn_status_collector`): stack name → last status sample
+    /// (`spawn_collector`): stack name → last status sample
     /// (Engine API list aggregated per stack). The list endpoint serves
     /// status from here and only samples inline for stacks the cache
     /// can't serve (never seen, compose files edited, or entry aged past
@@ -636,7 +665,7 @@ impl AppState {
 
     /// Records client activity — the request middleware calls this for
     /// every request but the health probe. Wakes the idle collectors:
-    /// their next tick (at most `STATUS_COLLECT_MS` / `STATS_COLLECT_MS`
+    /// their next tick (at most `COLLECT_MS`
     /// away) samples at full rate again.
     fn note_activity(&self) {
         self.last_activity.store(now_ms(), Ordering::Relaxed);
@@ -1785,11 +1814,12 @@ esac
             h
         }
 
-        /// One background-collector pass (Engine API list + stats for every
-        /// stack into the cache). Tests drive the collector directly instead
-        /// of waiting on the background ticker.
+        /// One background-collector pass (the same tick the ticker runs:
+        /// one Engine API list feeding both the status and the usage
+        /// caches). Tests drive the collector directly instead of waiting
+        /// on the background ticker.
         async fn collect(&self) {
-            collect_usage(&self.state).await;
+            collect_tick(&self.state).await;
         }
 
         /// One request through a clone of the router; returns the response

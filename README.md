@@ -90,7 +90,7 @@ consecutive samples. A client that opens (or reconnects to) the Usage tab
 immediately sees the recent past instead of a chart that fills up over two
 minutes.
 
-Both collectors back off when nobody is watching: with no API request for
+The collector backs off when nobody is watching: with no API request for
 a few seconds, status sampling slows to every 10s and usage sampling stops
 entirely; the first request resumes full-rate sampling within a tick.
 

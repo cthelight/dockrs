@@ -129,7 +129,7 @@ plus one-shot stats for the running containers. `docker compose` is invoked
 only to map containers to stacks (`config --services`, cached until the
 compose files change) and to run real actions (start/stop/restart/update/
 down, log streaming). When no client has hit the API for a few seconds the
-collectors back off — status sampling slows to every 10 s and usage
+collector backs off — status sampling slows to every 10 s and usage
 sampling stops — so an unattended dockrs stays nearly silent; the first
 request brings full-rate sampling back within a tick.
 
@@ -138,7 +138,7 @@ request brings full-rate sampling back within a tick.
 │                                                                     │
 │  /dockrs ────────────── static Rust binary (musl)                   │
 │    ├── axum HTTP server + embedded UI                               │
-│    ├── background collectors: Engine API status + usage             │
+│    ├── background collector: Engine API status + usage              │
 │    └── `dockrs health` subcommand (container HEALTHCHECK)           │
 │                                                                     │
 │  /docker-compose ────── static Go binary (sha256-verified)          │

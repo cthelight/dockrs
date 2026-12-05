@@ -521,7 +521,7 @@ pub async fn config_services(cmd: &ComposeCmd, stack: &Stack) -> Option<Vec<Stri
 /// on a service row).
 ///
 /// Usage is deliberately *not* part of this: it belongs to the background
-/// collector (see `api::collect_usage`), and the list endpoint overlays
+/// collector (see `api::collect_tick`), and the list endpoint overlays
 /// its cached sample onto the status.
 pub fn aggregate_status(
     name: &str,

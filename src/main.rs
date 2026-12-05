@@ -188,14 +188,11 @@ async fn server() -> anyhow::Result<()> {
     let state = Arc::new(api::AppState::new(stacks_dir.clone(), compose, engine));
     // Pick up a Docker install that happened after startup without a restart.
     api::spawn_compose_reprobe(state.clone());
-    // Background usage collector: one Engine API pass (container list +
-    // one-shot stats for the running ones) feeds a short per-stack history,
-    // so status/stats requests stay instant.
-    api::spawn_stats_collector(state.clone());
-    // Background status collector: the same Engine API list feeds every
-    // stack's status, so the list endpoint serves state from memory
-    // instead of spawning a compose process per stack per poll.
-    api::spawn_status_collector(state.clone());
+    // Background collector: one Engine API pass per tick (container list +
+    // one-shot stats for the running ones) feeds both caches — every
+    // stack's status and a short per-stack usage history — so status,
+    // list, and stats requests all stay instant.
+    api::spawn_collector(state.clone());
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
