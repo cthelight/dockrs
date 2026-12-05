@@ -99,7 +99,11 @@ entirely; the first request resumes full-rate sampling within a tick.
 - **Overview** — a card grid, one card per stack, with a per-stack state
   pill, per-service status, and a live **CPU / memory usage row** (the
   background collector's latest sample, so cards never wait on the
-  daemon); **Down** asks for confirmation before removing
+  daemon). Service rows are interactive too: hovering reveals the
+  per-service **start / stop / restart / terminal** icons, and clicking
+  the row itself opens a menu of the same controls plus a **Logs of …**
+  entry that deep-links to the detail page with the log filter preset
+  to that service. **Down** asks for confirmation before removing
   containers; the **+** button (or `n`) creates a new stack from the UI
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
