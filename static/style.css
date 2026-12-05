@@ -156,8 +156,10 @@ header {
   padding: 14px 28px;
   border-bottom: 1px solid var(--border-soft);
   background: var(--header-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(14px) saturate(1.5);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  /* Hairline of light along the very top, the classic frosted-header edge. */
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .brand { display: flex; gap: 12px; align-items: center; }
@@ -169,7 +171,10 @@ header {
   background: linear-gradient(135deg, var(--accent), #7c5bff);
   display: grid;
   place-items: center;
-  box-shadow: 0 4px 16px rgba(79, 140, 255, 0.25);
+  /* Inner top light + colored drop glow: the tile reads as a physical object. */
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 16px rgba(79, 140, 255, 0.25);
 }
 
 h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
@@ -222,7 +227,7 @@ h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
 
 #search::placeholder { color: var(--text-faint); }
 #search:hover { border-color: var(--btn-hover-border); }
-#search:focus { width: 230px; border-color: var(--accent); outline: none; }
+#search:focus { width: 230px; border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
 #search:focus-visible { outline: none; }
 
 /* ---------- banner ---------- */
@@ -268,15 +273,20 @@ h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
   display: flex;
   flex-direction: column;
   gap: 14px;
-  box-shadow: var(--card-shadow);
+  box-shadow: var(--card-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.03);
   transition: border-color 0.15s, background 0.15s, transform 0.15s, box-shadow 0.15s;
 }
 
 .card:hover {
   border-color: var(--card-hover-border);
   background: var(--card-hover);
-  transform: translateY(-1px);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+  transform: translateY(-2px);
+  /* The lift is tinted with the stack's state color, so hovering a running
+     stack glows green, a stopped one red — motion and meaning together. */
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.18),
+    0 4px 18px color-mix(in srgb, var(--state, var(--accent)) 14%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.03);
 }
 
 /* State accent: a thin glowing edge along the card's top, colored by the
@@ -290,6 +300,8 @@ h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
   height: 2px;
   background: var(--state, transparent);
   opacity: 0.9;
+  /* The edge bleeds a soft halo into the card, like an LED strip. */
+  box-shadow: 0 1px 8px color-mix(in srgb, var(--state, transparent) 45%, transparent);
 }
 
 .card.state-running { --state: var(--green); }
@@ -510,11 +522,11 @@ a.btn { text-decoration: none; }
 .btn:active:not(:disabled) { transform: translateY(1px); }
 
 .btn.primary {
-  background: var(--accent-soft);
+  background: linear-gradient(180deg, var(--accent-soft), color-mix(in srgb, var(--accent-soft) 70%, transparent));
   border-color: var(--accent-border);
   color: var(--accent);
 }
-.btn.primary:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-bright); border-color: var(--accent); }
+.btn.primary:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-bright); border-color: var(--accent); box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 22%, transparent); }
 
 .btn.danger:hover:not(:disabled) { color: var(--red); border-color: rgba(255, 93, 93, 0.4); background: rgba(255, 93, 93, 0.07); }
 
@@ -566,7 +578,7 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
   transition: border-color 0.15s ease, width 0.15s ease;
 }
 .toolbar-input::placeholder { color: var(--text-faint); }
-.toolbar-input:focus { border-color: var(--accent); outline: none; width: 190px; }
+.toolbar-input:focus { border-color: var(--accent); outline: none; width: 190px; box-shadow: 0 0 0 3px var(--accent-soft); }
 .toolbar-input:focus-visible { outline: none; }
 
 /* ---------- empty state ---------- */
@@ -587,8 +599,9 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
   height: 84px;
   margin: 0 auto;
   border-radius: 22px;
-  background: var(--card);
+  background: linear-gradient(180deg, var(--card), var(--bg-soft));
   border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), var(--card-shadow);
   display: grid;
   place-items: center;
   color: var(--text-faint);
@@ -602,7 +615,7 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 22px;
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 /* The dialog panel takes programmatic focus when it opens — the keyboard and
@@ -658,11 +671,11 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
 
 .add-input::placeholder { color: var(--text-faint); }
 .add-input:hover { border-color: var(--btn-hover-border); }
-.add-input:focus { border-color: var(--accent); outline: none; }
+.add-input:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
 .add-input:focus-visible { outline: none; }
 /* Invalid input (after a rejected attempt): red border until corrected. */
 .add-input.invalid { border-color: var(--red); }
-.add-input.invalid:focus { border-color: var(--red); }
+.add-input.invalid:focus { border-color: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
 
 .add-error {
   margin: 8px 0 0;
@@ -831,6 +844,9 @@ body.detail-mode main {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+  /* A short accent bar on the leading edge marks "you are here" even in a
+     long list, echoing the card's state edge. */
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 /* Status dot, mirroring the card's top-edge state accent. */
@@ -903,7 +919,10 @@ body.detail-mode main {
   border-radius: 999px;
   padding: 4px 12px;
   font-size: 12.5px;
+  transition: border-color 0.12s, background 0.12s;
 }
+
+.svc-chip:hover { border-color: var(--card-hover-border); background: var(--card-hover); }
 
 .svc-chip .svc-name { flex: none; }
 
@@ -1029,8 +1048,9 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .tab.on {
   color: var(--accent);
-  background: var(--card);
+  background: color-mix(in srgb, var(--card) 55%, var(--btn-hover));
   border-color: var(--accent-border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
 }
 
 .logs-title {
@@ -1305,6 +1325,7 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .file-item.binary { color: var(--text-faint); font-style: italic; }
@@ -1463,7 +1484,7 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   border-left: 3px solid var(--accent);
   border-radius: 10px;
   padding: 10px 14px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   animation: slide-in 0.18s ease;
   cursor: pointer;
 }
