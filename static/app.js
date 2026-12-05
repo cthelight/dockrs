@@ -244,7 +244,7 @@ function leaveDetail() {
 function resetEditor() {
   currentFile = null;
   fileLoadSeq++;
-  collapsedDirs.clear();
+  expandedDirs.clear();
   fileListData = null;
   setEditing(false);
   setDirty(false);
@@ -2784,9 +2784,10 @@ function fileIconHtml(name, isText) {
   return `<span class="${cls}" aria-hidden="true">${svg}</span>`;
 }
 
-/* Directories the user collapsed, by path. Kept across re-renders so a
-   refresh doesn't pop everything back open; cleared on pane reset. */
-const collapsedDirs = new Set();
+/* Directories the user opened, by path. The tree starts fully collapsed;
+   this set is what stays open across re-renders (a refresh doesn't pop
+   anything shut or open), and clears on pane reset. */
+const expandedDirs = new Set();
 let fileListData = null; // last fetched entries (tree re-renders reuse it)
 
 const DIR_CHEVRON_SVG =
@@ -2813,18 +2814,31 @@ async function loadFileList() {
     showNotice("This stack directory is empty.");
     return;
   }
-  renderFileTree();
-  markActiveFile();
   // Only pick a default selection when nothing is open (fresh open); after
   // e.g. a save the list is refreshed but the current file stays selected.
-  if (currentFile && d.files.some((f) => f.path === currentFile.path)) return;
-  // Default selection: the stack's compose file, else the first text file.
-  const compose = d.files.find(
-    (f) => !f.is_dir && COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase())
-  );
-  const target = compose || d.files.find((f) => f.is_text);
+  // Default: the stack's compose file, else the first text file. The tree
+  // starts collapsed, so a pick nested in a directory expands its
+  // ancestors first — the file opens in the editor, so its row shows.
+  const freshOpen = !currentFile || !d.files.some((f) => f.path === currentFile.path);
+  let target = null;
+  if (freshOpen) {
+    const compose = d.files.find(
+      (f) => !f.is_dir && COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase())
+    );
+    target = compose || d.files.find((f) => f.is_text);
+    if (target) expandAncestors(target.path);
+  }
+  renderFileTree();
+  markActiveFile();
   if (target) await selectFile(target.path);
-  else showNotice("No text files in this stack directory.");
+  else if (freshOpen) showNotice("No text files in this stack directory.");
+}
+
+/* Adds every ancestor directory of `path` to expandedDirs, so a nested
+   entry can be revealed in the (collapsed-by-default) tree. */
+function expandAncestors(path) {
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) expandedDirs.add(parts.slice(0, i).join("/"));
 }
 
 /* The flat entry list becomes a tree: directories first, then files, each
@@ -2865,10 +2879,10 @@ function renderFileTree() {
       btn.className = "file-item";
       btn.style.setProperty("--depth", depth);
       if (n.isDir) {
-        const collapsed = collapsedDirs.has(n.path);
+        const open = expandedDirs.has(n.path);
         btn.classList.add("file-dir");
         btn.dataset.dirPath = n.path;
-        btn.setAttribute("aria-expanded", String(!collapsed));
+        btn.setAttribute("aria-expanded", String(open));
         btn.title = n.path;
         btn.innerHTML =
           `<span class="fchev" aria-hidden="true">${DIR_CHEVRON_SVG}</span>` +
@@ -2876,7 +2890,7 @@ function renderFileTree() {
           `<span class="file-path">${esc(n.name)}</span>`;
         btn.addEventListener("click", () => toggleDir(n.path));
         frag.appendChild(btn);
-        if (!collapsed) append(n.children, depth + 1);
+        if (open) append(n.children, depth + 1);
       } else {
         btn.classList.toggle("binary", !n.isText);
         btn.dataset.path = n.path;
@@ -2898,8 +2912,8 @@ function toggleDir(path) {
   // Keep focus on the row when the toggle came from the keyboard.
   const refocus =
     document.activeElement && document.activeElement.dataset.dirPath === path;
-  if (collapsedDirs.has(path)) collapsedDirs.delete(path);
-  else collapsedDirs.add(path);
+  if (expandedDirs.has(path)) expandedDirs.delete(path);
+  else expandedDirs.add(path);
   renderFileTree();
   markActiveFile();
   if (refocus) {
