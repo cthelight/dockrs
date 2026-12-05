@@ -8,20 +8,22 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0b0d12;
-  --bg-soft: #10141c;
-  --bg-glow: rgba(79, 140, 255, 0.08);
-  --bg-glow2: rgba(124, 91, 255, 0.055);
-  --header-bg: rgba(11, 13, 18, 0.82);
-  --card: #121722;
-  --card-hover: #151b29;
-  --card-hover-border: #2a3550;
+  /* Base surfaces are neutral gray — blue is reserved for the accent
+     (buttons, links, focus, selection) and the semantic status colors. */
+  --bg: #0e0e10;
+  --bg-soft: #161619;
+  --bg-glow: rgba(168, 170, 178, 0.07);
+  --bg-glow2: rgba(168, 170, 178, 0.05);
+  --header-bg: rgba(14, 14, 16, 0.82);
+  --card: #17171a;
+  --card-hover: #1c1c20;
+  --card-hover-border: #3a3a41;
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  --border: #1f2633;
-  --border-soft: #182030;
-  --text: #e6ebf2;
-  --text-dim: #8b96a8;
-  --text-faint: #5b6678;
+  --border: #26262b;
+  --border-soft: #1d1d21;
+  --text: #e7e7ea;
+  --text-dim: #999aa1;
+  --text-faint: #6a6b73;
   --accent: #4f8cff;
   --accent-bright: #79aaff;
   --accent-soft: rgba(79, 140, 255, 0.12);
@@ -32,52 +34,54 @@
   --amber-soft: rgba(255, 180, 84, 0.12);
   --red: #ff5d5d;
   --red-soft: rgba(255, 93, 93, 0.12);
-  --panel: #0a0d13;
-  --code-text: #c7d0dd;
-  --btn-hover: #1a2233;
-  --btn-hover-border: #33405e;
-  --overlay: rgba(5, 8, 12, 0.72);
-  --toast-bg: rgba(19, 25, 38, 0.88);
-  --dot-idle: #39445a;
-  --scrollbar: #2a3346;
+  --panel: #0c0c0e;
+  --code-text: #c9c9ce;
+  --btn-hover: #232328;
+  --btn-hover-border: #45464e;
+  --overlay: rgba(8, 8, 10, 0.72);
+  --toast-bg: rgba(25, 25, 29, 0.88);
+  --dot-idle: #47484f;
+  --scrollbar: #333439;
   --shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
   --shadow-pop: 0 14px 44px rgba(0, 0, 0, 0.5);
   --selection: rgba(79, 140, 255, 0.35);
-  --spin-track: rgba(140, 150, 170, 0.25);
-  /* syntax tokens */
-  --tk-com: #5b6678;
+  --spin-track: rgba(150, 152, 160, 0.25);
+  /* syntax tokens: the semantic hues stay; the two neutral ones track the
+     gray theme instead of carrying a blue cast */
+  --tk-com: #6a6b73;
   --tk-key: #79aaff;
   --tk-str: #3ddc84;
   --tk-num: #ffb454;
   --tk-const: #c792ea;
   --tk-interp: #f78c6c;
-  --tk-punct: #8b96a8;
+  --tk-punct: #999aa1;
   --radius: 14px;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
   /* Solid primary button. Dark theme: dark ink on a bright blue fill (high
      contrast, reads as a lit object); light theme overrides both below. */
   --primary-grad: linear-gradient(180deg, color-mix(in srgb, var(--accent) 62%, #fff), var(--accent));
-  --primary-fg: #0b1220;
+  --primary-fg: #101014;
   /* Film grain over the page background (see body::before). */
   --grain: 0.045;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f3f5f9;
-  --bg-soft: #e9edf4;
-  --bg-glow: rgba(47, 111, 237, 0.07);
-  --bg-glow2: rgba(124, 91, 255, 0.05);
-  --header-bg: rgba(243, 245, 249, 0.85);
+  /* Same split as dark: neutral gray base, blue only for the accent. */
+  --bg: #f4f4f5;
+  --bg-soft: #eaeaec;
+  --bg-glow: rgba(255, 255, 255, 0.65);
+  --bg-glow2: rgba(255, 255, 255, 0.45);
+  --header-bg: rgba(244, 244, 245, 0.85);
   --card: #ffffff;
-  --card-hover: #fbfcfe;
-  --card-hover-border: #c3cddc;
-  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-  --border: #d8dfe9;
-  --border-soft: #e3e8f0;
-  --text: #1c2433;
-  --text-dim: #4d596d;
-  --text-faint: #8391a5;
+  --card-hover: #fafafa;
+  --card-hover-border: #c9c9cd;
+  --card-shadow: 0 1px 2px rgba(24, 24, 27, 0.06);
+  --border: #dcdcdf;
+  --border-soft: #e5e5e8;
+  --text: #1f1f23;
+  --text-dim: #55565c;
+  --text-faint: #86878e;
   --accent: #2f6fed;
   --accent-bright: #1d4ed8;
   --accent-soft: rgba(47, 111, 237, 0.09);
@@ -89,24 +93,25 @@
   --red: #dc2626;
   --red-soft: rgba(220, 38, 38, 0.08);
   --panel: #ffffff;
-  --code-text: #2a3446;
-  --btn-hover: #eef2f8;
-  --btn-hover-border: #c3cddc;
-  --overlay: rgba(28, 36, 51, 0.45);
+  --code-text: #2e2e33;
+  --btn-hover: #f0f0f1;
+  --btn-hover-border: #cbcbd0;
+  --overlay: rgba(24, 24, 27, 0.45);
   --toast-bg: rgba(255, 255, 255, 0.92);
-  --dot-idle: #c3cddc;
-  --scrollbar: #c3cddc;
-  --shadow: 0 24px 80px rgba(15, 23, 42, 0.2);
-  --shadow-pop: 0 14px 44px rgba(15, 23, 42, 0.18);
+  --dot-idle: #cbcbd0;
+  --scrollbar: #cbcbd0;
+  --shadow: 0 24px 80px rgba(24, 24, 27, 0.2);
+  --shadow-pop: 0 14px 44px rgba(24, 24, 27, 0.18);
   --selection: rgba(47, 111, 237, 0.25);
-  --spin-track: rgba(100, 116, 139, 0.25);
-  --tk-com: #7c8798;
+  --spin-track: rgba(115, 116, 122, 0.25);
+  /* Semantic syntax hues stay; the neutral ones track the gray theme. */
+  --tk-com: #82838a;
   --tk-key: #1d4ed8;
   --tk-str: #15803d;
   --tk-num: #b45309;
   --tk-const: #7c3aed;
   --tk-interp: #c2410c;
-  --tk-punct: #64748b;
+  --tk-punct: #6b6c73;
   /* White ink on a solid blue fill — the classic light-theme primary. */
   --primary-grad: linear-gradient(180deg, color-mix(in srgb, var(--accent) 86%, #fff), var(--accent));
   --primary-fg: #ffffff;

@@ -1618,10 +1618,10 @@ function termTheme() {
   const cs = getComputedStyle(document.documentElement);
   const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
   return {
-    background: v("--panel", "#0a0d13"),
-    foreground: v("--code-text", "#c7d0dd"),
+    background: v("--panel", "#0c0c0e"),
+    foreground: v("--code-text", "#c9c9ce"),
     cursor: v("--accent", "#4f8cff"),
-    cursorAccent: v("--panel", "#0a0d13"),
+    cursorAccent: v("--panel", "#0c0c0e"),
     selectionBackground: v("--selection", "rgba(79, 140, 255, 0.35)"),
     ...(currentTheme() === "light" ? TERM_ANSI_LIGHT : TERM_ANSI_DARK),
   };
@@ -2621,8 +2621,8 @@ function drawUsageCharts() {
 
 function drawUsageChart(canvas, key) {
   const css = getComputedStyle(document.documentElement);
-  const gridColor = (css.getPropertyValue("--border-soft") || "#1f2633").trim();
-  const axisColor = (css.getPropertyValue("--text-faint") || "#5b6678").trim();
+  const gridColor = (css.getPropertyValue("--border-soft") || "#1d1d21").trim();
+  const axisColor = (css.getPropertyValue("--text-faint") || "#6a6b73").trim();
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
