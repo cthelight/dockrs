@@ -103,17 +103,21 @@ entirely; the first request resumes full-rate sampling within a tick.
   containers; the **+** button (or `n`) creates a new stack from the UI
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
-  side holds the action buttons, a service strip whose chips carry
-  per-service **start / stop / restart** controls and a **terminal**
-  button, **live logs / usage charts**, and the **file browser/editor** as
-  inline panes. The logs/files split is draggable (double-click the handle
-  to reset it). `Esc` (or the "all stacks" link) goes back to the overview
-- **Interactive terminal** — the terminal button on a running service's
-  chip opens a shell in that container: the dialog first probes the
-  container and suggests the shells that actually exist in it (a manual
-  path is always accepted), then runs [xterm.js](https://xtermjs.org/)
-  themed to match the page; when the shell exits the dialog closes and a
-  toast reports the exit code
+  side holds the action buttons (ending in a **Terminal** button), a
+  service strip whose chips carry per-service **start / stop / restart**
+  controls and a **terminal** button, **live logs / usage charts**, and
+  the **file browser/editor** as inline panes. The logs/files split is
+  draggable (double-click the handle to reset it). `Esc` (or the "all
+  stacks" link) goes back to the overview
+- **Interactive terminal** — two ways in: the **Terminal** button in the
+  detail page's action bar (asks which service to attach to when the
+  stack has several running containers; goes straight in when there is
+  only one), or the small terminal button on a running service's chip.
+  Either way the dialog first probes the container and suggests the
+  shells that actually exist in it (a manual path is always accepted),
+  then runs [xterm.js](https://xtermjs.org/) themed to match the page;
+  when the shell exits the dialog closes and a toast reports the exit
+  code
 - **Usage charts** — the logs pane carries a **Usage** tab: per-container
   **CPU and memory charts** over a sliding 2-minute window. The server
   samples the Docker Engine API in the background (every 2s) and keeps the
@@ -180,10 +184,13 @@ are never touched — a stopped dependency stays stopped. Like the
 stack-level actions, these run as jobs and their failures land in the same
 progress / failure strips.
 
-Every **running** service also has an interactive terminal (a small prompt
-icon on its chip). It never touches compose: the server execs into the
-service's running container over the Docker Engine API and bridges the
-shell's TTY to the browser over a WebSocket. Opening the dialog first asks
+Every **running** service also has an interactive terminal, reachable
+through the stack's action bar (**Terminal** — it asks which service to
+attach to when the stack has a choice, and goes straight in when there is
+exactly one running container) or through the small prompt icon on a
+running service's chip. It never touches compose: the server execs into
+the service's running container over the Docker Engine API and bridges
+the shell's TTY to the browser over a WebSocket. Opening the dialog asks
 which shell to run — the server probes the container (`command -v` over a
 candidate list) and offers the shells that **actually exist in it** as
 suggestions, while the field always accepts a manual path. When the shell
