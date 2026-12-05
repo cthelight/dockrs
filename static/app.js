@@ -3097,7 +3097,8 @@ async function saveCurrent() {
     if (r.status < 300 && d.ok) {
       toast(`Saved “${currentFile.path}”`, "ok");
       currentFile.content = content;
-      currentFile.size = d.size || content.length;
+      // Fallback in real bytes — content.length counts UTF-16 code units.
+      currentFile.size = d.size || new Blob([content]).size;
       currentFile.mtimeMs = d.mtime_ms; // new baseline for the next save
       setDirty(false);
       setEditing(false);
