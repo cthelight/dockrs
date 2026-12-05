@@ -708,6 +708,12 @@ pub struct ServiceStatus {
     /// such rows. Only defined rows can know; observed-but-undefined rows
     /// report false.
     pub builds: bool,
+    /// The image the compose file resolves the service to (compose's own
+    /// `config` output — an image-only service's `image:`, or the implicit
+    /// `<project>-<service>` a `build:` section gets). A hint for the UI
+    /// ("which container is this?"), so only defined rows carry it;
+    /// observed-but-undefined rows report null.
+    pub image: Option<String>,
     pub containers: u32,
     pub running: u32,
     /// One entry per container: "running", "exited", "unhealthy", …
@@ -739,6 +745,8 @@ pub struct ServiceDef {
     /// True when the service carries a `build:` section — the UI marks
     /// such rows, and the detail page offers a Build action for the stack.
     pub builds: bool,
+    /// The image the service resolves to (see [`ServiceStatus::image`]).
+    pub image: Option<String>,
 }
 
 /// A stack's parsed compose definitions: one `config --format json` call
@@ -754,9 +762,11 @@ pub struct StackConfig {
 
 /// Parses `docker compose config --format json` stdout: service names are
 /// the `services` object's keys (serde_json iterates them sorted, so the
-/// list is deterministic), and a service builds when its entry carries a
-/// non-null `build` key. All-or-nothing: malformed JSON or a missing
-/// `services` map is `None`, and the caller does not cache the result.
+/// list is deterministic), a service builds when its entry carries a
+/// non-null `build` key, and its `image` is whatever the resolved config
+/// says (compose normalizes build-only services to `<project>-<service>`).
+/// All-or-nothing: malformed JSON or a missing `services` map is `None`,
+/// and the caller does not cache the result.
 ///
 /// The stdout-only capture in [`run_cmd`] already keeps compose's stderr
 /// diagnostics out; unlike the old line-based `--services` parse there is
@@ -770,6 +780,10 @@ fn parse_config_json(output: &str) -> Option<StackConfig> {
         .map(|(name, def)| ServiceDef {
             name: name.clone(),
             builds: def.get("build").is_some_and(|b| !b.is_null()),
+            image: def
+                .get("image")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         })
         .collect();
     let buildable = defs.iter().any(|d| d.builds);
@@ -850,6 +864,7 @@ pub fn aggregate_status(
         let i = slot(&mut services, &mut index, &svc.name, true);
         services[i].defined = true;
         services[i].builds = svc.builds;
+        services[i].image = svc.image.clone();
     }
     for c in containers {
         let Some(service) = c.service.as_deref() else {
@@ -918,6 +933,7 @@ fn slot(
         name: name.to_string(),
         defined,
         builds: false,
+        image: None,
         containers: 0,
         running: 0,
         states: Vec::new(),
@@ -1334,11 +1350,19 @@ mod tests {
         assert!(c.services[0].builds);
         assert!(!c.services[1].builds);
         assert!(c.buildable);
+        // The resolved image rides along, when the config carries one.
+        assert_eq!(c.services[0].image.as_deref(), Some("db:latest"));
+        assert_eq!(c.services[1].image.as_deref(), Some("web:latest"));
 
         // No builds anywhere: not buildable.
         let c = parse_config_json(r#"{"services":{"web":{"image":"web:latest"}}}"#).unwrap();
         assert!(!c.buildable);
         assert!(!c.services[0].builds);
+
+        // A service entry without an image (compose always emits one, but
+        // the parse must not insist): no image, still a valid definition.
+        let c = parse_config_json(r#"{"services":{"web":{"build":{}}}}"#).unwrap();
+        assert_eq!(c.services[0].image, None);
 
         // Empty stack: valid, no services.
         let c = parse_config_json(r#"{"services":{}}"#).unwrap();
@@ -1382,6 +1406,7 @@ mod tests {
                 .map(|n| ServiceDef {
                     name: n.to_string(),
                     builds: false,
+                    image: None,
                 })
                 .collect(),
             buildable: false,
@@ -1464,16 +1489,18 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_carries_build_flags() {
+    fn aggregate_carries_build_flags_and_images() {
         let cfg = StackConfig {
             services: vec![
                 ServiceDef {
                     name: "db".into(),
                     builds: true,
+                    image: Some("db:latest".into()),
                 },
                 ServiceDef {
                     name: "web".into(),
                     builds: false,
+                    image: None,
                 },
             ],
             buildable: true,
@@ -1482,11 +1509,16 @@ mod tests {
         assert!(s.buildable);
         assert!(s.services[0].builds);
         assert!(!s.services[1].builds);
+        // The image rides along with the definition — a UI hint, so a
+        // service whose config carried none simply reports none.
+        assert_eq!(s.services[0].image.as_deref(), Some("db:latest"));
+        assert_eq!(s.services[1].image, None);
         // An observed-but-undefined row can't know: not buildable, and the
         // stack itself is only buildable per its definitions.
         let s = aggregate_status("ft", &config_of(&[]), &[info(Some("ghost"), "running")]);
         assert!(!s.buildable);
         assert!(!s.services[0].builds);
+        assert_eq!(s.services[0].image, None);
     }
 
     #[test]

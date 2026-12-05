@@ -3549,10 +3549,12 @@ esac
         assert_eq!(s["buildable"], true);
         assert_eq!(services[0]["defined"], true);
         assert_eq!(services[0]["builds"], true);
+        assert_eq!(services[0]["image"], json!("db:latest"));
         assert_eq!(services[0]["running"], 0);
         assert_eq!(services[0]["states"], json!(["exited"]));
         assert_eq!(services[1]["defined"], true);
         assert_eq!(services[1]["builds"], false);
+        assert_eq!(services[1]["image"], json!("web:latest"));
         assert_eq!(services[1]["running"], 1);
         assert_eq!(services[1]["states"], json!(["running"]));
 
