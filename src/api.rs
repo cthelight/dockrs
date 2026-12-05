@@ -1265,6 +1265,17 @@ pub struct LogsQuery {
     service: Option<String>,
 }
 
+/// Compose service names are `[A-Za-z0-9._-]+` and never start with a
+/// `-` (compose would parse such a value as one of its own flags); the
+/// empty string can't name a service either. Anything else is rejected
+/// before it reaches the command line.
+fn valid_service_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Live log stream (SSE): opens `docker compose logs -f` and forwards lines.
 pub async fn stack_logs_live(
     State(state): State<Arc<AppState>>,
@@ -1289,6 +1300,21 @@ pub async fn stack_logs_live(
     };
 
     let tail = q.tail.unwrap_or(300).clamp(10, 2000);
+    // The service name goes to compose as a bare argv element: a
+    // `-`-prefixed value would be parsed as one of compose's own flags,
+    // and anything outside compose's service-name charset can't name a
+    // service anyway. Reject both with a clean 400 instead of letting
+    // compose's own error surface through the stream.
+    if let Some(s) = q.service.as_deref()
+        && !valid_service_name(s)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "invalid service name",
+        )
+            .into_response();
+    }
     let child = match stacks::spawn_logs(&compose, &stack, q.service.as_deref(), tail) {
         Ok(c) => c,
         Err(e) => {
@@ -1556,7 +1582,10 @@ printf '%s\n' "$*" >> '{log}'
 args=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --project-name|-f) shift 2 ;;
+    --project-name) shift 2 ;;
+    # -f takes a file — except the trailing follow flag of `logs`, which
+    # has nothing after it (a bare `shift 2` there would loop forever).
+    -f) shift; [ "$#" -gt 0 ] && shift ;;
     *) args="$args $1"; shift ;;
   esac
 done
@@ -1582,6 +1611,7 @@ case "${{1:-}}" in
     fi
     ;;
   up|stop|restart|pull|down) echo "ok" ;;
+  logs) echo "fake log line" ;;
   *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
 esac
 "#,
@@ -2636,6 +2666,56 @@ esac
             ))
             .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The logs endpoint rejects a `?service=` value that compose would
+    /// misread — a flag (`-`-prefixed), the empty string, or anything
+    /// outside the service-name charset — with a 400 before anything
+    /// spawns; a valid name passes through to compose.
+    #[tokio::test]
+    async fn logs_endpoint_rejects_invalid_service_names() {
+        let h = Harness::new();
+        // Percent-encoded where the charset rules demand it (a raw space
+        // would break the request line itself).
+        for bad in [
+            "--help", // compose would read it as one of its own flags
+            "-f",
+            "",            // empty: compose errors on an empty name
+            "web%20db",    // space
+            "web%2Frm",    // path separator
+            "w%E2%82%ACb", // non-ASCII
+        ] {
+            let (status, _, _) = h
+                .send(request(
+                    Method::GET,
+                    &format!("/api/stacks/faketest/logs?service={bad}"),
+                    "",
+                    &[],
+                ))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "service `{bad}`");
+        }
+        assert!(
+            h.invocations().is_empty(),
+            "compose must never be invoked for an invalid service: {:?}",
+            h.invocations()
+        );
+
+        // A valid name reaches compose (the fake exits 1 on `logs`, and
+        // the stream ends with its done event — the request completes).
+        let (status, _, _) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/logs?service=web",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let invocations = h.invocations();
+        assert_eq!(invocations.len(), 1, "{invocations:?}");
+        assert!(invocations[0].contains("logs"), "{invocations:?}");
+        assert!(invocations[0].contains("web"), "{invocations:?}");
     }
 
     #[tokio::test]
