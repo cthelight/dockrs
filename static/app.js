@@ -2922,9 +2922,20 @@ function toggleDir(path) {
   }
 }
 
+/* Marks the open file's row. Directory rows are never active, but the
+   ones holding the open file get the tint — with the tree collapsed,
+   that tint is how you find which subtree the open file lives in. */
 function markActiveFile() {
+  const path = currentFile && currentFile.path;
   document.querySelectorAll("#files-list .file-item").forEach((el) => {
-    el.classList.toggle("active", Boolean(currentFile) && el.dataset.path === currentFile.path);
+    if (el.dataset.dirPath) {
+      el.classList.toggle(
+        "holds-open",
+        Boolean(path) && path.startsWith(el.dataset.dirPath + "/")
+      );
+      return;
+    }
+    el.classList.toggle("active", Boolean(currentFile) && el.dataset.path === path);
   });
 }
 
@@ -2969,6 +2980,10 @@ async function selectFile(path) {
 
 function markActiveFileTemp(path) {
   document.querySelectorAll("#files-list .file-item").forEach((el) => {
+    if (el.dataset.dirPath) {
+      el.classList.toggle("holds-open", path.startsWith(el.dataset.dirPath + "/"));
+      return;
+    }
     el.classList.toggle("active", el.dataset.path === path);
   });
 }

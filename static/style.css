@@ -1790,6 +1790,12 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .file-dir[aria-expanded="true"] .fchev { transform: rotate(90deg); }
 
+/* A directory holding the open file carries the accent, so a collapsed
+   tree still shows where the open file lives. */
+.file-item.holds-open { color: var(--accent); }
+
+.file-item.holds-open .ficon { color: inherit; }
+
 .file-path {
   flex: 1;
   overflow: hidden;
