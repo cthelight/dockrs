@@ -59,9 +59,10 @@ Stack names are normalized to valid compose project names the same way
 compose normalizes directory-derived ones (lowercased, punctuation dropped:
 `My Stack` → `mystack`), and stacks that normalize identically are deduped
 (directories win). `.env` files in a stack directory are picked up by
-compose as usual. Stacks are re-scanned on every request, so dropping in a
-new directory works with no restart. A stack is always run with an explicit
-`--project-name`, so multiple compose files never collide.
+compose as usual. Stacks are re-scanned continuously — the scan itself is
+cached for a few hundred milliseconds, since every endpoint needs it — so
+dropping in a new directory works with no restart. A stack is always run
+with an explicit `--project-name`, so multiple compose files never collide.
 
 Stack status is sampled by a **background collector** too: one Docker
 Engine API container list every 2s covers every stack, so `GET /api/stacks`

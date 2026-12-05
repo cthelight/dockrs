@@ -168,7 +168,7 @@ pub async fn collect_usage(state: &Arc<AppState>) {
     let Some(engine) = state.engine() else {
         return; // no engine; requests report 503 until Docker is reachable
     };
-    let found = stacks::discover(&state.stacks_dir);
+    let found = state.discover();
     let containers = match engine.list_containers().await {
         Ok(c) => c,
         Err(e) => {
@@ -403,7 +403,7 @@ pub fn spawn_status_collector(state: Arc<AppState>) {
             if !state.status_due(now_ms()) {
                 continue;
             }
-            let found = stacks::discover(&state.stacks_dir);
+            let found = state.discover();
             sample_statuses(&state, &found).await;
             state.prune_caches(&found);
         }
@@ -520,6 +520,14 @@ const IDLE_AFTER_MS: u64 = 15_000;
 /// client's first poll re-samples inline and still sees fresh state.
 const IDLE_STATUS_COLLECT_MS: u64 = 10_000;
 
+/// TTL of the `stacks_dir` scan cache. Scanning the directory is blocking
+/// filesystem work and nearly every endpoint needs it (list, stats, logs,
+/// files, actions), so a short window collapses bursts — a poll plus a
+/// stats probe plus a file read within the same few hundred milliseconds —
+/// into one scan. Well below any human-perceptible staleness: the only
+/// mutations are `create_stack`, which refreshes the cache itself.
+const DISCOVER_CACHE_MS: u64 = 300;
+
 /// One usage sample: when it was taken and the per-container rows.
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageSample {
@@ -560,6 +568,9 @@ struct StatusEntry {
 
 pub struct AppState {
     pub stacks_dir: PathBuf,
+    /// Cached result of scanning `stacks_dir`: the epoch-ms timestamp the
+    /// scan ran at and the stacks it found. See `discover` / `DISCOVER_CACHE_MS`.
+    discover_cache: Mutex<(u64, Vec<stacks::Stack>)>,
     compose: Mutex<Option<stacks::ComposeCmd>>,
     /// Native Docker Engine API client for live state and usage, shared
     /// with the background collectors. `None` only when the connection
@@ -607,6 +618,7 @@ impl AppState {
     ) -> Self {
         Self {
             stacks_dir,
+            discover_cache: Mutex::new((0, Vec::new())),
             compose: Mutex::new(compose),
             engine,
             locks: Mutex::new(HashMap::new()),
@@ -670,10 +682,36 @@ impl AppState {
             .clone()
     }
 
+    /// The discovered stacks, cached for `DISCOVER_CACHE_MS`. The scan is
+    /// blocking filesystem work that nearly every endpoint needs, so bursts
+    /// of requests share one scan; anything that changes the tree
+    /// (`create_stack`) calls `refresh_discover` so the next read sees it.
+    fn discover(&self) -> Vec<stacks::Stack> {
+        let now = now_ms();
+        {
+            let (at, found) = &*self
+                .discover_cache
+                .lock()
+                .expect("discover cache mutex poisoned");
+            if now.saturating_sub(*at) < DISCOVER_CACHE_MS {
+                return found.clone();
+            }
+        }
+        self.refresh_discover()
+    }
+
+    /// Scans `stacks_dir` right now and stores the result in the cache.
+    fn refresh_discover(&self) -> Vec<stacks::Stack> {
+        let found = stacks::discover(&self.stacks_dir);
+        *self
+            .discover_cache
+            .lock()
+            .expect("discover cache mutex poisoned") = (now_ms(), found.clone());
+        found
+    }
+
     fn find_stack(&self, name: &str) -> Option<stacks::Stack> {
-        stacks::discover(&self.stacks_dir)
-            .into_iter()
-            .find(|s| s.name == name)
+        self.discover().into_iter().find(|s| s.name == name)
     }
 
     fn insert_job(&self, job: Job) {
@@ -836,7 +874,7 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
         )
             .into_response();
     }
-    let found = stacks::discover(&state.stacks_dir);
+    let found = state.discover();
 
     // Serve from the background collector's cache. Only stacks the cache
     // can't serve — never sampled, compose files edited since the sample,
@@ -900,6 +938,8 @@ pub async fn create_stack(State(state): State<Arc<AppState>>, Json(body): Json<C
     // discovery would skip but the directory would shadow), or a
     // discovered stack whose normalized project name matches — loose
     // files (`foo.yml` vs. `Foo`) and differently-cased names included.
+    // A fresh scan, not the cache: a name created moments ago (or by
+    // another tool) must collide even inside the cache TTL.
     if std::fs::symlink_metadata(state.stacks_dir.join(&name)).is_ok() {
         return json_err(StatusCode::CONFLICT, format!("`{name}` already exists"));
     }
@@ -950,6 +990,10 @@ pub async fn create_stack(State(state): State<Arc<AppState>>, Json(body): Json<C
             format!("could not seed `{name}`: {e}"),
         );
     }
+
+    // The tree changed: refresh the scan cache so the next request sees
+    // the new stack without waiting out the TTL.
+    state.refresh_discover();
 
     (
         StatusCode::CREATED,
