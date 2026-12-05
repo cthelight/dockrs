@@ -221,7 +221,21 @@ header {
   to { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 14px 36px -18px rgba(0, 0, 0, 0.55); }
 }
 
-.brand { display: flex; gap: 12px; align-items: center; }
+/* The brand is a link back to the overview grid (guarded by guardBack in
+   app.js): it keeps the header's text color, drops the underline, and
+   brightens the tile on hover as a quiet affordance. The global
+   :focus-visible ring covers keyboard focus. */
+.brand {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  color: inherit;
+  text-decoration: none;
+}
+
+.brand .logo { transition: filter 0.15s ease; }
+.brand:hover .logo,
+.brand:focus-visible .logo { filter: brightness(1.18); }
 
 .logo {
   width: 38px;

@@ -22,7 +22,10 @@
 </head>
 <body>
 <header>
-  <div class="brand">
+  <!-- The brand doubles as the way back to the overview grid: a real anchor
+       (middle-click and keyboard friendly), guarded by guardBack in app.js
+       so unsaved editor edits still ask before navigating away. -->
+  <a class="brand" id="brand" href="#/">
     <div class="logo" aria-hidden="true">
       <!-- The brand mark: a stack of three containers (the services of a compose
            stack) in white on the neutral gray tile — the same glyph and tile as
@@ -40,7 +43,7 @@
       <h1>dockrs</h1>
       <p class="tagline">compose stack manager</p>
     </div>
-  </div>
+  </a>
   <div class="header-right">
     <span id="compose-chip" class="chip hidden"></span>
     <div id="search-wrap" class="search-wrap hidden">

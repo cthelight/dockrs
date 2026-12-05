@@ -3572,10 +3572,10 @@ $("search").addEventListener("keydown", (e) => {
   }
 });
 
-// Back links: don't navigate away while the editor has unsaved changes.
-// They are anchors, so the default navigation can't be taken back —
-// intercept first when edits would be lost, then navigate manually once
-// the discard dialog is confirmed.
+// Back links (the sidebar's, the detail note's, and the brand logo): don't
+// navigate away while the editor has unsaved changes. They are anchors, so
+// the default navigation can't be taken back — intercept first when edits
+// would be lost, then navigate manually once the discard dialog is confirmed.
 function guardBack(e) {
   if (!editing || !dirty) return;
   e.preventDefault();
@@ -3585,6 +3585,7 @@ function guardBack(e) {
 }
 $("side-back").addEventListener("click", guardBack);
 $("detail-note-back").addEventListener("click", guardBack);
+$("brand").addEventListener("click", guardBack);
 
 $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
 $("confirm-ok").addEventListener("click", () => closeConfirm(true));
