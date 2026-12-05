@@ -19,7 +19,7 @@ docker run -d --name dockrs \
   -p 8080:8080 \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v ./stacks:/stacks \
-  ghcr.io/cthelight/dockrs:latest
+  cthelight/dockrs:latest
 ```
 
 Then open <http://localhost:8080>.
@@ -31,7 +31,7 @@ Put one directory per stack under your `stacks` folder, each containing a `compo
 ```yaml
 services:
   dockrs:
-    image: ghcr.io/cthelight/dockrs:latest
+    image: cthelight/dockrs:latest
     ports:
       - "8080:8080"
     volumes:
