@@ -26,8 +26,8 @@
 //! requests unversioned and the daemon answers with its own latest API
 //! version.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use bollard::errors::Error;
@@ -188,11 +188,13 @@ impl Engine {
         // Containers that disappeared stop carrying CPU baselines. Samples
         // of containers whose fetch failed this tick are kept (they are in
         // `containers`), so the next pass still has a baseline to diff.
-        let live: Vec<&str> = containers.iter().map(|c| c.id.as_str()).collect();
+        // A set, not a list: the retain checks membership per stored
+        // sample, so a Vec would make the prune quadratic.
+        let live: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
         self.prev_cpu
             .lock()
             .expect("cpu sample mutex poisoned")
-            .retain(|id, _| live.contains(&id.as_str()));
+            .retain(|id, _| live.contains(id.as_str()));
         out
     }
 
@@ -214,15 +216,15 @@ impl Engine {
             .filter(|c| *c > 0)
             .map(|c| c as usize)
             .unwrap_or_else(host_cpus);
-        let cpu_pct = match (&current, self.prev_sample(&info.id)) {
-            (Some(cur), Some(prev)) => cpu_percent(*cur, prev, online_cpus),
+        // Diff against the stored baseline and store the new one under a
+        // single mutex acquisition (an earlier version locked twice per
+        // container per tick).
+        let cpu_pct = match (current, self.prev_sample(&info.id, current)) {
+            (Some(cur), Some(prev)) => cpu_percent(cur, prev, online_cpus),
             // First sample for this container (or an unreadable one): no
             // baseline to diff against yet.
             _ => 0.0,
         };
-        if let Some(cur) = current {
-            self.store_sample(&info.id, cur);
-        }
 
         let mem = stats.memory_stats.as_ref();
         let mem_used = mem.and_then(|m| m.usage);
@@ -241,19 +243,21 @@ impl Engine {
         }
     }
 
-    fn prev_sample(&self, id: &str) -> Option<CpuSample> {
-        self.prev_cpu
+    /// Reads the stored CPU baseline for a container, replaces it with
+    /// `sample` when one is given, and returns the previous value — all in
+    /// one mutex acquisition. `None` leaves the stored baseline untouched
+    /// (a response without readable CPU stats must not erase the baseline
+    /// the next tick diffs against).
+    fn prev_sample(&self, id: &str, sample: Option<CpuSample>) -> Option<CpuSample> {
+        let mut map = self
+            .prev_cpu
             .lock()
-            .expect("cpu sample mutex poisoned")
-            .get(id)
-            .copied()
-    }
-
-    fn store_sample(&self, id: &str, sample: CpuSample) {
-        self.prev_cpu
-            .lock()
-            .expect("cpu sample mutex poisoned")
-            .insert(id.to_string(), sample);
+            .expect("cpu sample mutex poisoned");
+        let prev = map.get(id).copied();
+        if let Some(s) = sample {
+            map.insert(id.to_string(), s);
+        }
+        prev
     }
 }
 
@@ -300,10 +304,14 @@ fn cpu_percent(current: CpuSample, previous: CpuSample, online_cpus: usize) -> f
 }
 
 /// Host CPU count, used only when the stats response omits `online_cpus`.
+/// A syscall on every call, so it's resolved once and cached.
 fn host_cpus() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    static CACHES: OnceLock<usize> = OnceLock::new();
+    *CACHES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
 }
 
 /// Rounds to 2 decimals — the precision `docker stats` prints at.
@@ -514,8 +522,8 @@ mod tests {
     #[test]
     fn cpu_samples_are_pruned_to_live_containers() {
         let engine = test_engine();
-        engine.store_sample("aaa", sample(1, 2));
-        engine.store_sample("bbb", sample(3, 4));
+        engine.prev_sample("aaa", Some(sample(1, 2)));
+        engine.prev_sample("bbb", Some(sample(3, 4)));
         let live = ["aaa".to_string()];
         let live_refs: Vec<&str> = live.iter().map(|s| s.as_str()).collect();
         engine
@@ -523,8 +531,8 @@ mod tests {
             .lock()
             .unwrap()
             .retain(|id, _| live_refs.contains(&id.as_str()));
-        assert!(engine.prev_sample("aaa").is_some());
-        assert!(engine.prev_sample("bbb").is_none());
+        assert!(engine.prev_sample("aaa", None).is_some());
+        assert!(engine.prev_sample("bbb", None).is_none());
     }
 
     fn stats_response(total: u64, system: u64) -> ContainerStatsResponse {
