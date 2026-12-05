@@ -573,6 +573,124 @@ impl Action {
     }
 }
 
+/// An action on a single service within a stack — deliberately narrow:
+/// start/stop/restart of one service, no down or remove. Dependencies are
+/// never touched: `--no-deps` on every `up` path means a stopped
+/// `depends_on` service stays stopped (probe-verified against real compose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ServiceAction {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "start" => Some(Self::Start),
+            "stop" => Some(Self::Stop),
+            "restart" => Some(Self::Restart),
+            _ => None,
+        }
+    }
+
+    /// `progress`, when given, receives every command's output lines as
+    /// they arrive (see [`ProgressSink`]). The restart container probe is
+    /// excluded — its container-ID output would be noise in the strip.
+    pub async fn run(
+        self,
+        cmd: &ComposeCmd,
+        stack: &Stack,
+        service: &str,
+        progress: Option<ProgressSink>,
+    ) -> Result<CommandOutput> {
+        let up_args = [
+            "up".to_string(),
+            "-d".to_string(),
+            "--no-deps".to_string(),
+            service.to_string(),
+        ];
+        match self {
+            Self::Start => {
+                // `up -d --no-deps` creates and starts just this service —
+                // a service that is already up is a clean no-op (exit 0).
+                cmd.run(stack, &up_args, Duration::from_secs(180), progress).await
+            }
+            Self::Stop => {
+                cmd.run(stack, &["stop".to_string(), service.to_string()], Duration::from_secs(180), progress)
+                    .await
+            }
+            Self::Restart => {
+                // Same trap as [`Action::Restart`]: `restart <svc>` exits 0
+                // having done nothing when the service has no containers
+                // (never created), so the exit-code fallback below would
+                // never fire. Probe for the service's containers first
+                // (`ps -q --all <svc>` prints nothing, exits 0, when there
+                // are none); none → bring it up. The probe reads stdout
+                // only: a stderr warning would otherwise look like a
+                // container ID and skip the fallback.
+                let probe = cmd
+                    .run(
+                        stack,
+                        &[
+                            "ps".to_string(),
+                            "-q".to_string(),
+                            "--all".to_string(),
+                            service.to_string(),
+                        ],
+                        Duration::from_secs(15),
+                        // No progress sink: the probe prints container IDs,
+                        // which would be noise in the action's strip.
+                        None,
+                    )
+                    .await?;
+                if probe.ok && probe.stdout.trim().is_empty() {
+                    let up = cmd
+                        .run(stack, &up_args, Duration::from_secs(180), progress.clone())
+                        .await?;
+                    return Ok(CommandOutput {
+                        ok: up.ok,
+                        code: up.code,
+                        // Display-only synthesis; nothing parses `stdout`.
+                        stdout: String::new(),
+                        output: format!(
+                            "restart {service}:\n(no containers yet — nothing to restart)\n\n--- up -d ---\n{}",
+                            up.output
+                        ),
+                    });
+                }
+                // Containers exist (or the probe failed — let `restart`
+                // report whatever is actually wrong).
+                let r = cmd
+                    .run(
+                        stack,
+                        &["restart".to_string(), service.to_string()],
+                        Duration::from_secs(180),
+                        progress.clone(),
+                    )
+                    .await?;
+                if r.ok {
+                    return Ok(r);
+                }
+                // Nothing running to restart — bring it up instead.
+                let up = cmd
+                    .run(stack, &up_args, Duration::from_secs(180), progress.clone())
+                    .await?;
+                Ok(CommandOutput {
+                    ok: up.ok,
+                    code: up.code,
+                    // Display-only synthesis; nothing parses `stdout`.
+                    stdout: String::new(),
+                    output: format!(
+                        "restart {service}:\n{}\n\n--- fallback up -d ---\n{}",
+                        r.output, up.output
+                    ),
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum StackState {
@@ -1091,6 +1209,22 @@ mod tests {
         // Whitespace inside is rejected (it survives the charset check
         // only if the trim missed it — trim only strips the ends).
         assert!(check_new_stack_name("my stack").is_err());
+    }
+
+    #[test]
+    fn service_action_parse() {
+        assert_eq!(ServiceAction::parse("start"), Some(ServiceAction::Start));
+        assert_eq!(ServiceAction::parse("stop"), Some(ServiceAction::Stop));
+        assert_eq!(
+            ServiceAction::parse("restart"),
+            Some(ServiceAction::Restart)
+        );
+        // Stack-only actions are not per-service actions.
+        assert_eq!(ServiceAction::parse("update"), None);
+        assert_eq!(ServiceAction::parse("build"), None);
+        assert_eq!(ServiceAction::parse("down"), None);
+        assert_eq!(ServiceAction::parse(""), None);
+        assert_eq!(ServiceAction::parse("STOP"), None);
     }
 
     #[test]

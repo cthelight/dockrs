@@ -152,6 +152,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         // static above dynamic), so this never shadows an action POST —
         // and `jobs` was never a valid action name anyway.
         .route("/api/stacks/{name}/jobs", get(stack_jobs))
+        .route(
+            "/api/stacks/{name}/services/{service}/{action}",
+            post(stack_service_action),
+        )
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
         // Cap request bodies: the editor accepts 1 MiB of content, and JSON
@@ -618,6 +622,10 @@ pub struct Job {
     pub id: u64,
     pub stack: String,
     pub action: String,
+    /// The service a per-service action targets; `null` for stack-level
+    /// actions. Always serialized (like `finished_ms`) so clients can key
+    /// on its presence without a shape check.
+    pub service: Option<String>,
     pub status: JobStatus,
     /// Command output; empty until the job finishes.
     pub output: String,
@@ -1081,6 +1089,25 @@ impl AppState {
             .collect()
     }
 
+    /// Whether a stack defines a service, per the cached `compose config
+    /// --format json` definitions: `Some(false)` when the cache holds the
+    /// stack's current fingerprint and the name is not among the defined
+    /// services, `None` when the cache is cold or stale for it. `None` is
+    /// deliberately not a rejection — the caller proceeds and lets compose
+    /// report a genuinely unknown service. Synchronous on purpose (see
+    /// `cached_defined`).
+    fn cached_service(&self, stack: &stacks::Stack, service: &str) -> Option<bool> {
+        let cache = self
+            .defined_cache
+            .lock()
+            .expect("defined_cache mutex poisoned");
+        let (fp, defined) = cache.get(&stack.name)?;
+        if *fp != stacks::compose_fingerprint(stack) {
+            return None;
+        }
+        Some(defined.services.iter().any(|s| s.name == service))
+    }
+
     /// Record freshly computed definitions. Retention of vanished stacks
     /// is `prune_caches`' job (only full passes know the complete set).
     fn update_defined_cache(&self, fresh: Vec<(String, stacks::Fingerprint, stacks::StackConfig)>) {
@@ -1357,6 +1384,91 @@ pub async fn stack_stats_live(
     (StatusCode::OK, Json(body)).into_response()
 }
 
+/// What a spawned job task runs: a stack-level action, or an action on a
+/// single service. Both share the job/lock/progress machinery; only the
+/// compose invocation differs.
+enum JobWork {
+    Stack(stacks::Action),
+    Service(stacks::ServiceAction, String),
+}
+
+/// Registers an action job and spawns the task that runs it — the shared
+/// tail of `stack_action` and `stack_service_action`. Both kinds of action
+/// serialize per stack (the same lock), stream their compose output into
+/// the job's progress ring, and resample the stack's status before going
+/// terminal, so the client's post-job refresh sees the new state. Returns
+/// the queued job (the response payload).
+fn spawn_action_job(
+    state: Arc<AppState>,
+    stack: stacks::Stack,
+    action_name: String,
+    service: Option<String>,
+    compose: stacks::ComposeCmd,
+    work: JobWork,
+) -> Job {
+    let id = state.next_job_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let job = Job {
+        id,
+        stack: stack.name.clone(),
+        action: action_name,
+        service,
+        status: JobStatus::Queued,
+        output: String::new(),
+        created_ms: now_ms(),
+        finished_ms: None,
+    };
+    state.insert_job(job.clone());
+
+    // Live progress: the action's compose output lines stream into a
+    // bounded channel; a drain task moves them into the job's ring, which
+    // `GET /api/stacks/{name}/jobs` serves while the job runs. Best-effort
+    // end to end — a full channel drops lines and a stalled drain is capped
+    // below — so progress can never slow or break the action itself.
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::channel::<String>(PROGRESS_CHANNEL_CAP);
+    let drain_state = Arc::clone(&state);
+    let drain = tokio::spawn(async move {
+        while let Some(line) = progress_rx.recv().await {
+            drain_state.push_progress(id, line);
+        }
+    });
+
+    let name = stack.name.clone();
+    let lock = state.lock(&name);
+    let jobs_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        // Serialize per stack: a second action on the same stack waits —
+        // including a per-service action queued behind a stack-level one
+        // (or vice versa): they touch the same containers.
+        let _guard = lock.lock().await;
+        jobs_state.set_job_running(id);
+        let result = match work {
+            JobWork::Stack(action) => action.run(&compose, &stack, Some(progress_tx)).await,
+            JobWork::Service(action, svc) => {
+                action.run(&compose, &stack, &svc, Some(progress_tx)).await
+            }
+        };
+        // Give the drain task a moment to move the command's last lines
+        // into the ring before the job goes terminal (finish_job drops the
+        // ring). Normally the channel closes the instant the command's pipe
+        // readers finish, so this resolves in microseconds; the cap only
+        // guards the pathological case of a timed-out action's detached
+        // readers still trickling lines.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+        // Refresh this stack's status before the job is marked finished:
+        // the client refreshes the moment it sees a terminal job, and a
+        // stale cache would make the action look like it did nothing. One
+        // Engine API list — negligible next to the action itself.
+        sample_statuses(&jobs_state, std::slice::from_ref(&stack)).await;
+        match result {
+            Ok(out) => jobs_state.finish_job(id, out.ok, out.output),
+            Err(e) => jobs_state.finish_job(id, false, e.to_string()),
+        }
+    });
+
+    job
+}
+
 /// POST /api/stacks/{name}/{action} — start a stack action as a background
 /// job. Compose commands can take minutes (builds, pulls), so holding the
 /// HTTP request open that long is fragile; the client instead polls
@@ -1401,57 +1513,98 @@ pub async fn stack_action(
             .into_response();
     };
 
-    let id = state.next_job_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let job = Job {
-        id,
-        stack: name.clone(),
-        action: action_name.clone(),
-        status: JobStatus::Queued,
-        output: String::new(),
-        created_ms: now_ms(),
-        finished_ms: None,
+    let job = spawn_action_job(
+        state,
+        stack,
+        action_name,
+        None,
+        compose,
+        JobWork::Stack(action),
+    );
+    (StatusCode::ACCEPTED, Json(job)).into_response()
+}
+
+/// POST /api/stacks/{name}/services/{service}/{action} — start an action on
+/// a single service as a background job. Same machinery as the stack-level
+/// `stack_action` (per-stack lock, progress ring, polled job), scoped to
+/// one service: only that service's containers are started, stopped, or
+/// restarted, and dependencies are never touched.
+pub async fn stack_service_action(
+    State(state): State<Arc<AppState>>,
+    Path((name, service, action_name)): Path<(String, String, String)>,
+) -> Response {
+    // Same guard as the logs endpoint: the name must be safe to put on a
+    // compose command line (no leading `-` to be read as a flag).
+    if !valid_service_name(&service) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                ok: false,
+                output: format!("invalid service name `{service}`"),
+            }),
+        )
+            .into_response();
+    }
+
+    let action = match stacks::ServiceAction::parse(&action_name) {
+        Some(a) => a,
+        None => return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                ok: false,
+                output: format!(
+                    "unknown service action `{action_name}` (expected: start, stop, restart)"
+                ),
+            }),
+        )
+            .into_response(),
     };
-    state.insert_job(job.clone());
 
-    // Live progress: the action's compose output lines stream into a
-    // bounded channel; a drain task moves them into the job's ring, which
-    // `GET /api/stacks/{name}/jobs` serves while the job runs. Best-effort
-    // end to end — a full channel drops lines and a stalled drain is capped
-    // below — so progress can never slow or break the action itself.
-    let (progress_tx, mut progress_rx) =
-        tokio::sync::mpsc::channel::<String>(PROGRESS_CHANNEL_CAP);
-    let drain_state = Arc::clone(&state);
-    let drain = tokio::spawn(async move {
-        while let Some(line) = progress_rx.recv().await {
-            drain_state.push_progress(id, line);
-        }
-    });
+    let Some(compose) = state.compose() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ActionResponse {
+                ok: false,
+                output: "docker compose not found on this host".to_string(),
+            }),
+        )
+            .into_response();
+    };
 
-    let lock = state.lock(&name);
-    let jobs_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        // Serialize per stack: a second action on the same stack waits.
-        let _guard = lock.lock().await;
-        jobs_state.set_job_running(id);
-        let result = action.run(&compose, &stack, Some(progress_tx)).await;
-        // Give the drain task a moment to move the command's last lines
-        // into the ring before the job goes terminal (finish_job drops the
-        // ring). Normally the channel closes the instant the command's pipe
-        // readers finish, so this resolves in microseconds; the cap only
-        // guards the pathological case of a timed-out action's detached
-        // readers still trickling lines.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
-        // Refresh this stack's status before the job is marked finished:
-        // the client refreshes the moment it sees a terminal job, and a
-        // stale cache would make the action look like it did nothing. One
-        // Engine API list — negligible next to the action itself.
-        sample_statuses(&jobs_state, std::slice::from_ref(&stack)).await;
-        match result {
-            Ok(out) => jobs_state.finish_job(id, out.ok, out.output),
-            Err(e) => jobs_state.finish_job(id, false, e.to_string()),
-        }
-    });
+    let Some(stack) = state.find_stack(&name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ActionResponse {
+                ok: false,
+                output: format!("stack `{name}` not found"),
+            }),
+        )
+            .into_response();
+    };
 
+    // A service the current definitions don't list can't exist — reject
+    // before spawning a job that would only fail. A cold or stale cache is
+    // no evidence of absence (the compose file may define services the
+    // cached load never saw); proceed and let compose report.
+    if state.cached_service(&stack, &service) == Some(false) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ActionResponse {
+                ok: false,
+                output: format!("stack `{name}` does not define service `{service}`"),
+            }),
+        )
+            .into_response();
+    }
+
+    let job = spawn_action_job(
+        state,
+        stack,
+        action_name.clone(),
+        Some(service.clone()),
+        compose,
+        JobWork::Service(action, service),
+    );
     (StatusCode::ACCEPTED, Json(job)).into_response()
 }
 
@@ -2672,6 +2825,9 @@ esac
         assert_eq!(job["stack"], "faketest");
         assert_eq!(job["action"], "start");
         assert_eq!(job["status"], "queued");
+        // Stack-level jobs carry an explicit null service (always
+        // serialized, like `finished_ms`).
+        assert!(job["service"].is_null(), "job should carry a null service: {job}");
         let id = job["id"].as_u64().unwrap();
 
         // Poll until the background task finishes.
@@ -2907,6 +3063,259 @@ esac
                 .any(|i| i.ends_with("config --format json")),
             "the post-job resample needs the definitions: {invocations:?}"
         );
+    }
+
+    /// A per-service stop is an ordinary job scoped to one service: the
+    /// job carries the service name, and the only compose verb is
+    /// `stop <svc>` — no stack-wide `up` or `down` alongside it.
+    #[tokio::test]
+    async fn service_stop_runs_compose_stop_for_one_service() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/web/stop",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(job["stack"], "faketest");
+        assert_eq!(job["action"], "stop");
+        assert_eq!(job["service"], "web");
+        assert_eq!(job["status"], "queued");
+        let id = job["id"].as_u64().unwrap();
+
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+        assert_eq!(final_job["output"], "ok");
+        assert_eq!(final_job["service"], "web");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("stop web")),
+            "expected a `stop web` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations
+                .iter()
+                .any(|i| i.contains("down") || i.contains("up -d")),
+            "a service stop must not touch the rest of the stack: {invocations:?}"
+        );
+    }
+
+    /// A per-service start brings up exactly that service, with
+    /// `--no-deps` so a stopped dependency is not started alongside it.
+    #[tokio::test]
+    async fn service_start_uses_no_deps_up() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/db/start",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.ends_with("up -d --no-deps db")),
+            "expected an `up -d --no-deps db` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations
+                .iter()
+                .any(|i| i.contains("--remove-orphans") || i.ends_with("web")),
+            "a service start must not bring up other services: {invocations:?}"
+        );
+    }
+
+    /// Per-service restart on a service with containers probes first
+    /// (`ps -q --all <svc>`) and takes the plain `restart <svc>` path —
+    /// no `up` fallback.
+    #[tokio::test]
+    async fn service_restart_restarts_a_service_with_containers() {
+        let h = Harness::new();
+        h.mark_has_containers();
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/web/restart",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+        assert_eq!(final_job["output"].as_str().unwrap(), "ok");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("ps -q --all web")),
+            "expected a service container probe, got {invocations:?}"
+        );
+        assert!(
+            invocations.iter().any(|i| i.ends_with("restart web")),
+            "expected a `restart web` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations
+                .iter()
+                .any(|i| i.contains("up -d")),
+            "a service with containers must not be brought up again: {invocations:?}"
+        );
+    }
+
+    /// `restart <svc>` exits 0 doing nothing when the service has no
+    /// containers, so restart probes first and `up -d --no-deps` a service
+    /// that has never been started — the per-service twin of the
+    /// stack-level probe-and-fallback.
+    #[tokio::test]
+    async fn service_restart_brings_up_a_service_that_has_never_been_up() {
+        let h = Harness::new();
+        // No marker file: the fake's `ps -q --all web` probe prints nothing.
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/web/restart",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
+        let output = final_job["output"].as_str().unwrap();
+        assert!(
+            output.contains("nothing to restart"),
+            "unexpected output: {output}"
+        );
+        assert!(output.contains("up -d"), "unexpected output: {output}");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("ps -q --all web")),
+            "expected a service container probe, got {invocations:?}"
+        );
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.ends_with("up -d --no-deps web")),
+            "expected a fallback `up -d --no-deps web`, got {invocations:?}"
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains(" restart")),
+            "restart must not run for a service with no containers: {invocations:?}"
+        );
+    }
+
+    /// Per-service actions validate their inputs before spawning a job:
+    /// an unknown action or an unsafe service name is a 400, an unknown
+    /// stack a 404 — and a service the current definitions don't list is
+    /// a 404 too (the cache is warm after a list poll).
+    #[tokio::test]
+    async fn service_action_rejects_bad_input() {
+        let h = Harness::new();
+        // Warm the definitions cache so the service check has something
+        // to consult (the list endpoint samples inline on a cold cache).
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Unknown action: 400 listing the valid ones; nothing spawned.
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/web/bogus",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["output"].as_str().unwrap().contains("unknown service action"));
+
+        // Invalid service name (a leading `-` would parse as a compose
+        // flag): 400. Stack-only verbs are not per-service actions.
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/-x/stop",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["output"].as_str().unwrap().contains("invalid service name"));
+        let (status, _, _) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/web/down",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Unknown stack: 404.
+        let (status, _, _) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/nosuchstack/services/web/stop",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A service the definitions don't list: 404, and no compose verb
+        // ran for it.
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/nosuch/stop",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["output"].as_str().unwrap().contains("does not define service"));
+        assert!(
+            !h.invocations().iter().any(|i| i.contains("nosuch")),
+            "no compose verb should name the unknown service"
+        );
+
+        // A defined service passes the same check (the job runs).
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/services/web/stop",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "ok", "job never finished: {final_job}");
     }
 
     #[tokio::test]
