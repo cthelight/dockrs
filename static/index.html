@@ -197,7 +197,17 @@
               </div>
             </div>
             <div class="files-main">
-              <aside class="files-list" id="files-list" aria-label="Files in stack directory"></aside>
+              <!-- The sidebar is a column: a slim toolbar row (new file)
+                   above the scrolling list. The toolbar lives outside
+                   #files-list so list re-renders never wipe it. -->
+              <div class="files-side">
+                <div class="files-side-head">
+                  <button class="btn" id="files-new" title="New file or directory — end the name with / for a directory" aria-label="New file or directory">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  </button>
+                </div>
+                <aside class="files-list" id="files-list" aria-label="Files in stack directory"></aside>
+              </div>
               <div class="files-editor">
                 <div class="editor-host" id="editor-host">
                   <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
@@ -240,6 +250,24 @@
     <div class="confirm-actions">
       <button class="btn" id="add-cancel">Cancel</button>
       <button class="btn primary" id="add-create">Create</button>
+    </div>
+  </div>
+</div>
+
+<!-- New-file dialog: creates a file — or a directory when the name ends
+     in `/` — inside the current stack's directory, making parent
+     directories as needed. The server enforces that the path stays
+     inside the stack; errors land inline, like the new-stack dialog's. -->
+<div id="newfile-overlay" class="overlay hidden">
+  <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="newfile-title" tabindex="-1">
+    <h2 id="newfile-title">New file</h2>
+    <p class="add-hint">Created inside this stack&rsquo;s directory; parent directories are made as needed. End the name with <code>/</code> to create a directory instead.</p>
+    <label class="add-label" for="newfile-name">File or directory path</label>
+    <input id="newfile-name" class="add-input" type="text" placeholder="conf.d/app.conf" autocomplete="off" spellcheck="false">
+    <p class="add-error hidden" id="newfile-error" role="alert"></p>
+    <div class="confirm-actions">
+      <button class="btn" id="newfile-cancel">Cancel</button>
+      <button class="btn primary" id="newfile-create">Create</button>
     </div>
   </div>
 </div>

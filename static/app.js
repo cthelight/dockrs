@@ -915,6 +915,99 @@ async function submitAddStack() {
   showAddError((res.data && res.data.error) || `creation failed (HTTP ${res.status})`);
 }
 
+/* ---------- new-file dialog ----------
+ * Creates a file — or a directory when the name ends in `/` — inside the
+ * current stack's directory; parent directories are made as needed. The
+ * server is the source of truth for what stays inside the stack (it
+ * rejects `..`, absolute paths, and symlink escapes); this mirrors the
+ * new-stack dialog: styled overlay, inline errors, focus in/out. */
+
+let creatingFile = false; // a creation request is in flight
+
+function newFileOpen() {
+  return !$("newfile-overlay").classList.contains("hidden");
+}
+
+function openNewFileDialog() {
+  if (newFileOpen()) return;
+  $("newfile-name").value = "";
+  clearNewFileError();
+  $("newfile-overlay").classList.remove("hidden");
+  syncModalScroll();
+  rememberFocus();
+  focusDialog("newfile-overlay");
+  // Focus lands on the name field — the dialog's whole purpose.
+  $("newfile-name").focus();
+}
+
+function closeNewFileDialog() {
+  if (!newFileOpen()) return;
+  $("newfile-overlay").classList.add("hidden");
+  syncModalScroll();
+  clearNewFileError();
+  restoreFocus(null, null);
+}
+
+function showNewFileError(msg) {
+  $("newfile-error").textContent = msg;
+  $("newfile-error").classList.remove("hidden");
+  $("newfile-name").classList.add("invalid");
+}
+
+function clearNewFileError() {
+  $("newfile-error").textContent = "";
+  $("newfile-error").classList.add("hidden");
+  $("newfile-name").classList.remove("invalid");
+}
+
+async function submitNewFile() {
+  if (creatingFile) return;
+  const name = $("newfile-name").value.trim();
+  if (!name) {
+    showNewFileError("Please enter a file or directory name.");
+    return;
+  }
+  // Captured before the request: if the user navigates to another stack
+  // while it's in flight, the refresh below must not land on the wrong
+  // list (the file itself was created server-side either way).
+  const stack = filesStack;
+  clearNewFileError();
+  creatingFile = true;
+  const btn = $("newfile-create");
+  btn.disabled = true;
+  let res;
+  try {
+    res = await api(`/api/stacks/${encodeURIComponent(stack)}/files`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+  } catch (e) {
+    creatingFile = false;
+    btn.disabled = false;
+    showNewFileError(`Request failed: ${(e && e.message) || e}`);
+    return;
+  }
+  creatingFile = false;
+  btn.disabled = false;
+
+  if (res.status === 201 && res.data && res.data.ok) {
+    closeNewFileDialog();
+    const path = res.data.path;
+    toast(res.data.is_dir ? `Directory “${path}” created` : `File “${path}” created`, "ok");
+    if (stack === filesStack && route.view === "detail") {
+      await loadFileList();
+      // A new file opens in the editor, ready to type into — selectFile
+      // runs the unsaved-changes guard like any list click. A directory
+      // has nothing to open: the list shows files (with their directory
+      // as a prefix), so the new directory surfaces once it holds one.
+      if (!res.data.is_dir) await selectFile(path);
+    }
+    return;
+  }
+  showNewFileError((res.data && res.data.error) || `creation failed (HTTP ${res.status})`);
+}
+
 /* ---------- keyboard shortcuts dialog ---------- */
 
 // Mirrors the new-stack dialog: focus in, Tab trapped, focus restored.
@@ -1941,9 +2034,11 @@ document.addEventListener("keydown", (e) => {
     ? $("confirm-overlay")
     : addOpen()
       ? $("add-overlay")
-      : helpOpen()
-        ? $("help-overlay")
-        : null;
+      : newFileOpen()
+        ? $("newfile-overlay")
+        : helpOpen()
+          ? $("help-overlay")
+          : null;
   if (!overlay) return;
   const panel = dialogPanel(overlay);
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
@@ -1973,6 +2068,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (confirmOpen()) closeConfirm(false);
     else if (addOpen()) closeAddDialog();
+    else if (newFileOpen()) closeNewFileDialog();
     else if (helpOpen()) closeHelp();
     else if (route.view === "detail" && !isTyping()) {
       // Back to the overview — after the discard guard if edits are pending.
@@ -1982,7 +2078,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || helpOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || newFileOpen() || helpOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -2164,6 +2260,21 @@ $("add-cancel").addEventListener("click", () => closeAddDialog());
 $("add-create").addEventListener("click", submitAddStack);
 $("add-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeAddDialog();
+});
+
+$("files-new").addEventListener("click", openNewFileDialog);
+$("newfile-cancel").addEventListener("click", () => closeNewFileDialog());
+$("newfile-create").addEventListener("click", submitNewFile);
+$("newfile-overlay").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeNewFileDialog();
+});
+// Typing clears the previous error (and the invalid styling) at once.
+$("newfile-name").addEventListener("input", clearNewFileError);
+$("newfile-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitNewFile();
+  }
 });
 
 $("help-open").addEventListener("click", openHelp);

@@ -1379,10 +1379,27 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .files-main { flex: 1; display: flex; min-height: 0; }
 
-.files-list {
+/* Sidebar column: a slim toolbar row (new file) above the scrolling list.
+   The toolbar lives outside #files-list, so list re-renders never wipe it. */
+.files-side {
   width: 260px;
   flex-shrink: 0;
   border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.files-side-head {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 8px 0;
+  flex-shrink: 0;
+}
+
+.files-list {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 8px;
   display: flex;
