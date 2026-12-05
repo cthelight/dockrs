@@ -3249,6 +3249,35 @@ function focusDialog(overlayId) {
   if (panel) panel.focus();
 }
 
+/* ---------- dialog registry ---------- */
+
+/* Every modal in one ordered list. The Tab focus trap, the Escape cascade,
+   and the global-shortcut guard all walk this instead of keeping their own
+   parallel chains — a new dialog gets one entry here and is wired into all
+   three at once. The first open entry wins (list order = check order).
+   `overlayId` names the dialog's overlay element; `close` takes no
+   arguments. */
+const DIALOGS = [
+  { isOpen: confirmOpen, close: () => closeConfirm(false), overlayId: "confirm-overlay" },
+  { isOpen: addOpen, close: closeAddDialog, overlayId: "add-overlay" },
+  { isOpen: newFileOpen, close: closeNewFileDialog, overlayId: "newfile-overlay" },
+  { isOpen: renameOpen, close: closeRenameDialog, overlayId: "rename-overlay" },
+  { isOpen: helpOpen, close: closeHelp, overlayId: "help-overlay" },
+  { isOpen: termSvcOpen, close: closeTermSvcPicker, overlayId: "term-svc-overlay" },
+  { isOpen: termOpen, close: closeTermEsc, overlayId: "term-overlay" },
+];
+
+/* The first open dialog, or null. */
+function openDialog() {
+  return DIALOGS.find((d) => d.isOpen()) || null;
+}
+
+/* Esc on the terminal dialog: inert while a shell runs — shells and pagers
+   use the key; only the pick stage treats it as "close the dialog". */
+function closeTermEsc() {
+  if (!termRunning()) closeTerm();
+}
+
 // Keep Tab inside the open dialog — aria-modal promises focus never
 // escapes.
 document.addEventListener("keydown", (e) => {
@@ -3256,23 +3285,9 @@ document.addEventListener("keydown", (e) => {
   // The run stage must not trap: every key belongs to the terminal (Tab
   // inside a shell is completion, not focus movement).
   if (termRunning()) return;
-  const overlay = confirmOpen()
-    ? $("confirm-overlay")
-    : addOpen()
-      ? $("add-overlay")
-      : newFileOpen()
-        ? $("newfile-overlay")
-        : renameOpen()
-          ? $("rename-overlay")
-          : helpOpen()
-            ? $("help-overlay")
-            : termSvcOpen()
-              ? $("term-svc-overlay")
-              : termOpen()
-                ? $("term-overlay")
-                : null;
-  if (!overlay) return;
-  const panel = dialogPanel(overlay);
+  const dlg = openDialog();
+  if (!dlg) return;
+  const panel = dialogPanel($(dlg.overlayId));
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
     (el) => el.offsetParent !== null // display:none elements can't take focus
   );
@@ -3298,17 +3313,9 @@ function isTyping() {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (confirmOpen()) closeConfirm(false);
-    else if (addOpen()) closeAddDialog();
-    else if (newFileOpen()) closeNewFileDialog();
-    else if (renameOpen()) closeRenameDialog();
-    else if (helpOpen()) closeHelp();
-    else if (termSvcOpen()) closeTermSvcPicker();
-    else if (termOpen()) {
-      // In the run stage Esc belongs to the terminal (shells and pagers
-      // use it); only the pick stage treats it as "close the dialog".
-      if (!termRunning()) closeTerm();
-    } else if (svcMenuOpen()) {
+    const dlg = openDialog();
+    if (dlg) dlg.close();
+    else if (svcMenuOpen()) {
       // The row menu is a popover, not a modal — Esc closes it and puts
       // focus back on the row it came from.
       closeSvcMenu(true);
@@ -3320,7 +3327,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || termSvcOpen() || termOpen() || svcMenuOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (openDialog() || svcMenuOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
