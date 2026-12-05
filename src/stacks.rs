@@ -248,17 +248,17 @@ pub struct CommandOutput {
     /// belong in the display.
     pub output: String,
     /// stdout alone, ANSI-stripped and trimmed. Output dockrs *parses*
-    /// (`config --services`, `ps --format json`, the `ps -q` probe) comes
-    /// from here, never from `output`: compose writes warnings and log
-    /// lines (`WARN[0000] …`, `time=… level=… msg=…`) to stderr, and
+    /// (`config --format json`, `ps --format json`, the `ps -q` probe)
+    /// comes from here, never from `output`: compose writes warnings and
+    /// log lines (`WARN[0000] …`, `time=… level=… msg=…`) to stderr, and
     /// mixing them into parsed output made a log line look like a service.
     pub stdout: String,
 }
 
 /// Bytes kept per stream (stdout and stderr separately) of a command's
-/// output. Everything dockrs *parses* out of compose (`config --services`,
-/// the `ps -q` probe) is tiny, so the tail cap can never break parsing —
-/// it bounds only the human-readable job output. A chatty or runaway
+/// output. Everything dockrs *parses* out of compose (`config --format
+/// json`, the `ps -q` probe) is tiny, so the tail cap can never break
+/// parsing — it bounds only the human-readable job output. A chatty or runaway
 /// command (a build log in the hundreds of MiB) can no longer grow the
 /// job map's memory without limit.
 const OUTPUT_CAP: usize = 64 * 1024;
@@ -412,6 +412,7 @@ pub enum Action {
     Stop,
     Restart,
     Update,
+    Build,
     Down,
 }
 
@@ -422,6 +423,7 @@ impl Action {
             "stop" => Some(Self::Stop),
             "restart" => Some(Self::Restart),
             "update" => Some(Self::Update),
+            "build" => Some(Self::Build),
             "down" => Some(Self::Down),
             _ => None,
         }
@@ -548,6 +550,16 @@ impl Action {
                     output: format!("pull:\n{pull_txt}\n\n--- up -d --build ---\n{}", up.output),
                 })
             }
+            Self::Build => {
+                // Builds every buildable service (cached layers make a
+                // no-change rebuild fast); on an image-only stack compose
+                // exits 0 with a "No services to build" warning, so the
+                // action is a clean no-op there too. Same 900 s budget as
+                // Update's `up --build`: a cold build of a big image can
+                // take a while.
+                cmd.run(stack, &["build".to_string()], Duration::from_secs(900), progress)
+                    .await
+            }
             Self::Down => {
                 cmd.run(
                     stack,
@@ -574,6 +586,10 @@ pub enum StackState {
 pub struct ServiceStatus {
     pub name: String,
     pub defined: bool,
+    /// True when the service defines a `build:` section — the UI marks
+    /// such rows. Only defined rows can know; observed-but-undefined rows
+    /// report false.
+    pub builds: bool,
     pub containers: u32,
     pub running: u32,
     /// One entry per container: "running", "exited", "unhealthy", …
@@ -587,6 +603,9 @@ pub struct StackStatus {
     pub services: Vec<ServiceStatus>,
     pub running: u32,
     pub containers: u32,
+    /// True when any service defines a `build:` section — the detail page
+    /// shows a Build action for such stacks.
+    pub buildable: bool,
     /// Per-container CPU/memory usage, overlaid from the background
     /// collector's cache (empty when it has no fresh sample). Feeds the
     /// overview cards' usage row; the detail page's usage charts use the
@@ -594,36 +613,61 @@ pub struct StackStatus {
     pub stats: Vec<engine::ContainerStats>,
 }
 
-/// True when `s` has the shape compose accepts as a service name: its own
-/// validated charset, `[A-Za-z0-9._-]+`. Anything else on a line (spaces,
-/// `=`, `[`, `:` …) means the line is not a service name.
-fn is_service_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+/// One service a stack defines, as reported by `docker compose config
+/// --format json`.
+#[derive(Debug, Clone)]
+pub struct ServiceDef {
+    pub name: String,
+    /// True when the service carries a `build:` section — the UI marks
+    /// such rows, and the detail page offers a Build action for the stack.
+    pub builds: bool,
 }
 
-/// Parses `docker compose config --services` output: one service name per
-/// line. The stdout-only capture in [`run_cmd`] already keeps compose's
-/// stderr diagnostics out; the charset filter is the second belt — even a
-/// line logged to stdout (a `time=… level=… msg=…` record, a `WARN[…]`
-/// note) can never become a phantom service in the UI.
-fn parse_services(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|l| is_service_name(l))
-        .map(str::to_string)
-        .collect()
+/// A stack's parsed compose definitions: one `config --format json` call
+/// yields both the service list and which services build. Cached per
+/// fingerprint (see [`compose_fingerprint`]); `Default` is the empty
+/// definition that stands in for "unknown" while a load has failed.
+#[derive(Debug, Clone, Default)]
+pub struct StackConfig {
+    pub services: Vec<ServiceDef>,
+    /// True when at least one service defines a `build:` section.
+    pub buildable: bool,
+}
+
+/// Parses `docker compose config --format json` stdout: service names are
+/// the `services` object's keys (serde_json iterates them sorted, so the
+/// list is deterministic), and a service builds when its entry carries a
+/// non-null `build` key. All-or-nothing: malformed JSON or a missing
+/// `services` map is `None`, and the caller does not cache the result.
+///
+/// The stdout-only capture in [`run_cmd`] already keeps compose's stderr
+/// diagnostics out; unlike the old line-based `--services` parse there is
+/// nothing to filter per line — a stray log record can't parse as JSON, so
+/// it fails the whole call instead of becoming a phantom service.
+fn parse_config_json(output: &str) -> Option<StackConfig> {
+    let v: serde_json::Value = serde_json::from_str(output).ok()?;
+    let services = v.get("services")?.as_object()?;
+    let defs: Vec<ServiceDef> = services
+        .iter()
+        .map(|(name, def)| ServiceDef {
+            name: name.clone(),
+            builds: def.get("build").is_some_and(|b| !b.is_null()),
+        })
+        .collect();
+    let buildable = defs.iter().any(|d| d.builds);
+    Some(StackConfig {
+        services: defs,
+        buildable,
+    })
 }
 
 /// Compose-file fingerprint: each file's relative path and mtime in ms,
-/// sorted. Unchanged fingerprint ⇒ a cached `config --services` list is
-/// still valid.
+/// sorted. Unchanged fingerprint ⇒ a cached `config --format json` result
+/// is still valid.
 pub type Fingerprint = Vec<(String, u64)>;
 
 /// Cheap fingerprint of a stack's compose file(s). When unchanged, the
-/// `config --services` result computed for it is still valid and can be
+/// `config --format json` result computed for it is still valid and can be
 /// reused instead of spawning another compose process on every status poll.
 pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
     let mut v: Fingerprint = stack
@@ -641,12 +685,18 @@ pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
     v
 }
 
-/// The service names a stack defines, via `docker compose config
-/// --services`. `None` when the call failed (compose missing, bad file,
-/// timeout) — callers treat that as "unknown" and do not cache it, so a
-/// transient error doesn't stick around until the compose file changes.
-pub async fn config_services(cmd: &ComposeCmd, stack: &Stack) -> Option<Vec<String>> {
-    let cfg_args = ["config".to_string(), "--services".to_string()];
+/// A stack's service definitions via `docker compose config --format
+/// json` — one call yields both the service names and which ones build.
+/// `None` when the call failed (compose missing, bad file, timeout, or
+/// unparseable output) — callers treat that as "unknown" and do not cache
+/// it, so a transient error doesn't stick around until the compose file
+/// changes.
+pub async fn load_config(cmd: &ComposeCmd, stack: &Stack) -> Option<StackConfig> {
+    let cfg_args = [
+        "config".to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+    ];
     let cfg = cmd
         .run(stack, &cfg_args, Duration::from_secs(15), None)
         .await
@@ -654,12 +704,12 @@ pub async fn config_services(cmd: &ComposeCmd, stack: &Stack) -> Option<Vec<Stri
     if !cfg.ok {
         return None;
     }
-    Some(parse_services(&cfg.stdout))
+    parse_config_json(&cfg.stdout)
 }
 
 /// Status of a stack for the UI, aggregated from the engine's container
-/// list: `defined` carries the stack's service names (from
-/// [`config_services`], usually cached), `containers` the engine-reported
+/// list: `config` carries the stack's service definitions (from
+/// [`load_config`], usually cached), `containers` the engine-reported
 /// containers of this stack (already filtered by project by the caller).
 ///
 /// A container counts toward `running` only when its display state is
@@ -673,14 +723,15 @@ pub async fn config_services(cmd: &ComposeCmd, stack: &Stack) -> Option<Vec<Stri
 /// its cached sample onto the status.
 pub fn aggregate_status(
     name: &str,
-    defined: &[String],
+    config: &StackConfig,
     containers: &[engine::ContainerInfo],
 ) -> StackStatus {
     let mut services: Vec<ServiceStatus> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    for svc in defined {
-        let i = slot(&mut services, &mut index, svc, true);
+    for svc in &config.services {
+        let i = slot(&mut services, &mut index, &svc.name, true);
         services[i].defined = true;
+        services[i].builds = svc.builds;
     }
     for c in containers {
         let Some(service) = c.service.as_deref() else {
@@ -712,6 +763,7 @@ pub fn aggregate_status(
         services,
         running,
         containers: total,
+        buildable: config.buildable,
         // Filled in by the list endpoint from the collector's cache; see
         // the field docs.
         stats: Vec::new(),
@@ -729,6 +781,7 @@ pub fn unknown_status(name: &str) -> StackStatus {
         services: Vec::new(),
         running: 0,
         containers: 0,
+        buildable: false,
         stats: Vec::new(),
     }
 }
@@ -746,6 +799,7 @@ fn slot(
     services.push(ServiceStatus {
         name: name.to_string(),
         defined,
+        builds: false,
         containers: 0,
         running: 0,
         states: Vec::new(),
@@ -1134,26 +1188,43 @@ mod tests {
     }
 
     #[test]
-    fn parse_services_keeps_only_real_service_names() {
-        // Plain output: one name per line, blanks ignored.
-        assert_eq!(parse_services("web\ndb\n\n"), ["web", "db"]);
-        // Structured log lines (newer compose logging) and the classic
-        // `WARN[…]` note must not become phantom services — this is the
-        // "time=…" entry that showed up in stack summaries.
-        let noisy = concat!(
-            "time=2026-12-04T09:00:00.000Z level=info msg=\"container started\"\n",
-            "web\n",
-            "WARN[0000] /stacks/example/compose.yml: the attribute `version` is obsolete\n",
-            "time=\"2026-12-04T09:00:00Z\" level=warning msg=\"nope\"\n",
-            "db\n",
-        );
-        assert_eq!(parse_services(noisy), ["web", "db"]);
-        // Dots, underscores and dashes are legal in service names; a name
-        // with anything else (a space, a colon) is not.
-        assert_eq!(
-            parse_services("  my_svc.v2 \nbad name\na:b\n"),
-            ["my_svc.v2"]
-        );
+    fn parse_config_json_reads_services_and_builds() {
+        // Names are the `services` keys — iterated sorted, so the order is
+        // deterministic — and a `build` section marks a buildable service.
+        let c = parse_config_json(
+            r#"{"name":"ft","services":{"db":{"build":{"context":".","dockerfile":"Dockerfile"},"image":"db:latest"},"web":{"image":"web:latest"}}}"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = c.services.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["db", "web"]);
+        assert!(c.services[0].builds);
+        assert!(!c.services[1].builds);
+        assert!(c.buildable);
+
+        // No builds anywhere: not buildable.
+        let c = parse_config_json(r#"{"services":{"web":{"image":"web:latest"}}}"#).unwrap();
+        assert!(!c.buildable);
+        assert!(!c.services[0].builds);
+
+        // Empty stack: valid, no services.
+        let c = parse_config_json(r#"{"services":{}}"#).unwrap();
+        assert!(c.services.is_empty());
+        assert!(!c.buildable);
+
+        // A null `build` (compose never emits one; the guard is
+        // belt-and-braces) does not mark the service buildable.
+        let c = parse_config_json(r#"{"services":{"web":{"build":null}}}"#).unwrap();
+        assert!(!c.services[0].builds);
+        assert!(!c.buildable);
+
+        // Malformed or missing pieces: None — the caller retries, never
+        // caches. Stderr-style noise that somehow reached stdout can't
+        // parse as JSON, so it fails the whole call instead of becoming a
+        // phantom service (the old `--services` line filter's job).
+        assert!(parse_config_json("").is_none());
+        assert!(parse_config_json("not json at all").is_none());
+        assert!(parse_config_json("time=2026-12-04T09:00:00Z level=info msg=\"x\"\n{}").is_none());
+        assert!(parse_config_json(r#"{"name":"ft"}"#).is_none()); // no services key
     }
 
     /// An engine-reported container of the `ft` project.
@@ -1168,11 +1239,26 @@ mod tests {
         }
     }
 
+    /// A config with the given service names, none of them building —
+    /// the shape most aggregation tests need.
+    fn config_of(names: &[&str]) -> StackConfig {
+        StackConfig {
+            services: names
+                .iter()
+                .map(|n| ServiceDef {
+                    name: n.to_string(),
+                    builds: false,
+                })
+                .collect(),
+            buildable: false,
+        }
+    }
+
     #[test]
     fn aggregate_counts_running_and_partial() {
-        let defined = ["web".to_string(), "db".to_string()];
+        let cfg = config_of(&["web", "db"]);
         let containers = [info(Some("web"), "running"), info(Some("db"), "exited")];
-        let s = aggregate_status("ft", &defined, &containers);
+        let s = aggregate_status("ft", &cfg, &containers);
         assert_eq!(s.state, StackState::Partial);
         assert_eq!(s.running, 1);
         assert_eq!(s.containers, 2);
@@ -1185,8 +1271,8 @@ mod tests {
 
     #[test]
     fn aggregate_defined_but_absent_is_stopped() {
-        let defined = ["web".to_string()];
-        let s = aggregate_status("ft", &defined, &[]);
+        let cfg = config_of(&["web"]);
+        let s = aggregate_status("ft", &cfg, &[]);
         assert_eq!(s.state, StackState::Stopped);
         assert_eq!(s.containers, 0);
         assert_eq!(s.services[0].name, "web");
@@ -1198,7 +1284,7 @@ mod tests {
         // A container whose service is not in the (possibly stale) defined
         // list still shows up — as an undefined row.
         let containers = [info(Some("ghost"), "running")];
-        let s = aggregate_status("ft", &[], &containers);
+        let s = aggregate_status("ft", &config_of(&[]), &containers);
         assert_eq!(s.state, StackState::Running); // 1 of 1 running
         assert_eq!(s.services.len(), 1);
         assert!(!s.services[0].defined);
@@ -1207,10 +1293,10 @@ mod tests {
 
     #[test]
     fn aggregate_skips_containers_without_a_service() {
-        let defined = ["web".to_string()];
+        let cfg = config_of(&["web"]);
         let mut orphan = info(Some("web"), "running");
         orphan.service = None;
-        let s = aggregate_status("ft", &defined, &[orphan]);
+        let s = aggregate_status("ft", &cfg, &[orphan]);
         // The only container has no service label: nothing observed, so the
         // stack reads as stopped — no phantom row is created for it.
         assert_eq!(s.state, StackState::Stopped);
@@ -1221,12 +1307,12 @@ mod tests {
 
     #[test]
     fn aggregate_unhealthy_and_starting_do_not_count_as_running() {
-        let defined = ["web".to_string(), "db".to_string()];
+        let cfg = config_of(&["web", "db"]);
         let containers = [
             info(Some("web"), "unhealthy"),
             info(Some("db"), "starting"),
         ];
-        let s = aggregate_status("ft", &defined, &containers);
+        let s = aggregate_status("ft", &cfg, &containers);
         // Up but not healthy: containers exist, none counts as running —
         // strict parity with the compose-based aggregation.
         assert_eq!(s.state, StackState::Stopped);
@@ -1238,9 +1324,35 @@ mod tests {
 
     #[test]
     fn aggregate_without_services_is_unknown() {
-        let s = aggregate_status("ft", &[], &[]);
+        let s = aggregate_status("ft", &config_of(&[]), &[]);
         assert_eq!(s.state, StackState::Unknown);
         assert_eq!(s.services.len(), 0);
+    }
+
+    #[test]
+    fn aggregate_carries_build_flags() {
+        let cfg = StackConfig {
+            services: vec![
+                ServiceDef {
+                    name: "db".into(),
+                    builds: true,
+                },
+                ServiceDef {
+                    name: "web".into(),
+                    builds: false,
+                },
+            ],
+            buildable: true,
+        };
+        let s = aggregate_status("ft", &cfg, &[]);
+        assert!(s.buildable);
+        assert!(s.services[0].builds);
+        assert!(!s.services[1].builds);
+        // An observed-but-undefined row can't know: not buildable, and the
+        // stack itself is only buildable per its definitions.
+        let s = aggregate_status("ft", &config_of(&[]), &[info(Some("ghost"), "running")]);
+        assert!(!s.buildable);
+        assert!(!s.services[0].builds);
     }
 
     #[test]
@@ -1251,6 +1363,7 @@ mod tests {
         assert!(s.services.is_empty());
         assert_eq!(s.running, 0);
         assert_eq!(s.containers, 0);
+        assert!(!s.buildable);
         assert!(s.stats.is_empty());
     }
 

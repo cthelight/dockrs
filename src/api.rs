@@ -390,8 +390,9 @@ fn latest_usage(state: &AppState, name: &str) -> Option<Vec<engine::ContainerSta
 
 /// One status-sampling pass: a single Engine API list for all containers,
 /// grouped per stack through the compose project label and aggregated
-/// with the fingerprint-cached service lists (`compose config --services`
-/// spawns only on cache miss). Results are stored in the status cache.
+/// with the fingerprint-cached compose definitions (`compose config
+/// --format json` spawns only on cache miss). Results are stored in the
+/// status cache.
 /// Driven by the background collector and, inline, by `list_stacks` for
 /// stacks the cache can't serve (never sampled, compose files edited,
 /// entry aged out) and by stack actions, which resample so the client's
@@ -439,7 +440,7 @@ async fn sample_statuses_with(
     found: &[stacks::Stack],
     containers: Arc<Vec<engine::ContainerInfo>>,
 ) -> Vec<stacks::StackStatus> {
-    // Attach cached service lists (skips `compose config` while the compose
+    // Attach cached definitions (skips `compose config` while the compose
     // files are unchanged); the cache guard lives in a sync helper so the
     // handler's future stays Send.
     let tasks = state.cached_defined(found);
@@ -449,14 +450,14 @@ async fn sample_statuses_with(
         let state = state.clone();
         let containers = Arc::clone(&containers);
         handles.push(tokio::spawn(async move {
-            // Cache hit: the cached list stands. Miss: recompute via
-            // compose when available; a failed recompute yields an empty
-            // list that is deliberately not cached.
-            let (defined, to_cache) = match defined {
+            // Cache hit: the cached definitions stand. Miss: recompute via
+            // compose when available; a failed recompute yields the empty
+            // definition, deliberately not cached.
+            let (cfg, to_cache) = match defined {
                 Some(d) => (d, None),
                 None => {
                     let computed = match state.compose() {
-                        Some(cmd) => stacks::config_services(&cmd, &stack).await,
+                        Some(cmd) => stacks::load_config(&cmd, &stack).await,
                         None => None,
                     };
                     let d = computed.clone().unwrap_or_default();
@@ -468,7 +469,7 @@ async fn sample_statuses_with(
                 .filter(|c| c.project.as_deref() == Some(stack.name.as_str()))
                 .cloned()
                 .collect();
-            let status = stacks::aggregate_status(&stack.name, &defined, &mine);
+            let status = stacks::aggregate_status(&stack.name, &cfg, &mine);
             (stack, fp, status, to_cache)
         }));
     }
@@ -762,11 +763,11 @@ pub struct AppState {
     /// subscriber and kept — one channel per stack ever streamed,
     /// bounded by the stack count.
     failures: Mutex<HashMap<String, tokio::sync::broadcast::Sender<Job>>>,
-    /// Per-stack cache of `compose config --services` results: stack name →
-    /// (compose-file fingerprint, service names). Status polls skip the
-    /// config spawn while the fingerprint (compose file paths + mtimes)
-    /// is unchanged — see `stacks::compose_fingerprint`.
-    defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, Vec<String>)>>,
+    /// Per-stack cache of `compose config --format json` results: stack
+    /// name → (compose-file fingerprint, parsed definitions). Status polls
+    /// skip the config spawn while the fingerprint (compose file paths +
+    /// mtimes) is unchanged — see `stacks::compose_fingerprint`.
+    defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, stacks::StackConfig)>>,
     /// Per-stack usage history gathered by the background collector
     /// (`spawn_collector`): stack name → recent samples. Status and
     /// stats requests read from here and never sample themselves.
@@ -1050,10 +1051,11 @@ impl AppState {
         failed
     }
 
-    /// Snapshot of the cached `compose config --services` lists for the
-    /// given stacks: each stack paired with its compose-file fingerprint
-    /// and the cached service list (if the fingerprint still matches).
-    /// A cache hit lets the status poll skip the `compose config` spawn.
+    /// Snapshot of the cached `compose config --format json` definitions
+    /// for the given stacks: each stack paired with its compose-file
+    /// fingerprint and the cached definitions (if the fingerprint still
+    /// matches). A cache hit lets the status poll skip the `compose
+    /// config` spawn.
     ///
     /// Synchronous on purpose: `MutexGuard` is `!Send`, and even a dropped
     /// one makes an async fn's future `!Send` (rustc treats it as possibly
@@ -1061,7 +1063,7 @@ impl AppState {
     fn cached_defined(
         &self,
         found: &[stacks::Stack],
-    ) -> Vec<(stacks::Stack, stacks::Fingerprint, Option<Vec<String>>)> {
+    ) -> Vec<(stacks::Stack, stacks::Fingerprint, Option<stacks::StackConfig>)> {
         let cache = self
             .defined_cache
             .lock()
@@ -1079,9 +1081,9 @@ impl AppState {
             .collect()
     }
 
-    /// Record freshly computed service lists. Retention of vanished stacks
+    /// Record freshly computed definitions. Retention of vanished stacks
     /// is `prune_caches`' job (only full passes know the complete set).
-    fn update_defined_cache(&self, fresh: Vec<(String, stacks::Fingerprint, Vec<String>)>) {
+    fn update_defined_cache(&self, fresh: Vec<(String, stacks::Fingerprint, stacks::StackConfig)>) {
         let mut cache = self
             .defined_cache
             .lock()
@@ -1370,7 +1372,7 @@ pub async fn stack_action(
             Json(ActionResponse {
                 ok: false,
                 output: format!(
-                    "unknown action `{action_name}` (expected: start, stop, restart, update, down)"
+                    "unknown action `{action_name}` (expected: start, stop, restart, update, build, down)"
                 ),
             }),
         )
@@ -1959,10 +1961,11 @@ mod tests {
     /// dockrs uses. `ps -q --all` (the restart probe) prints container IDs
     /// only while the `qfile` marker exists; a bare `ps` now exits 1 —
     /// status comes from the Engine API, so any `ps` call is a regression
-    /// and the failure makes it visible. `config` writes stderr noise —
-    /// structured `time=…` log lines and a classic `WARN[…]` note —
-    /// mimicking what real compose emits; dockrs must parse stdout only,
-    /// or the noise shows up as phantom services in the UI. Three more
+    /// and the failure makes it visible. `config --format json` answers
+    /// with a fixed JSON document (web image-only, db buildable) and
+    /// writes stderr noise around it — structured `time=…` log lines and a
+    /// classic `WARN[…]` note — mimicking what real compose emits; dockrs
+    /// must parse stdout only, or the noise breaks the JSON parse. Three more
     /// markers flip behaviour for the action-progress tests: `failfile`
     /// makes stack actions exit 1 (a failed job), `holdfile` holds
     /// `logs` open until removed (bounded, so a stuck assertion can never
@@ -2006,7 +2009,7 @@ case "${{1:-}}" in
   config)
     printf 'time=2026-12-04T09:00:00.000Z level=info msg="starting services"\n' >&2
     printf 'WARN[0000] /stacks/faketest/compose.yml: the attribute `version` is obsolete\n' >&2
-    printf 'web\ndb\n'
+    printf '{{"name":"faketest","services":{{"web":{{"image":"web:latest"}},"db":{{"build":{{"context":".","dockerfile":"Dockerfile"}},"image":"db:latest"}}}}}}\n'
     ;;
   ps)
     if [ "${{2:-}}" = "-q" ]; then
@@ -2020,7 +2023,7 @@ case "${{1:-}}" in
       exit 1
     fi
     ;;
-  up|stop|restart|pull|down)
+  up|stop|restart|pull|down|build)
     if [ -f '{failfile}' ]; then
       echo "fake-compose: error while applying fake changes" >&2
       exit 1
@@ -2876,6 +2879,36 @@ esac
         );
     }
 
+    /// The Build action runs `docker compose build` as an ordinary job:
+    /// its output lands in the job, and no other compose verb runs.
+    #[tokio::test]
+    async fn build_action_runs_compose_build() {
+        let h = Harness::new();
+        let job = run_action_ok(&h, "build").await;
+        assert_eq!(job["action"], "build");
+        assert_eq!(job["output"].as_str().unwrap(), "ok");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("build")),
+            "expected a `build` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations
+                .iter()
+                .any(|i| i.contains("up -d") || i.contains("pull")),
+            "build must not pull or bring the stack up: {invocations:?}"
+        );
+        // The post-job status resample reads the definitions (the cache
+        // was cold: no status poll ran before the action).
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.ends_with("config --format json")),
+            "the post-job resample needs the definitions: {invocations:?}"
+        );
+    }
+
     #[tokio::test]
     async fn stacks_are_discovered_with_parsed_status() {
         let h = Harness::new();
@@ -2895,12 +2928,20 @@ esac
             .iter()
             .map(|x| x["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["web", "db"]);
+        // Definitions come from `config --format json`, whose services map
+        // is sorted: db before web.
+        assert_eq!(names, ["db", "web"]);
+        // The fake's JSON gives db a `build` section and web none, so the
+        // stack is buildable and only db's row is marked.
+        assert_eq!(s["buildable"], true);
         assert_eq!(services[0]["defined"], true);
-        assert_eq!(services[0]["running"], 1);
-        assert_eq!(services[0]["states"], json!(["running"]));
-        assert_eq!(services[1]["running"], 0);
-        assert_eq!(services[1]["states"], json!(["exited"]));
+        assert_eq!(services[0]["builds"], true);
+        assert_eq!(services[0]["running"], 0);
+        assert_eq!(services[0]["states"], json!(["exited"]));
+        assert_eq!(services[1]["defined"], true);
+        assert_eq!(services[1]["builds"], false);
+        assert_eq!(services[1]["running"], 1);
+        assert_eq!(services[1]["states"], json!(["running"]));
 
         // Usage row: empty until the collector has a sample. The status
         // poll itself queries the engine once (the list) and spawns compose
@@ -2910,7 +2951,7 @@ esac
         assert_eq!(
             invocations
                 .iter()
-                .filter(|i| i.ends_with("config --services"))
+                .filter(|i| i.ends_with("config --format json"))
                 .count(),
             1,
             "config should run once for the first status sample: {invocations:?}"
@@ -2952,7 +2993,7 @@ esac
         assert_eq!(
             invocations
                 .iter()
-                .filter(|i| i.ends_with("config --services"))
+                .filter(|i| i.ends_with("config --format json"))
                 .count(),
             1,
             "config should run once, then be cached: {invocations:?}"
@@ -3020,7 +3061,7 @@ esac
         assert_eq!(
             h.invocations()
                 .iter()
-                .filter(|i| i.ends_with("config --services"))
+                .filter(|i| i.ends_with("config --format json"))
                 .count(),
             2,
             "the changed compose file must re-run config: {:?}",
