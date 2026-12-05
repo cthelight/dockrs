@@ -123,6 +123,10 @@ entirely; the first request resumes full-rate sampling within a tick.
 - The log viewer supports **line filtering**, a wrap toggle, a
   jump-to-latest button with a count of new lines while you're scrolled up,
   and copy-to-clipboard
+- Running actions show **live progress**: a strip above the log body lists
+  each in-flight action with a spinner, elapsed time, and its latest
+  compose output lines (expandable for recent history), so a big pull or
+  build is visible instead of a silent spinner
 - The editor has **line numbers**, current-line highlighting, Tab-indent,
   and Ctrl/Cmd+S save
 - Loading, empty, and error states are all covered (skeleton cards, an
@@ -142,7 +146,10 @@ entirely; the first request resumes full-rate sampling within a tick.
 Actions run as background jobs: `POST` returns `202 Accepted` with a job
 object, and the UI polls `GET /api/jobs/{id}` until it finishes (compose
 commands can take minutes). Job status is one of `queued`, `running`, `ok`,
-`failed`; the finished job carries the command output.
+`failed`; the finished job carries the command output. While a job runs,
+`GET /api/stacks/{name}/jobs` lists the in-flight jobs with their recent
+output lines (a capped ring) — the detail page polls it to show a long
+action's progress live.
 
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
 per-service filtering and an initial tail. Compose's own diagnostics (the
@@ -188,6 +195,11 @@ POST /api/stacks                              (create; body {name}; 201, or 400
                                               collision — seeds compose.yaml)
 POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
+GET  /api/stacks/{name}/jobs                         (in-flight jobs — each
+                                                     with its recent output
+                                                     lines, oldest first;
+                                                     the UI polls it for
+                                                     live action progress)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
 GET  /api/stacks/{name}/stats                       (cached usage: latest rows
                                                      + 2-min sample history;
