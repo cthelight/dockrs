@@ -770,6 +770,15 @@ function confirmOpen() {
   return !$("confirm-overlay").classList.contains("hidden");
 }
 
+/* Any open dialog locks the page behind it (body.modal-open). Dialogs
+   don't stack today, but the OR keeps the lock honest if they ever do. */
+function syncModalScroll() {
+  document.body.classList.toggle(
+    "modal-open",
+    confirmOpen() || addOpen() || helpOpen()
+  );
+}
+
 function askConfirm(opts) {
   // A second click while a dialog is open must not orphan the first promise.
   if (confirmResolve) return Promise.resolve(false);
@@ -780,6 +789,7 @@ function askConfirm(opts) {
     $("confirm-body").textContent = opts.body;
     $("confirm-ok").textContent = opts.okLabel || "Confirm";
     $("confirm-overlay").classList.remove("hidden");
+    syncModalScroll();
     rememberFocus();
     focusDialog("confirm-overlay");
     // Focus lands on Cancel: the safe default for a destructive action.
@@ -790,6 +800,7 @@ function askConfirm(opts) {
 function closeConfirm(result) {
   if (!confirmResolve) return;
   $("confirm-overlay").classList.add("hidden");
+  syncModalScroll();
   const resolve = confirmResolve;
   confirmResolve = null;
   const f = confirmFocus;
@@ -817,6 +828,7 @@ function openAddDialog() {
   $("add-name").value = "";
   clearAddError();
   $("add-overlay").classList.remove("hidden");
+  syncModalScroll();
   rememberFocus();
   focusDialog("add-overlay");
   // Focus lands on the name field — the dialog's whole purpose.
@@ -826,6 +838,7 @@ function openAddDialog() {
 function closeAddDialog() {
   if (!addOpen()) return;
   $("add-overlay").classList.add("hidden");
+  syncModalScroll();
   clearAddError();
   restoreFocus(null, null);
 }
@@ -902,6 +915,7 @@ function helpOpen() {
 function openHelp() {
   if (helpOpen()) return;
   $("help-overlay").classList.remove("hidden");
+  syncModalScroll();
   rememberFocus();
   focusDialog("help-overlay");
   // Focus lands on Close — the panel's only control and its safe exit.
@@ -911,6 +925,7 @@ function openHelp() {
 function closeHelp() {
   if (!helpOpen()) return;
   $("help-overlay").classList.add("hidden");
+  syncModalScroll();
   restoreFocus(null, null);
 }
 

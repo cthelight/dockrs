@@ -719,15 +719,28 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
 
 /* ---------- overlays ---------- */
 
+/* Any open dialog locks the page behind it: overview scrolls, and a
+   fixed overlay does not block wheel/touch on its own. (Detail mode
+   is already locked.) Toggled by syncModalScroll() in app.js. */
+body.modal-open { overflow: hidden; }
+
 .overlay {
   position: fixed;
   inset: 0;
   background: var(--overlay);
   backdrop-filter: blur(4px);
-  display: grid;
-  place-items: center;
+  display: flex;
+  /* A panel taller than the viewport (help on a short window, long
+     confirm text) scrolls inside the overlay instead of being clipped. */
+  overflow-y: auto;
+  padding: 24px 0;
   z-index: 50;
 }
+
+/* margin:auto centers the panel when it fits; when the panel is taller
+   than the viewport the margins collapse to zero and it stays reachable
+   from the top — plain centering would clip it beyond the scroll range. */
+.overlay > * { margin: auto; }
 
 /* ---------- detail page ---------- */
 
