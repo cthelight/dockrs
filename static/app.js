@@ -188,11 +188,20 @@ function resetEditor() {
   $("editor-ta").value = "";
 }
 
-/* Unsaved-editor guard for anything that navigates away from the detail
-   page (sidebar, back links, Esc). */
+/* Unsaved-editor guard for anything that leaves the detail page (sidebar,
+   back links, Esc) or swaps the open file. Uses the app's styled dialog
+   instead of the native confirm(): the native one blocks the page, can't
+   be themed, and looks broken inside an SPA. Resolves false while the
+   dialog is up (a second prompt must not orphan the first). */
 function confirmLeaveDetail() {
-  if (editing && dirty) return confirm("Discard unsaved changes?");
-  return true;
+  if (!editing || !dirty) return Promise.resolve(true);
+  return askConfirm({
+    title: "Discard unsaved changes?",
+    body: currentFile
+      ? `“${currentFile.path}” has unsaved edits — leaving now throws them away.`
+      : "The open file has unsaved edits — leaving now throws them away.",
+    okLabel: "Discard",
+  });
 }
 
 window.addEventListener("beforeunload", (e) => {
@@ -869,7 +878,7 @@ async function submitAddStack() {
     // Creating from the detail page navigates away from it — guard the
     // editor like every other navigation. Cancelling keeps the user
     // where they are; the new stack is in the list either way.
-    if (!confirmLeaveDetail()) return;
+    if (!(await confirmLeaveDetail())) return;
     navigateStack(res.data.name);
     return;
   }
@@ -1481,7 +1490,7 @@ function markActiveFile() {
 }
 
 async function selectFile(path) {
-  if (editing && dirty && !confirm("Discard unsaved changes?")) return;
+  if (!(await confirmLeaveDetail())) return;
   setEditing(false);
   setDirty(false);
   markActiveFileTemp(path);
@@ -1710,12 +1719,17 @@ async function saveCurrent() {
     }
   });
   $("files-save").addEventListener("click", saveCurrent);
-  $("files-cancel").addEventListener("click", () => {
+  $("files-cancel").addEventListener("click", async () => {
     if (!currentFile) return;
+    // Leaving edit mode discards the edits — confirm first, like every
+    // other exit path (sidebar, back links, Esc, switching files).
+    if (!(await confirmLeaveDetail())) return;
     ta.value = currentFile.content;
     setDirty(false);
     renderEditor(ta.value);
     setEditing(false);
+    // Hand the keyboard back to the pane's main button.
+    $("files-edit").focus();
   });
 })();/* ---------- theme ---------- */
 
@@ -1818,8 +1832,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (confirmOpen()) closeConfirm(false);
     else if (addOpen()) closeAddDialog();
-    else if (route.view === "detail" && !isTyping() && confirmLeaveDetail()) {
-      location.hash = "#/"; // back to the overview
+    else if (route.view === "detail" && !isTyping()) {
+      // Back to the overview — after the discard guard if edits are pending.
+      confirmLeaveDetail().then((ok) => {
+        if (ok) location.hash = "#/";
+      });
     }
     return;
   }
@@ -1945,12 +1962,12 @@ $("grid").addEventListener("click", (e) => {
   navigateStack(card.dataset.stack);
 });
 
-$("stack-list").addEventListener("click", (e) => {
+$("stack-list").addEventListener("click", async (e) => {
   const item = e.target.closest(".stack-item");
   if (!item) return;
   const name = item.dataset.stack;
   if (name === route.stack) return;
-  if (!confirmLeaveDetail()) return;
+  if (!(await confirmLeaveDetail())) return;
   navigateStack(name);
 });
 
@@ -1977,8 +1994,15 @@ $("search").addEventListener("keydown", (e) => {
 });
 
 // Back links: don't navigate away while the editor has unsaved changes.
+// They are anchors, so the default navigation can't be taken back —
+// intercept first when edits would be lost, then navigate manually once
+// the discard dialog is confirmed.
 function guardBack(e) {
-  if (!confirmLeaveDetail()) e.preventDefault();
+  if (!editing || !dirty) return;
+  e.preventDefault();
+  confirmLeaveDetail().then((ok) => {
+    if (ok) location.hash = "#/";
+  });
 }
 $("side-back").addEventListener("click", guardBack);
 $("detail-note-back").addEventListener("click", guardBack);
