@@ -481,6 +481,11 @@ function actionBtn(s, act) {
   // Restart is never disabled: the server falls back to `up -d` when there
   // is nothing running, so it also starts a stopped stack.
   if (act === "down") disabled = s.containers === 0;
+  // With compose confirmed missing or the server unreachable these actions
+  // can't run — disable them instead of letting a click end in a failure
+  // toast (the banner explains why). `composeAvailable` stays null until
+  // the health check answers; unknown must not read as unavailable.
+  if (composeAvailable === false || apiFailed) disabled = true;
   const cls = act === "start" ? "btn primary" : act === "down" ? "btn danger down-btn" : "btn";
   const spin = busy.has(key) ? '<span class="spin"></span>' : "";
   return `<button class="${cls}" data-act="${act}" ${disabled ? "disabled" : ""} title="${esc(ACTION_TITLES[act] || act)}">${spin}${icon}${ACTION_LABELS[act]}</button>`;
@@ -932,7 +937,9 @@ function startLogStream() {
     logsPhase = "ended";
     logEndedAt = Date.now();
     setLive(false);
-    $("logs-status").textContent = "stream ended";
+    // Say what happens next: the poll resumes the stream by itself once
+    // the stack's containers are running again (see renderDetail).
+    $("logs-status").textContent = "stream ended — resumes when the stack runs";
   });
   es.onerror = () => {
     if (logsEs !== es) return; // superseded stream; ignore its late events
