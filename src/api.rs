@@ -119,6 +119,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         // affecting legitimate saves.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn(require_dockrs_header))
+        // Outermost: stamps activity on every request, including the ones
+        // the CSRF check or body limit rejects.
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            track_activity,
+        ))
         .with_state(state)
 }
 
@@ -252,7 +258,9 @@ fn cached_usage(state: &AppState, name: &str) -> Option<UsageView> {
 /// samples the Engine API for all containers and keeps a short per-stack
 /// history that the API serves. The first tick fires immediately, so the
 /// cache is warm moments after startup; later ticks that fall behind are
-/// delayed, never piled up.
+/// delayed, never piled up. While idle (no API request for `IDLE_AFTER_MS`)
+/// sampling stops entirely — the window ages out on its own, and the first
+/// request restarts it on the next tick.
 pub fn spawn_stats_collector(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut ticker =
@@ -260,6 +268,9 @@ pub fn spawn_stats_collector(state: Arc<AppState>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if !state.is_active() {
+                continue;
+            }
             collect_usage(&state).await;
         }
     });
@@ -283,6 +294,10 @@ pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> 
     if found.is_empty() {
         return Vec::new();
     }
+    // Any pass — including one that finds no engine — counts for the idle
+    // gate's spacing, so a client's inline re-sample also spaces out the
+    // background collector's next idle pass.
+    state.last_status_sample.store(now_ms(), Ordering::Relaxed);
     let Some(engine) = state.engine() else {
         return found
             .iter()
@@ -375,7 +390,9 @@ pub async fn sample_statuses(state: &Arc<AppState>, found: &[stacks::Stack]) -> 
 /// re-samples the Engine API for every discovered stack, so the list
 /// endpoint can serve status from memory instead of spawning a compose
 /// process per stack per poll. The first tick fires immediately, so the
-/// cache is warm moments after startup.
+/// cache is warm moments after startup. While idle (no API request for
+/// `IDLE_AFTER_MS`) sampling slows to `IDLE_STATUS_COLLECT_MS` and the
+/// first request picks the full rate back up on the next tick.
 pub fn spawn_status_collector(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut ticker =
@@ -383,11 +400,30 @@ pub fn spawn_status_collector(state: Arc<AppState>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if !state.status_due(now_ms()) {
+                continue;
+            }
             let found = stacks::discover(&state.stacks_dir);
             sample_statuses(&state, &found).await;
             state.prune_caches(&found);
         }
     });
+}
+
+/// Stamps client activity for the idle backoff: every request counts
+/// except the health probe — a container healthcheck or uptime monitor
+/// must not keep the collectors at full rate while nobody watches the UI.
+/// The collectors read the stamp via `AppState::is_active`; the first
+/// request after an idle period wakes them on their next tick.
+async fn track_activity(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() != "/api/health" {
+        state.note_activity();
+    }
+    next.run(req).await
 }
 
 /// Mutating requests must carry a custom `x-dockrs` header. Cross-site HTML
@@ -468,6 +504,22 @@ const STATUS_COLLECT_MS: u64 = 2000;
 /// failing (five missed ticks at `STATUS_COLLECT_MS`).
 const STATUS_MAX_AGE_MS: u64 = STATUS_COLLECT_MS * 5;
 
+/// A server that sees no API request for this long counts as idle: the
+/// background collectors back off (status sampling slows to
+/// `IDLE_STATUS_COLLECT_MS`, usage sampling stops) until the next request.
+/// The UI polls every couple of seconds while a tab is open, so idle means
+/// "nobody is watching" — a closed dashboard, or a background tab whose
+/// polling the browser throttles. The first request wakes the collectors
+/// on their next tick, at most `STATUS_COLLECT_MS` / `STATS_COLLECT_MS`
+/// away.
+const IDLE_AFTER_MS: u64 = 15_000;
+
+/// How often the status collector samples while idle. Slow enough that an
+/// unattended server stays nearly silent; the samples are older than
+/// `STATUS_MAX_AGE_MS` around the idle interval's edges, so a returning
+/// client's first poll re-samples inline and still sees fresh state.
+const IDLE_STATUS_COLLECT_MS: u64 = 10_000;
+
 /// One usage sample: when it was taken and the per-container rows.
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageSample {
@@ -536,6 +588,15 @@ pub struct AppState {
     /// can't serve (never seen, compose files edited, or entry aged past
     /// `STATUS_MAX_AGE_MS`) — a warm poll is pure memory.
     status_cache: Mutex<HashMap<String, StatusEntry>>,
+    /// Epoch milliseconds of the last API request (every path but the
+    /// health probe — see `track_activity`). The background collectors
+    /// gate on this: while it's recent they sample at full rate, once it
+    /// goes stale they back off (see `IDLE_AFTER_MS`).
+    last_activity: AtomicU64,
+    /// Epoch milliseconds of the last status-sampling pass, of any kind
+    /// (background collector or an inline sample from a poll). The idle
+    /// gate spaces background passes against this.
+    last_status_sample: AtomicU64,
 }
 
 impl AppState {
@@ -554,7 +615,40 @@ impl AppState {
             defined_cache: Mutex::new(HashMap::new()),
             stats_cache: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(HashMap::new()),
+            // Active from the moment of construction: the collectors'
+            // first ticks warm the caches even before the first request.
+            last_activity: AtomicU64::new(now_ms()),
+            last_status_sample: AtomicU64::new(0),
         }
+    }
+
+    /// Records client activity — the request middleware calls this for
+    /// every request but the health probe. Wakes the idle collectors:
+    /// their next tick (at most `STATUS_COLLECT_MS` / `STATS_COLLECT_MS`
+    /// away) samples at full rate again.
+    fn note_activity(&self) {
+        self.last_activity.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// True while client activity is recent enough that the collectors
+    /// should sample at full rate.
+    fn is_active(&self) -> bool {
+        self.active_at(now_ms())
+    }
+
+    fn active_at(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_activity.load(Ordering::Relaxed)) < IDLE_AFTER_MS
+    }
+
+    /// Whether the status collector should run a pass on this tick:
+    /// always while a client is active; while idle, at most every
+    /// `IDLE_STATUS_COLLECT_MS` — measured from the last pass of any
+    /// kind, so an inline sample from a poll also spaces out the
+    /// background ones. The clock is the caller's so tests can drive it.
+    fn status_due(&self, now: u64) -> bool {
+        self.active_at(now)
+            || now.saturating_sub(self.last_status_sample.load(Ordering::Relaxed))
+                >= IDLE_STATUS_COLLECT_MS
     }
 
     fn compose(&self) -> Option<stacks::ComposeCmd> {
@@ -2228,6 +2322,67 @@ esac
         assert_eq!(stacks[0]["state"], "partial");
         assert_eq!(stacks[0]["running"], 1);
         assert_eq!(stacks[0]["containers"], 2);
+    }
+
+    /// The idle gate: full-rate sampling while a client is active, spaced
+    /// out once no request has arrived for `IDLE_AFTER_MS` — measured from
+    /// the last pass of any kind, so inline samples count too.
+    #[test]
+    fn the_idle_gate_spaces_status_samples() {
+        let state = AppState::new(PathBuf::new(), None, None);
+        let now = 1_000_000_000u64;
+
+        // An active client: due on every tick.
+        state.last_activity.store(now, Ordering::Relaxed);
+        assert!(state.status_due(now));
+
+        // Idle, but a sample just landed (inline or background): hold off
+        // until the idle interval has passed.
+        state.last_activity.store(now - IDLE_AFTER_MS - 1, Ordering::Relaxed);
+        state.last_status_sample.store(now - 1, Ordering::Relaxed);
+        assert!(!state.status_due(now));
+
+        // Idle and the last sample aged past the idle interval: due again.
+        state
+            .last_status_sample
+            .store(now - IDLE_STATUS_COLLECT_MS, Ordering::Relaxed);
+        assert!(state.status_due(now));
+
+        // A request wakes the gate immediately (real clock here).
+        state.note_activity();
+        assert!(state.is_active());
+        assert!(state.status_due(now_ms()));
+    }
+
+    /// Every request except the health probe counts as client activity:
+    /// the collectors sample at full rate while it is fresh and back off
+    /// once it goes stale.
+    #[tokio::test]
+    async fn requests_stamp_activity_but_health_probes_do_not() {
+        let h = Harness::new();
+        // Active from the moment of construction.
+        assert!(h.state.is_active());
+
+        // A health probe does not count: a container healthcheck or uptime
+        // monitor must not keep the collectors busy.
+        h.state.last_activity.store(0, Ordering::Relaxed);
+        assert!(!h.state.is_active());
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/health", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !h.state.is_active(),
+            "a health probe must not count as activity"
+        );
+
+        // Any other request does — and the collectors pick the full rate
+        // back up on their next tick.
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(h.state.is_active());
     }
 
     #[tokio::test]
