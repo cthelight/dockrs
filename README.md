@@ -1,8 +1,9 @@
 # dockrs
 
 A small Rust web app for managing a set of docker compose stacks from a
-browser: **start, stop, restart, update, build, down, live logs, live
-CPU/memory charts, and a built-in file editor** for the stack directories.
+browser: **start, stop, restart, update, build, down, live logs, an
+interactive terminal, live CPU/memory charts, and a built-in file
+editor** for the stack directories.
 No auth, no build step — the UI is plain HTML/CSS/JS embedded in the binary.
 
 The server drives `docker compose` (falls back to a standalone
@@ -103,10 +104,16 @@ entirely; the first request resumes full-rate sampling within a tick.
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
   side holds the action buttons, a service strip whose chips carry
-  per-service **start / stop / restart** controls, **live logs / usage
-  charts**, and the **file browser/editor** as inline panes. The
-  logs/files split is draggable (double-click the handle to reset it).
-  `Esc` (or the "all stacks" link) goes back to the overview
+  per-service **start / stop / restart** controls and a **terminal**
+  button, **live logs / usage charts**, and the **file browser/editor** as
+  inline panes. The logs/files split is draggable (double-click the handle
+  to reset it). `Esc` (or the "all stacks" link) goes back to the overview
+- **Interactive terminal** — the terminal button on a running service's
+  chip opens a shell in that container: the dialog first probes the
+  container and suggests the shells that actually exist in it (a manual
+  path is always accepted), then runs [xterm.js](https://xtermjs.org/)
+  themed to match the page, with the exit code reported when the shell
+  ends
 - **Usage charts** — the logs pane carries a **Usage** tab: per-container
   **CPU and memory charts** over a sliding 2-minute window. The server
   samples the Docker Engine API in the background (every 2s) and keeps the
@@ -173,6 +180,16 @@ are never touched — a stopped dependency stays stopped. Like the
 stack-level actions, these run as jobs and their failures land in the same
 progress / failure strips.
 
+Every **running** service also has an interactive terminal (a small prompt
+icon on its chip). It never touches compose: the server execs into the
+service's running container over the Docker Engine API and bridges the
+shell's TTY to the browser over a WebSocket. Opening the dialog first asks
+which shell to run — the server probes the container (`command -v` over a
+candidate list) and offers the shells that **actually exist in it** as
+suggestions, while the field always accepts a manual path. The exit code
+lands in the dialog's footer when the shell ends; the scrollback stays
+readable afterwards.
+
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
 per-service filtering and an initial tail. Compose's own diagnostics (the
 warnings and fatal errors it writes to stderr) stream through as `stderr`
@@ -207,6 +224,19 @@ the stack's directory:
 - files are capped at 1 MiB for editing (request bodies at 4 MiB); recursive
   listing is capped at depth 6 / 500 entries
 
+## Vendored third-party assets
+
+The terminal runs on **[xterm.js](https://xtermjs.org/) 6.0.0** and its
+**fit addon 0.11.0**, vendored **unmodified** from the official npm
+tarballs into [`static/vendor/`](static/vendor/) — no npm dependency, no
+build step, nothing fetched at build or run time (the release build embeds
+them into the binary like every other asset).
+[`static/vendor/VENDOR.md`](static/vendor/VENDOR.md) records the exact
+provenance: upstream repository and commit, package versions, tarball
+URLs, and their sha1/sha256 sums; the upstream MIT licenses ship next to
+the assets. The client lazy-loads them the first time the terminal dialog
+opens, so the rest of the page never pays for them.
+
 ## API
 
 ```
@@ -221,6 +251,22 @@ POST /api/stacks/{name}/services/{service}/{start|stop|restart}
                                                400 on an unknown action or
                                                an invalid service name,
                                                404 on an unknown service)
+GET  /api/stacks/{name}/services/{service}/shells   (which shells exist in
+                                                     the running container;
+                                                     200 with an empty list
+                                                     + note when nothing was
+                                                     found, 404 when the
+                                                     service has no container)
+GET  /api/stacks/{name}/services/{service}/attach?shell=<path>
+                                               (WebSocket upgrade — bridges
+                                               the shell's TTY; binary
+                                               frames are terminal bytes in
+                                               both directions, text frames
+                                               are JSON control: resize from
+                                               the client, exit/error from
+                                               the server; the Origin
+                                               header, when present, must
+                                               match the Host)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/jobs                         (in-flight jobs — each
                                                      with its recent output
@@ -255,7 +301,9 @@ the daemon, effectively your host). It therefore binds to `127.0.0.1` by
 default; set `DOCKRS_HOST=0.0.0.0` only on a trusted network or behind your
 own auth proxy. Mutating API calls additionally require a custom `x-dockrs`
 header, which blocks classic CSRF from other websites (the bundled UI sets
-it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
+it; `curl -X POST` needs `-H 'x-dockrs: 1'`). The terminal's WebSocket
+upgrades check the `Origin` header against the `Host` when one is present
+(browsers always send it), so a page on another origin can't drive a shell.
 
 ## Roadmap
 
@@ -266,6 +314,8 @@ it; `curl -X POST` needs `-H 'x-dockrs: 1'`).
 - [x] Deployment as a `FROM scratch` Docker image bundling the static
       `docker compose` binary (shipped — see `Dockerfile` and `DOCKERHUB.md`)
 - [x] Per-service actions (start/stop/restart a single service)
-- [ ] Container exec / terminal
+- [x] Interactive terminal — exec into a running service's container from
+      the browser (shell suggestions from the container, vendored xterm.js,
+      WebSocket exec bridge)
 - [ ] Scale controls (`docker compose up -d --scale svc=N`)
 - [x] File manager operations: create, rename, delete files in a stack dir
