@@ -1342,12 +1342,29 @@ fn files_error(e: anyhow::Error) -> Response {
     json_err(status, e.to_string())
 }
 
+/// Runs a blocking filesystem operation on the blocking pool instead of
+/// the async runtime's worker threads: the editor's file I/O is small,
+/// but a slow or busy disk (or a stalled mount) would otherwise stall
+/// every request the worker happens to serve. A panicked or cancelled
+/// task surfaces as an untyped error — [`files_error`] maps it to a 500.
+async fn blocking_files<T, F>(f: F) -> Result<T, anyhow::Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, anyhow::Error> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(e) => Err(anyhow::anyhow!("file operation failed: {e}")),
+    }
+}
+
 /// GET /api/stacks/{name}/files — list files in the stack directory.
 pub async fn list_files(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     let Some(stack) = state.find_stack(&name) else {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     };
-    match files::list_files(&stack.dir) {
+    let dir = stack.dir;
+    match blocking_files(move || files::list_files(&dir)).await {
         Ok(list) => (StatusCode::OK, Json(json!({ "ok": true, "files": list }))).into_response(),
         Err(e) => files_error(e),
     }
@@ -1370,7 +1387,12 @@ pub async fn get_file(
     let Some(rel) = q.path.as_deref().filter(|p| !p.is_empty()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing `path` parameter".into());
     };
-    match files::read_file(&stack.dir, rel) {
+    let rel = rel.to_string();
+    let dir = stack.dir;
+    // The clone feeds the blocking task; `rel` stays here for the response.
+    let rel_io = rel.clone();
+    let read = blocking_files(move || files::read_file(&dir, &rel_io)).await;
+    match read {
         Ok(FileRead::Text {
             content,
             size,
@@ -1424,7 +1446,15 @@ pub async fn put_file(
     let Some(stack) = state.find_stack(&name) else {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     };
-    match files::write_file(&stack.dir, &body.path, &body.content, body.mtime_ms) {
+    let PutFile {
+        path,
+        content,
+        mtime_ms,
+    } = body;
+    let dir = stack.dir;
+    let written =
+        blocking_files(move || files::write_file(&dir, &path, &content, mtime_ms)).await;
+    match written {
         Ok((size, mtime_ms)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "size": size, "mtime_ms": mtime_ms })),
