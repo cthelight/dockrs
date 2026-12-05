@@ -235,7 +235,8 @@ the stack's directory:
   offered
 - the sidebar lists the stack's directory as a **tree**, collapsed by
   default: directories — empty ones included — fold open and shut, so
-  deep stacks stay scannable
+  deep stacks stay scannable; the directories on the open file's path
+  stay tinted
 - paths are sandboxed to the stack directory: `..`, absolute paths, and
   symlinks escaping the directory are rejected
 - files are capped at 1 MiB for editing (request bodies at 4 MiB); recursive
