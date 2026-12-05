@@ -1544,11 +1544,19 @@ function openTermSvcPicker(stack) {
   if (svc.length === 1) return openTermDialog(stack, svc[0].name);
   termSvcStack = stack;
   $("term-svc-title").textContent = `Terminal — ${stack}`;
+  // One card per service: the name, plus the image it resolves to — the
+  // hint that makes an opaque service name recognisable (services whose
+  // config carried no image simply show the name alone).
   $("term-svc-list").innerHTML = svc
-    .map(
-      (sv) =>
-        `<button type="button" class="term-chip" data-tsvc="${esc(sv.name)}">${esc(sv.name)}</button>`
-    )
+    .map((sv) => {
+      const hint = sv.image
+        ? `<span class="term-svc-image">${esc(sv.image)}</span>`
+        : "";
+      return (
+        `<button type="button" class="term-svc-card" data-tsvc="${esc(sv.name)}">` +
+        `<span class="term-svc-name">${esc(sv.name)}</span>${hint}</button>`
+      );
+    })
     .join("");
   $("term-svc-overlay").classList.remove("hidden");
   syncModalScroll();
@@ -3313,18 +3321,18 @@ $("help-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeHelp();
 });
 
-// The stack-level picker: a pill names the service to attach to — it
+// The stack-level picker: a card names the service to attach to — it
 // closes the picker and opens the terminal dialog for that service.
 $("term-svc-cancel").addEventListener("click", closeTermSvcPicker);
 $("term-svc-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeTermSvcPicker();
 });
 $("term-svc-list").addEventListener("click", (e) => {
-  const chip = e.target.closest(".term-chip");
-  if (!chip || !termSvcStack) return;
+  const card = e.target.closest(".term-svc-card");
+  if (!card || !termSvcStack) return;
   const stack = termSvcStack;
   closeTermSvcPicker();
-  openTermDialog(stack, chip.dataset.tsvc);
+  openTermDialog(stack, card.dataset.tsvc);
 });
 
 $("term-pick-cancel").addEventListener("click", closeTerm);

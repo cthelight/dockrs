@@ -1943,9 +1943,36 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 /* Probe notes ("no shells found in the container") — quieter than a hint. */
 .term-note { margin: 10px 0 0; font-size: 12.5px; color: var(--text-faint); }
 
-/* The stack-level picker: the pills are the dialog's whole content, so
-   they get a little more room than the terminal dialog's suggestion row. */
-#term-svc-list { margin: 14px 0 4px; }
+/* The stack-level picker: one short card per attachable service — the
+   name, plus the image it resolves to (service names are not always
+   self-explanatory; the image usually is). Vertical because a hint line
+   needs the width; the cards are the dialog's whole content. */
+.term-svc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px 0 4px;
+}
+
+.term-svc-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 9px 14px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.term-svc-card:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+
+.term-svc-name { font-family: var(--mono); font-size: 13px; color: var(--text); }
+.term-svc-image { font-family: var(--mono); font-size: 11.5px; color: var(--text-faint); }
 
 /* The xterm host: an explicit box for the fit addon to measure (it reads
    the host's client size minus its padding), never sized by its content. */
