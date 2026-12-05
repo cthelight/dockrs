@@ -1055,12 +1055,15 @@ function resumeLogFollow() {
 
 /* The Usage tab polls /api/stacks/{name}/stats while it is open. The
    server samples usage in the background and keeps a two-minute sliding
-   window per stack, so every response carries the full history: the
-   charts open full (even mid-session) instead of filling up over two
-   minutes, and all clients watch the same server-side timeline. Two
-   hand-rolled canvas charts (CPU percent and memory used per container)
-   render the samples — no chart library: a few polylines are all we
-   need, and the app stays dependency-free. */
+   window per stack. The first poll takes the whole window (the charts
+   open full, even mid-session, and every client watches the same
+   server-side timeline); later polls pass `?since=<t>` and only append
+   the samples taken since — a fraction of the payload of the old
+   wholesale replace. A `resync` response (the cursor fell behind the
+   server's retention window, e.g. after a long sleep) replaces the
+   buffer instead. Two hand-rolled canvas charts (CPU percent and memory
+   used per container) render the samples — no chart library: a few
+   polylines are all we need, and the app stays dependency-free. */
 
 const USAGE_POLL_MS = 2000;     // stats poll interval while the tab is open
 const USAGE_WINDOW_MS = 120000; // chart x-axis window — matches the server's history window
@@ -1070,6 +1073,7 @@ let detailTab = "logs"; // which pane of the logs/usage pair is showing
 let usageTimer = null;
 let usageStack = null;  // stack the current samples belong to
 let usageSamples = [];  // server history: [{ t, rows: [ContainerStats, ...] }], oldest first
+let usageSince = null;  // t of the newest sample seen — the incremental-poll cursor
 let usageFetching = false;
 const usageColors = new Map(); // container name → chart color
 let usageColorSeq = 0;
@@ -1109,6 +1113,7 @@ function startUsagePolling() {
   stopUsagePolling();
   usageStack = route.stack;
   usageSamples = [];
+  usageSince = null;
   usageFetching = false;
   renderUsageLegend([]);
   hideUsageNote();
@@ -1131,6 +1136,7 @@ function stopUsagePolling() {
 function resetUsage() {
   stopUsagePolling();
   usageSamples = [];
+  usageSince = null;
   usageColors.clear();
   usageColorSeq = 0;
   renderUsageLegend([]);
@@ -1142,7 +1148,11 @@ async function pollUsage() {
   if (!stack || usageFetching) return;
   usageFetching = true;
   try {
-    const r = await api(`/api/stacks/${encodeURIComponent(stack)}/stats`);
+    // Incremental after the first poll: only the samples taken since the
+    // newest one we hold. `resync` (cursor behind the server's retention
+    // window) means the buffer can't be trusted — replace it.
+    const qs = usageSince == null ? "" : `?since=${usageSince}`;
+    const r = await api(`/api/stacks/${encodeURIComponent(stack)}/stats${qs}`);
     // Navigated to another stack (or tab) while the request was in flight.
     if (stack !== usageStack || detailTab !== "usage") return;
     const d = r.data || {};
@@ -1158,12 +1168,21 @@ async function pollUsage() {
       drawUsageCharts();
       return;
     }
-    // The server owns the sliding window: adopt its history wholesale, so
-    // the charts open full and every poll stays in sync with the server's
-    // clock (no client-side appending or trimming).
-    usageSamples = (Array.isArray(d.history) ? d.history : []).filter(
+    const fresh = (Array.isArray(d.history) ? d.history : []).filter(
       (s) => s && typeof s.t === "number" && Array.isArray(s.rows)
     );
+    if (usageSince == null || d.resync) {
+      usageSamples = fresh;
+    } else {
+      usageSamples = usageSamples.concat(fresh);
+    }
+    if (fresh.length) usageSince = fresh[fresh.length - 1].t;
+    // The server's window bounds what it sends, but a resync-less append
+    // after a long hidden-tab stall could pile up; keep the buffer inside
+    // the chart window (sample `t`s are server-clock, the chart already
+    // plots them against Date.now() — same host, same clock).
+    const cutoff = Date.now() - USAGE_WINDOW_MS;
+    usageSamples = usageSamples.filter((s) => s.t > cutoff);
     renderUsageLegend(d.containers);
     drawUsageCharts();
   } catch (e) {

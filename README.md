@@ -182,7 +182,9 @@ POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
 GET  /api/stacks/{name}/stats                       (cached usage: latest rows
-                                                     + 2-min sample history)
+                                                     + 2-min sample history;
+                                                     ?since=<ms> for just the
+                                                     samples after that point)
 GET  /api/stacks/{name}/files                        (list, flags binary)
 GET  /api/stacks/{name}/file?path=<rel>              (read; includes mtime_ms)
 PUT  /api/stacks/{name}/file                    (save; body {path, content, mtime_ms?};

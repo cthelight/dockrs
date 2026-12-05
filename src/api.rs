@@ -301,29 +301,78 @@ async fn merge_usage(
     cache.retain(|name, _| seen.contains(name));
 }
 
-/// Snapshot of one stack's usage window for the API: only samples still
-/// inside `STATS_WINDOW_MS`, so a collector that died or keeps failing
-/// empties the view on its own. Synchronous so the guard never crosses an
-/// await. `None` when the stack was never sampled.
-fn cached_usage(state: &AppState, name: &str) -> Option<UsageView> {
+/// Snapshot of one stack's usage window for the API, optionally filtered
+/// to the samples taken after a client's `since` cursor (epoch ms). Only
+/// samples still inside `STATS_WINDOW_MS` are eligible, so a collector
+/// that died or keeps failing empties the view on its own. `None` when
+/// the stack was never sampled. Synchronous so the guard never crosses an
+/// await.
+fn cached_usage(state: &AppState, name: &str, since: Option<u64>) -> Option<UsageView> {
     let cache = state
         .stats_cache
         .lock()
         .expect("stats cache mutex poisoned");
     let entry = cache.get(name)?;
-    let cutoff = now_ms().saturating_sub(STATS_WINDOW_MS);
-    let history: Vec<UsageSample> = entry
+    let now = now_ms();
+    let cutoff = now.saturating_sub(STATS_WINDOW_MS);
+    // With a cursor, send just the unseen samples; when the cursor fell
+    // behind the retention window that is naturally the whole window, and
+    // `resync` tells the client to replace (not append to) its buffer.
+    // Without one, the full window — the shape every existing client and
+    // test expects.
+    let history: Vec<UsageSample> = match since {
+        Some(since) => entry
+            .history
+            .iter()
+            .filter(|s| s.t > since)
+            .cloned()
+            .collect(),
+        None => entry
+            .history
+            .iter()
+            .filter(|s| s.t >= cutoff)
+            .cloned()
+            .collect(),
+    };
+    let latest = entry
         .history
-        .iter()
+        .back()
         .filter(|s| s.t >= cutoff)
-        .cloned()
-        .collect();
-    let latest = history.last().map(|s| s.rows.clone()).unwrap_or_default();
+        .map(|s| s.rows.clone())
+        .unwrap_or_default();
+    // Oldest first: the front is the oldest sample, so an empty deque or
+    // an all-aged-out window means the view is empty.
+    let empty = entry
+        .history
+        .front()
+        .is_none_or(|s| s.t < cutoff);
     Some(UsageView {
         history,
         latest,
         error: entry.error.clone(),
+        resync: since.is_some_and(|s| s < cutoff),
+        empty,
     })
+}
+
+/// The newest usage rows for one stack — the overview cards' usage line.
+/// One lock and one clone, no window copy: [`cached_usage`] clones the
+/// whole history, which the list endpoint only needs the last sample of.
+/// Like the window snapshot, aged-out samples don't count (a dead
+/// collector must not leave stale usage on the cards). `None` when the
+/// stack was never sampled or its window is empty.
+fn latest_usage(state: &AppState, name: &str) -> Option<Vec<engine::ContainerStats>> {
+    let cutoff = now_ms().saturating_sub(STATS_WINDOW_MS);
+    let cache = state
+        .stats_cache
+        .lock()
+        .expect("stats cache mutex poisoned");
+    cache
+        .get(name)?
+        .history
+        .back()
+        .filter(|s| s.t >= cutoff)
+        .map(|s| s.rows.clone())
 }
 
 /// One status-sampling pass: a single Engine API list for all containers,
@@ -603,13 +652,21 @@ struct StatsEntry {
     error: Option<String>,
 }
 
-/// What the API serves for one stack: the window's samples, the latest
-/// rows (empty when the window is empty), and the last collection error.
+/// What the API serves for one stack: the samples to send (the full
+/// window, or just those after the client's `since` cursor), the latest
+/// rows (empty when the window is empty), the last collection error, and
+/// whether the client must replace its buffer (`resync`) because its
+/// cursor fell behind the retention window.
 #[derive(Debug)]
 struct UsageView {
     history: Vec<UsageSample>,
     latest: Vec<engine::ContainerStats>,
     error: Option<String>,
+    resync: bool,
+    /// The whole retention window is empty (never sampled, or the
+    /// collector died and the samples aged out) — the error is reportable
+    /// in this state, regardless of any `since` cursor.
+    empty: bool,
 }
 
 /// Background-collected status for one stack: the last status sample,
@@ -961,9 +1018,9 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     // usage for containers that are no longer up.
     for status in &mut out {
         if status.running > 0
-            && let Some(view) = cached_usage(&state, &status.name)
+            && let Some(stats) = latest_usage(&state, &status.name)
         {
-            status.stats = view.latest;
+            status.stats = stats;
         }
     }
 
@@ -1058,15 +1115,28 @@ pub async fn create_stack(State(state): State<Arc<AppState>>, Json(body): Json<C
         .into_response()
 }
 
+/// Query for [`stack_stats_live`]: `since` (epoch ms on the server's
+/// clock) restricts the response to samples taken after that instant —
+/// the client's incremental-poll cursor. Absent: the full window.
+#[derive(serde::Deserialize)]
+pub struct StatsQuery {
+    since: Option<u64>,
+}
+
 /// GET /api/stacks/{name}/stats — the stack's usage window from the
-/// background collector's cache: the latest per-container rows plus the
-/// full sample history, so a client that opens the Usage tab (or
-/// reconnects) immediately sees the recent past. Never samples inline.
-/// A stack the collector cannot sample at all (the engine's list call
-/// failing) reports the error once there is no history to show.
+/// background collector's cache. Without `?since=` the response is the
+/// full window (latest per-container rows plus the sample history), so a
+/// client that opens the Usage tab (or reconnects) immediately sees the
+/// recent past. With `?since=<t>` it carries only the samples taken
+/// after `t` — what the incremental poller appends to its buffer — plus
+/// `resync: true` when `t` fell behind the retention window, telling the
+/// client its buffer can't be trusted and must be replaced. Never samples
+/// inline. A stack the collector cannot sample at all (the engine's list
+/// call failing) reports the error once there is no history to show.
 pub async fn stack_stats_live(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(q): Query<StatsQuery>,
 ) -> Response {
     if state.find_stack(&name).is_none() {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
@@ -1077,7 +1147,7 @@ pub async fn stack_stats_live(
             "docker compose not found on this host".into(),
         );
     }
-    let Some(view) = cached_usage(&state, &name) else {
+    let Some(view) = cached_usage(&state, &name, q.since) else {
         // Not sampled yet (the collector's first tick is in flight):
         // empty rather than an error — the client shows no data for a
         // moment and the next poll picks the samples up.
@@ -1087,20 +1157,21 @@ pub async fn stack_stats_live(
         )
             .into_response();
     };
-    if view.history.is_empty()
-        && let Some(err) = view.error
-    {
+    // The error only counts when the whole window is empty: a caught-up
+    // incremental poll (`history` empty because nothing is newer than its
+    // cursor) must not turn into a 500.
+    if view.empty && let Some(err) = view.error {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "containers": view.latest,
-            "history": view.history,
-        })),
-    )
-        .into_response()
+    let mut body = json!({
+        "ok": true,
+        "containers": view.latest,
+        "history": view.history,
+    });
+    if q.since.is_some() {
+        body["resync"] = json!(view.resync);
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// POST /api/stacks/{name}/{action} — start a stack action as a background
@@ -2417,6 +2488,124 @@ esac
                 .contains("docker engine list failed"),
             "{v}"
         );
+    }
+
+    /// The `?since=` cursor: incremental polls get only the samples after
+    /// it, a cursor behind the retention window forces a client resync,
+    /// and a caught-up client never turns a recorded error into a 500.
+    #[tokio::test]
+    async fn stats_endpoint_since_cursor_serves_incremental_samples() {
+        let h = Harness::new();
+        // Seed the cache with samples at known timestamps — collector
+        // ticks land within the same millisecond, which a `t > since`
+        // filter cannot distinguish.
+        let now = now_ms();
+        let row = || engine::ContainerStats {
+            name: "ctrweb".to_string(),
+            cpu_pct: 0.0,
+            mem_used: Some(10),
+            mem_limit: Some(20),
+            mem_pct: 50.0,
+        };
+        {
+            let mut cache = h.state.stats_cache.lock().unwrap();
+            let entry = cache.entry("faketest".to_string()).or_default();
+            for t in [now - 90_000, now - 60_000, now - 30_000] {
+                entry.history.push_back(UsageSample {
+                    t,
+                    rows: vec![row()],
+                });
+            }
+        }
+
+        // No cursor: the full window, and no resync field — the shape
+        // every existing client and test expects.
+        let (status, _, body) = h
+            .send(request(Method::GET, "/api/stacks/faketest/stats", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["history"].as_array().unwrap().len(), 3);
+        assert!(v.get("resync").is_none());
+        assert_eq!(v["containers"].as_array().unwrap().len(), 1);
+
+        // A cursor inside the window: only the samples after it, no
+        // resync — and the latest rows ride along whatever the cursor.
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                &format!("/api/stacks/faketest/stats?since={}", now - 60_000),
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let history = v["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["t"].as_u64().unwrap(), now - 30_000);
+        assert_eq!(v["resync"], false);
+        assert_eq!(v["containers"].as_array().unwrap().len(), 1);
+
+        // A cursor behind the retention window: the whole window comes
+        // back, flagged so the client replaces (not appends to) its
+        // buffer.
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/stats?since=1",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["resync"], true);
+        assert_eq!(v["history"].as_array().unwrap().len(), 3);
+
+        // A caught-up client (cursor in the future) with a recorded error:
+        // the window isn't empty, so the error stays hidden and the delta
+        // is empty — not a 500.
+        h.state
+            .stats_cache
+            .lock()
+            .unwrap()
+            .get_mut("faketest")
+            .unwrap()
+            .error = Some("boom".into());
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                &format!("/api/stacks/faketest/stats?since={}", now + 60_000),
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["history"].as_array().unwrap().len(), 0);
+        assert_eq!(v["resync"], false);
+        assert_eq!(v["containers"].as_array().unwrap().len(), 1);
+
+        // Empty window + recorded error: the error surfaces even with a
+        // cursor — there is nothing to append to.
+        h.state
+            .stats_cache
+            .lock()
+            .unwrap()
+            .get_mut("faketest")
+            .unwrap()
+            .history
+            .clear();
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                &format!("/api/stacks/faketest/stats?since={}", now + 60_000),
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
