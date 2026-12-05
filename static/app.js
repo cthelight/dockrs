@@ -192,6 +192,8 @@ function resetEditor() {
   fileLoadSeq++;
   setEditing(false);
   setDirty(false);
+  $("files-rename").disabled = true;
+  $("files-delete").disabled = true;
   $("files-title").textContent = "";
   $("files-meta").textContent = "";
   $("files-list").innerHTML = "";
@@ -1008,6 +1010,171 @@ async function submitNewFile() {
   showNewFileError((res.data && res.data.error) || `creation failed (HTTP ${res.status})`);
 }
 
+/* ---------- rename dialog ----------
+ * Moves the open file to a new path inside the stack's directory; parent
+ * directories are made as needed and an existing path is never overwritten
+ * (the server enforces both). Mirrors the new-file dialog. Renaming keeps
+ * the file's content and mtime, so unsaved edits and the save's optimistic
+ * locking survive the move — the editor is repointed in place, not
+ * re-selected. */
+
+let renamingFile = false; // a rename request is in flight
+
+function renameOpen() {
+  return !$("rename-overlay").classList.contains("hidden");
+}
+
+function openRenameDialog() {
+  if (renameOpen() || !currentFile) return;
+  const path = currentFile.path;
+  $("rename-path").value = path;
+  clearRenameError();
+  $("rename-overlay").classList.remove("hidden");
+  syncModalScroll();
+  rememberFocus();
+  focusDialog("rename-overlay");
+  // Focus lands on the field with the base name selected, so typing
+  // replaces the name and keeps the directory.
+  const el = $("rename-path");
+  el.focus();
+  el.setSelectionRange(path.lastIndexOf("/") + 1, path.length);
+}
+
+function closeRenameDialog() {
+  if (!renameOpen()) return;
+  $("rename-overlay").classList.add("hidden");
+  syncModalScroll();
+  clearRenameError();
+  restoreFocus(null, null);
+}
+
+function showRenameError(msg) {
+  $("rename-error").textContent = msg;
+  $("rename-error").classList.remove("hidden");
+  $("rename-path").classList.add("invalid");
+}
+
+function clearRenameError() {
+  $("rename-error").textContent = "";
+  $("rename-error").classList.add("hidden");
+  $("rename-path").classList.remove("invalid");
+}
+
+async function submitRename() {
+  if (renamingFile || !currentFile) return;
+  const from = currentFile.path;
+  const to = $("rename-path").value.trim();
+  if (!to) {
+    showRenameError("Please enter a new path.");
+    return;
+  }
+  if (to === from) {
+    closeRenameDialog();
+    return;
+  }
+  // Captured before the request, like the new-file dialog: a mid-flight
+  // navigation must not refresh the wrong list.
+  const stack = filesStack;
+  clearRenameError();
+  renamingFile = true;
+  const btn = $("rename-ok");
+  btn.disabled = true;
+  let res;
+  try {
+    res = await api(`/api/stacks/${encodeURIComponent(stack)}/files`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ from, to }),
+    });
+  } catch (e) {
+    renamingFile = false;
+    btn.disabled = false;
+    showRenameError(`Request failed: ${(e && e.message) || e}`);
+    return;
+  }
+  renamingFile = false;
+  btn.disabled = false;
+
+  if (res.status === 200 && res.data && res.data.ok) {
+    closeRenameDialog();
+    toast(`Renamed “${res.data.from}” → “${res.data.to}”`, "ok");
+    if (
+      stack === filesStack &&
+      route.view === "detail" &&
+      currentFile &&
+      currentFile.path === from
+    ) {
+      currentFile.path = res.data.to;
+      $("files-title").textContent = res.data.to;
+      await loadFileList();
+    }
+    return;
+  }
+  showRenameError((res.data && res.data.error) || `rename failed (HTTP ${res.status})`);
+}
+
+/* ---------- delete the open file ----------
+ * Asks through the app's styled dialog (never the native confirm()) and
+ * then deletes via the API. Unsaved edits are called out in the prompt;
+ * the server refuses non-empty directories, so nothing recursive ever
+ * happens from here. Errors surface as a toast — the dialog is already
+ * gone by the time the response lands. */
+
+let deletingFile = false; // a delete request is in flight
+
+async function deleteCurrentFile() {
+  if (!currentFile || deletingFile) return;
+  const stack = filesStack;
+  const path = currentFile.path;
+  const ok = await askConfirm({
+    title: "Delete file",
+    body: `“${path}” will be deleted from the stack's directory.` +
+      (dirty ? " Its unsaved changes will be lost." : "") +
+      " This cannot be undone.",
+    okLabel: "Delete",
+  });
+  // The selection may have moved while the dialog was up (a refresh, a
+  // navigation): only delete what was confirmed.
+  if (!ok || !currentFile || currentFile.path !== path) return;
+  deletingFile = true;
+  const btn = $("files-delete");
+  btn.disabled = true;
+  let res;
+  try {
+    res = await api(
+      `/api/stacks/${encodeURIComponent(stack)}/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" }
+    );
+  } catch (e) {
+    deletingFile = false;
+    btn.disabled = false;
+    toast(`Delete failed: ${(e && e.message) || e}`, "error");
+    return;
+  }
+  deletingFile = false;
+  btn.disabled = false;
+
+  if (res.status === 200 && res.data && res.data.ok) {
+    toast(`“${path}” deleted`, "ok");
+    if (stack === filesStack && route.view === "detail") {
+      if (currentFile && currentFile.path === path) {
+        // The open file is gone: clear the editor, then let the list
+        // refresh pick a default selection (the compose file).
+        currentFile = null;
+        setEditing(false);
+        setDirty(false);
+        $("files-title").textContent = "";
+        $("files-meta").textContent = "";
+        $("files-rename").disabled = true;
+        $("files-delete").disabled = true;
+      }
+      await loadFileList();
+    }
+    return;
+  }
+  toast((res.data && res.data.error) || `delete failed (HTTP ${res.status})`, "error");
+}
+
 /* ---------- keyboard shortcuts dialog ---------- */
 
 // Mirrors the new-stack dialog: focus in, Tab trapped, focus restored.
@@ -1733,6 +1900,8 @@ async function selectFile(path) {
   if (!d.ok) {
     currentFile = null;
     markActiveFile();
+    $("files-rename").disabled = true;
+    $("files-delete").disabled = true;
     showNotice(d.error || `HTTP ${r.status}`);
     return;
   }
@@ -1741,12 +1910,18 @@ async function selectFile(path) {
     currentFile = { path, isText: false, size: d.size, content: null };
     $("files-meta").textContent = fmtSize(d.size);
     $("files-edit").disabled = true;
+    // Rename and delete work on any entry — the editor just can't
+    // render binaries.
+    $("files-rename").disabled = false;
+    $("files-delete").disabled = false;
     showNotice(`“${path}” does not look like a text file — nothing to preview or edit.`, "binary");
     return;
   }
   currentFile = { path, isText: true, size: d.size, mtimeMs: d.mtime_ms, content: d.content };
   $("files-meta").textContent = fmtSize(d.size);
   $("files-edit").disabled = false;
+  $("files-rename").disabled = false;
+  $("files-delete").disabled = false;
   hideNotice();
   renderEditor(d.content);
   setViewMode();
@@ -2036,9 +2211,11 @@ document.addEventListener("keydown", (e) => {
       ? $("add-overlay")
       : newFileOpen()
         ? $("newfile-overlay")
-        : helpOpen()
-          ? $("help-overlay")
-          : null;
+        : renameOpen()
+          ? $("rename-overlay")
+          : helpOpen()
+            ? $("help-overlay")
+            : null;
   if (!overlay) return;
   const panel = dialogPanel(overlay);
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
@@ -2069,6 +2246,7 @@ document.addEventListener("keydown", (e) => {
     if (confirmOpen()) closeConfirm(false);
     else if (addOpen()) closeAddDialog();
     else if (newFileOpen()) closeNewFileDialog();
+    else if (renameOpen()) closeRenameDialog();
     else if (helpOpen()) closeHelp();
     else if (route.view === "detail" && !isTyping()) {
       // Back to the overview — after the discard guard if edits are pending.
@@ -2078,7 +2256,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || newFileOpen() || helpOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -2276,6 +2454,23 @@ $("newfile-name").addEventListener("keydown", (e) => {
     submitNewFile();
   }
 });
+
+$("files-rename").addEventListener("click", openRenameDialog);
+$("rename-cancel").addEventListener("click", () => closeRenameDialog());
+$("rename-ok").addEventListener("click", submitRename);
+$("rename-overlay").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeRenameDialog();
+});
+// Typing clears the previous error (and the invalid styling) at once.
+$("rename-path").addEventListener("input", clearRenameError);
+$("rename-path").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitRename();
+  }
+});
+
+$("files-delete").addEventListener("click", deleteCurrentFile);
 
 $("help-open").addEventListener("click", openHelp);
 $("help-close").addEventListener("click", closeHelp);
