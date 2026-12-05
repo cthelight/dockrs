@@ -5,6 +5,8 @@
 #   make doctor          check prerequisites; print instructions, change nothing
 #   make build           build all PLATFORMS into an OCI tarball under dist/
 #   make push            build all PLATFORMS and push them to the registry
+#   make push-docs       publish DOCKERHUB.md as the Docker Hub repo description
+#                        (reuses the `docker login` credential; needs curl + jq)
 #   make dev             build for this machine's arch only, load into docker
 #   make login           docker login (needed once before `make push`)
 #   make clean           remove dist/
@@ -23,9 +25,11 @@
 #
 # This Makefile does NOT change the host system. It creates Docker objects
 # (a buildx builder, pulled images) and writes artifacts under dist/ — the
-# usual things a build does. No QEMU/binfmt handlers are needed: the
-# Dockerfile cross-compiles every target natively on the build machine (only
-# x86_64 hosts can cross-build the arm targets; `make doctor` checks).
+# usual things a build does. `push` / `push-docs` change remote state (the
+# registry, the Hub repo description) and nothing else. No QEMU/binfmt
+# handlers are needed: the Dockerfile cross-compiles every target natively
+# on the build machine (only x86_64 hosts can cross-build the arm targets;
+# `make doctor` checks).
 
 IMAGE     ?= cthelight/dockrs
 PLATFORMS ?= linux/amd64,linux/arm64,linux/arm/v7
@@ -76,6 +80,7 @@ help:
 	@echo "  make doctor    check prerequisites; print instructions, change nothing"
 	@echo "  make build     build all platforms -> $(DIST)/ OCI tarball"
 	@echo "  make push      build all platforms and push (needs: make login)"
+	@echo "  make push-docs publish DOCKERHUB.md as the Hub repo description"
 	@echo "  make dev       build+load for this machine only (fast iteration)"
 	@echo "  make clean     remove $(DIST)/"
 	@echo ""
@@ -151,6 +156,67 @@ dev:
 .PHONY: login
 login:
 	docker login
+
+# Publish DOCKERHUB.md as the Docker Hub repo description. The Hub readme is
+# repo metadata, not image content, so `make push` never updates it. Reuses
+# the credential from `docker login` (~/.docker/config.json, or its
+# credsStore helper) — no extra configuration. Needs curl and jq.
+.PHONY: push-docs
+push-docs:
+	@set -e; \
+	repo='$(IMAGE)'; \
+	case "$$repo" in \
+		*/*/*) echo "IMAGE=$$repo is not a Docker Hub repo (want namespace/name)" >&2; exit 1 ;; \
+	esac; \
+	ns=$${repo%%/*}; \
+	case "$$ns" in \
+		*.*) echo "IMAGE=$$repo names a registry host — push-docs is for Docker Hub only" >&2; exit 1 ;; \
+	esac; \
+	command -v curl >/dev/null 2>&1 || { echo "push-docs needs curl" >&2; exit 1; }; \
+	command -v jq >/dev/null 2>&1 || { echo "push-docs needs jq" >&2; exit 1; }; \
+	cfg="$${DOCKER_CONFIG:-$$HOME/.docker}/config.json"; \
+	user=; pass=; \
+	if [ -f "$$cfg" ]; then \
+		auth=$$(jq -r '.auths["https://index.docker.io/v1/"].auth // empty' "$$cfg"); \
+		if [ -n "$$auth" ]; then \
+			cred=$$(printf '%s' "$$auth" | base64 -d); \
+			user=$${cred%%:*}; pass=$${cred#*:}; \
+		else \
+			store=$$(jq -r '.credsStore // empty' "$$cfg"); \
+			if [ -n "$$store" ]; then \
+				cred=$$(echo "https://index.docker.io/v1/" | "docker-credential-$$store" get); \
+				user=$$(printf '%s' "$$cred" | jq -r '.Username // empty'); \
+				pass=$$(printf '%s' "$$cred" | jq -r '.Secret // empty'); \
+			fi; \
+		fi; \
+	fi; \
+	if [ -z "$$user" ] || [ -z "$$pass" ]; then \
+		echo "no Docker Hub login found — run 'make login' (docker login) first" >&2; \
+		exit 1; \
+	fi; \
+	echo "authenticating to Docker Hub as '$$user' (from docker login)..."; \
+	token=$$(curl -sf -X POST https://hub.docker.com/v2/users/login \
+		-H 'Content-Type: application/json' \
+		-d "{\"username\": \"$$user\", \"password\": \"$$pass\"}" \
+		| jq -r '.token // empty'); \
+	if [ -z "$$token" ]; then \
+		echo "Docker Hub rejected the stored credential — re-run 'make login'" >&2; \
+		exit 1; \
+	fi; \
+	resp=$$(mktemp); \
+	code=$$(jq -n --rawfile md DOCKERHUB.md '{full_description: $$md}' \
+		| curl -s -o "$$resp" -w '%{http_code}' -X PATCH \
+			"https://hub.docker.com/v2/repositories/$$repo/" \
+			-H "Authorization: JWT $$token" \
+			-H 'Content-Type: application/json' \
+			--data @-); \
+	rm -f "$$resp"; \
+	if [ "$$code" = 200 ]; then \
+		echo "updated $$repo description from DOCKERHUB.md"; \
+	else \
+		echo "Hub API returned HTTP $$code — repo missing or token lacks permission?" >&2; \
+		exit 1; \
+	fi
 
 .PHONY: clean
 clean:
