@@ -251,6 +251,40 @@ pub struct CommandOutput {
     pub stdout: String,
 }
 
+/// Bytes kept per stream (stdout and stderr separately) of a command's
+/// output. Everything dockrs *parses* out of compose (`config --services`,
+/// the `ps -q` probe) is tiny, so the tail cap can never break parsing —
+/// it bounds only the human-readable job output. A chatty or runaway
+/// command (a build log in the hundreds of MiB) can no longer grow the
+/// job map's memory without limit.
+const OUTPUT_CAP: usize = 64 * 1024;
+
+/// Drains a pipe, keeping only its last `cap` bytes: the buffer is allowed
+/// to grow to 2×cap before the front is drained back down to cap, so the
+/// front copy is amortized — one memmove per doubling instead of one per
+/// chunk. A cut escape or UTF-8 sequence at the boundary is cosmetic (the
+/// job output is display-only; parsing reads whole commands' output, which
+/// is far below the cap).
+async fn tail_read<R>(mut pipe: R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= 2 * cap {
+                    buf.drain(..buf.len() - cap);
+                }
+            }
+        }
+    }
+    buf
+}
+
 async fn run_cmd(
     bin: &str,
     args: &[String],
@@ -266,16 +300,30 @@ async fn run_cmd(
         cmd.current_dir(cwd);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to run `{bin} {}`", args.join(" ")))?;
-    let result = tokio::time::timeout(timeout, child.wait_with_output())
+
+    // Both pipes are drained by tasks that keep only the last OUTPUT_CAP
+    // bytes each (`wait_with_output` would buffer the whole output). The
+    // tasks also prevent the deadlock a full pipe buffer would cause.
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let stdout_task = tokio::spawn(tail_read(stdout, OUTPUT_CAP));
+    let stderr_task = tokio::spawn(tail_read(stderr, OUTPUT_CAP));
+
+    // On timeout the future — with the child handle inside it — is dropped:
+    // `kill_on_drop` terminates the process, the pipes hit EOF, and the
+    // detached drain tasks finish and drop their buffers.
+    let status = tokio::time::timeout(timeout, child.wait())
         .await
         .map_err(|_| anyhow!("timed out after {}s", timeout.as_secs()))?
-        .context("failed to read command output")?;
+        .context("failed to wait for the command")?;
+    let stdout = stdout_task.await.context("stdout reader failed")?;
+    let stderr = stderr_task.await.context("stderr reader failed")?;
 
-    let stdout = ansi::strip_ansi(&String::from_utf8_lossy(&result.stdout));
-    let stderr = ansi::strip_ansi(&String::from_utf8_lossy(&result.stderr));
+    let stdout = ansi::strip_ansi(&String::from_utf8_lossy(&stdout));
+    let stderr = ansi::strip_ansi(&String::from_utf8_lossy(&stderr));
     // Display output: stdout with stderr appended (see `CommandOutput`).
     let mut output = stdout.clone();
     if !stderr.trim().is_empty() {
@@ -285,8 +333,8 @@ async fn run_cmd(
         output.push_str(&stderr);
     }
     Ok(CommandOutput {
-        ok: result.status.success(),
-        code: result.status.code().unwrap_or(-1),
+        ok: status.success(),
+        code: status.code().unwrap_or(-1),
         output: output.trim().to_string(),
         stdout: stdout.trim().to_string(),
     })
@@ -1054,5 +1102,83 @@ mod tests {
             "data: héllo\n\ndata: wörld\n\n"
         );
         assert!(pending.is_empty());
+    }
+
+    /// The job output is tail-capped per stream: a command that emits far
+    /// more than `OUTPUT_CAP` still completes, keeps the *newest* bytes of
+    /// each stream, and drops the head — display output stays bounded.
+    #[tokio::test]
+    async fn run_cmd_caps_output_at_the_tail() {
+        // ~1 MiB per stream (20k lines × ~46 B), each ending in a marker.
+        let script = "i=0; while [ $i -lt 20000 ]; do \
+            printf 'line %07d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; \
+            printf 'err %07d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i >&2; \
+            i=$((i+1)); done; echo STDOUT-END; echo STDERR-END >&2";
+        let out = run_cmd("/bin/sh", &["-c".into(), script.into()], None, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(out.ok);
+        assert_eq!(out.code, 0);
+        // Bounded independently of the command's verbosity: each stream
+        // keeps at most 2×cap + one chunk (a chunk may straddle the drain
+        // point), so the display output can't approach the ~1.8 MiB the
+        // script actually emitted.
+        assert!(
+            out.output.len() <= 2 * (2 * OUTPUT_CAP + 8192) + 64,
+            "output too big: {} bytes",
+            out.output.len()
+        );
+        assert!(out.output.len() < 300_000, "got {} bytes", out.output.len());
+        // The tail survives: the last line of each stream is the newest.
+        assert!(out.stdout.ends_with("STDOUT-END"), "{:?}", out.stdout);
+        assert!(
+            out.output.ends_with("STDERR-END"),
+            "{:?}",
+            &out.output[out.output.len().saturating_sub(60)..]
+        );
+        // The head is gone: the first emitted lines were dropped.
+        assert!(!out.output.contains("line 0000000"));
+        assert!(!out.output.contains("err 0000000"));
+
+        // Under the cap, output passes through untouched (the parsed
+        // subcommands — service lists, container IDs — all live here).
+        let out = run_cmd("/bin/sh", &["-c".into(), "echo web; echo db".into()], None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "web\ndb");
+        assert_eq!(out.output, "web\ndb");
+    }
+
+    /// The action timeout still fires with the pipes drained by detached
+    /// tasks, and the child is killed on the drop of the wait future
+    /// (`kill_on_drop`): a hung compose cannot outlive its job.
+    #[tokio::test]
+    async fn run_cmd_times_out_and_kills_the_child() {
+        let base =
+            std::env::temp_dir().join(format!("dockrs-run-cmd-timeout-{}", std::process::id()));
+        let out_file = base.with_extension("out");
+        let _ = std::fs::remove_file(&out_file);
+        // Writes a line every second, forever.
+        let script =
+            format!("while true; do echo tick >> '{}'; sleep 1; done", out_file.display());
+        let err = run_cmd(
+            "/bin/sh",
+            &["-c".into(), script],
+            None,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        // The kill was sent when the timed-out future dropped; once the
+        // dust settles the file must stop growing.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let size = std::fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let size_later = std::fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(size_later, size, "the child is still running");
+
+        let _ = std::fs::remove_file(&out_file);
     }
 }
