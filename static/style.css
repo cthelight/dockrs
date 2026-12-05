@@ -41,6 +41,7 @@
   --dot-idle: #39445a;
   --scrollbar: #2a3346;
   --shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+  --shadow-pop: 0 14px 44px rgba(0, 0, 0, 0.5);
   --selection: rgba(79, 140, 255, 0.35);
   --spin-track: rgba(140, 150, 170, 0.25);
   /* syntax tokens */
@@ -96,6 +97,7 @@
   --dot-idle: #c3cddc;
   --scrollbar: #c3cddc;
   --shadow: 0 24px 80px rgba(15, 23, 42, 0.2);
+  --shadow-pop: 0 14px 44px rgba(15, 23, 42, 0.18);
   --selection: rgba(47, 111, 237, 0.25);
   --spin-track: rgba(100, 116, 139, 0.25);
   --tk-com: #7c8798;
@@ -508,6 +510,101 @@ a.stack-name:hover { color: var(--accent); }
 }
 
 .svc:hover { background: var(--bg-soft); }
+
+/* The overview card's service rows are interactive: the name/state area is
+   a button that opens the row's menu, and the per-service action icons ride
+   at the row's end (the same set the detail page's chips carry). The icons
+   stay hidden until the row is hovered or focused, but their space stays
+   reserved (visibility, not display) so the row — and the status word —
+   never shift when they appear. */
+.svc-hit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.svc-hover-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s, visibility 0.12s;
+}
+
+/* Revealed on hover, and on keyboard focus anywhere in the row (the hit
+   button itself, or the icons once they are revealed). */
+.svc:hover .svc-hover-acts,
+.svc:focus-within .svc-hover-acts {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* ---------- the overview row menu ----------
+   A small popover (not a modal): app.js anchors it under the clicked row
+   and closes it on an outside click, Esc, scroll/resize, or navigation. */
+.svc-menu {
+  position: fixed;
+  z-index: 45; /* above the header (40), below dialogs (50) and toasts (100) */
+  min-width: 210px;
+  max-width: min(300px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-pop);
+  animation: panel-in 0.14s ease;
+}
+
+.svc-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* Hover and keyboard focus share one highlight. The default focus ring is
+   suppressed here: the highlight is the focus indicator, and an offset
+   outline would crowd the neighbouring items. */
+.svc-menu button:hover:not(:disabled),
+.svc-menu button:focus-visible {
+  background: var(--btn-hover);
+}
+
+.svc-menu button:focus-visible { outline: none; }
+
+.svc-menu button:disabled { opacity: 0.35; cursor: default; }
+
+.svc-menu button svg { width: 13px; height: 13px; flex: none; }
+
+.svc-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-soft);
+}
 
 .svc-name {
   flex: 1;

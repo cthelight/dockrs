@@ -17,10 +17,10 @@ const ACTION_TITLES = {
   down: "stop & remove containers (volumes kept) — asks to confirm",
 };
 
-/* Per-service actions on the detail page: the same verbs as the stack-level
-   buttons, scoped to one service (the server never touches dependencies or
-   the rest of the stack). Rendered as small ghost icon buttons inside each
-   service chip; the overview cards stay quiet. */
+/* Per-service actions: the same verbs as the stack-level buttons, scoped
+   to one service (the server never touches dependencies or the rest of
+   the stack). Rendered as small ghost icon buttons inside each detail-page
+   service chip and on hover over the overview cards' service rows. */
 const SVC_ACTIONS = ["start", "stop", "restart"];
 const SVC_ACTION_TITLES = {
   start: "start this service (up -d, dependencies untouched)",
@@ -119,21 +119,30 @@ async function api(path, opts) {
 
 /* ---------- routing (hash-based; the server keeps serving static files) ---------- */
 
-// "#/" is the overview grid, "#/stack/<name>" the stack's detail page.
-const route = { view: "overview", stack: null };
+// "#/" is the overview grid, "#/stack/<name>" the stack's detail page. An
+// optional "?svc=<name>" deep-links the detail page's log filter to one
+// service — where the overview's row menu points its "Logs of …" item.
+const route = { view: "overview", stack: null, svc: null };
 
 function parseHash() {
-  const m = location.hash.match(/^#\/stack\/(.+)$/);
-  if (!m) return { view: "overview", stack: null };
+  const m = location.hash.match(/^#\/stack\/([^?]+)(?:\?(.*))?$/);
+  if (!m) return { view: "overview", stack: null, svc: null };
+  // URLSearchParams does the percent-decoding; links always encode the
+  // stack name, so a literal "?" in the hash is always our own separator.
+  const svc = new URLSearchParams(m[2] || "").get("svc") || null;
   try {
-    return { view: "detail", stack: decodeURIComponent(m[1]) };
+    return { view: "detail", stack: decodeURIComponent(m[1]), svc };
   } catch {
-    return { view: "detail", stack: m[1] }; // malformed percent-encoding
+    return { view: "detail", stack: m[1], svc }; // malformed percent-encoding
   }
 }
 
 function stackHref(name) {
   return `#/stack/${encodeURIComponent(name)}`;
+}
+
+function stackLogsHref(name, svc) {
+  return `${stackHref(name)}?svc=${encodeURIComponent(svc)}`;
 }
 
 function navigateStack(name) {
@@ -144,14 +153,20 @@ function applyRoute() {
   const next = parseHash();
   const prevView = route.view;
   const prevStack = route.stack;
+  const prevSvc = route.svc;
   route.view = next.view;
   route.stack = next.stack;
+  route.svc = next.svc;
+  // Any navigation ends an open overview row menu (the back button and the
+  // menu's own "Logs of …" item both land here).
+  closeSvcMenu(false);
   document.body.classList.toggle("detail-mode", route.view === "detail");
   $("overview-view").classList.toggle("hidden", route.view !== "overview");
   $("detail-view").classList.toggle("hidden", route.view !== "detail");
   if (route.view === "detail") {
     document.title = `${route.stack} — dockrs`;
-    if (prevView !== "detail" || prevStack !== route.stack) enterDetail(route.stack);
+    if (prevView !== "detail" || prevStack !== route.stack) enterDetail(route.stack, route.svc);
+    else if (route.svc !== prevSvc) retargetLogService(route.svc);
   } else {
     document.title = "dockrs — compose stack manager";
     if (prevView === "detail") leaveDetail();
@@ -161,11 +176,14 @@ function applyRoute() {
 
 window.addEventListener("hashchange", applyRoute);
 
-/* Entering the detail page (re)targets every pane at the new stack. */
-function enterDetail(name) {
+/* Entering the detail page (re)targets every pane at the new stack. `svc`
+   is the optional "?svc=" deep link: the log filter starts on that one
+   service instead of all of them (an unknown one is dropped by
+   syncLogsServiceOptions once the stack's services are known). */
+function enterDetail(name, svc) {
   filesStack = name;
   logsStack = name;
-  logsService = null;
+  logsService = svc || null;
   logFilterText = "";
   $("logs-filter").value = "";
   const sel = $("logs-service");
@@ -318,6 +336,9 @@ function ago(date) {
 function renderOverview() {
   // First paint: shimmering placeholders until the first refresh lands.
   if (!loadedOnce) return renderSkeletons();
+  // A poll may have taken the menu's card away (the stack went missing or
+  // got filtered out): the popover would float over nothing.
+  if (svcMenuOpen() && (!svcMenuCard || !svcMenuCard.isConnected)) closeSvcMenu(false);
   const grid = $("grid");
   // Real cards take over from the skeletons on the first populated paint.
   const first = grid.firstElementChild;
@@ -448,7 +469,7 @@ function updateCard(el, s) {
       `<span class="pill pill-${st.cls}">${upLabel}</span>`,
     stats: renderCardStats(s),
     services: s.services.length
-      ? s.services.map(renderService).join("")
+      ? s.services.map((sv) => renderService(s, sv)).join("")
       : '<li class="svc"><span class="svc-name dim">no services discovered</span></li>',
     actions: ["start", "stop", "restart", "update", "logs", "files", "down"]
       .map((a) => actionBtn(s, a))
@@ -541,31 +562,42 @@ function actionBtn(s, act) {
   return `<button class="${cls}" data-act="${act}" ${disabled ? "disabled" : ""} title="${esc(ACTION_TITLES[act] || act)}">${spin}${icon}${ACTION_LABELS[act]}</button>`;
 }
 
-/* One per-service action button inside a detail-page service chip: ghost
-   icon-only (the chip is the subject; the buttons stay quiet until hover).
-   The disabled logic mirrors the stack buttons — start is pointless when
-   every container of the service is up, stop when none is running, restart
-   always works (the server brings a service up when it has no containers).
-   Services the compose file doesn't define can't act, so they're disabled
-   too. The busy spinner replaces the icon: the button is 20 px wide and
-   has no room for both. */
+/* Shared gating for the per-service action buttons — the detail page's
+   chips, the overview rows' hover icons, and the row menu all disable by
+   the same rules: start is pointless when every container of the service
+   is up, stop when none is running, restart always works (the server
+   brings a service up when it has no containers), services the compose
+   file doesn't define can't act — and nothing can act while compose is
+   confirmed missing or the server is unreachable. */
+function svcActDisabled(sv, act) {
+  if (!sv.defined || composeAvailable === false || apiFailed) return true;
+  if (act === "start") return sv.containers > 0 && sv.running === sv.containers;
+  if (act === "stop") return sv.running === 0;
+  return false;
+}
+
+/* The terminal is the one per-service action that needs no compose CLI
+   (the server execs over the Docker API) — a missing compose doesn't gate
+   it; a running container does (and, like the other actions, the service
+   must be defined). */
+function svcTermDisabled(sv) {
+  return !(sv.running > 0 && sv.defined && !apiFailed);
+}
+
+/* One per-service action button — the detail page's chips and the
+   overview rows' hover icons share it: ghost icon-only (the row is the
+   subject; the buttons stay quiet until hover). The busy spinner replaces
+   the icon: the button is 20 px wide and has no room for both. */
 function svcActBtn(s, sv, act) {
   const key = `${s.name}|${sv.name}|${act}`;
-  let disabled = false;
-  if (act === "start") disabled = sv.containers > 0 && sv.running === sv.containers;
-  if (act === "stop") disabled = sv.running === 0;
-  if (!sv.defined || composeAvailable === false || apiFailed) disabled = true;
+  const disabled = svcActDisabled(sv, act);
   const glyph = busy.has(key) ? '<span class="spin"></span>' : ACT_ICONS[act] || "";
   const title = `${SVC_ACTION_TITLES[act] || act} — ${sv.name}`;
   return `<button class="svc-act" data-sact="${act}" data-svc="${esc(sv.name)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${glyph}</button>`;
 }
 
-/* The service chip's terminal button. Attaching needs no compose CLI —
-   the server execs into the service's running container over the Docker
-   API — so a missing compose doesn't gate it; a running container does
-   (and, like the other chip actions, the service must be defined). */
 function svcTermBtn(s, sv) {
-  const disabled = !(sv.running > 0 && sv.defined && !apiFailed);
+  const disabled = svcTermDisabled(sv);
   const title = `open a terminal in ${sv.name}'s container`;
   return `<button class="svc-act" data-sact="term" data-svc="${esc(sv.name)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}</button>`;
 }
@@ -621,14 +653,90 @@ function serviceInner(sv) {
   };
 }
 
-function renderService(sv) {
+/* The overview card's service row: the name/state area is a button —
+   clicking it opens the row's menu (per-service controls plus a deep link
+   to this service's logs) — and the per-service action icons ride at the
+   row's end, the same set the detail page's chips carry. */
+function renderService(s, sv) {
   const inner = serviceInner(sv);
-  return `<li class="svc" title="${inner.title}">${inner.html}</li>`;
+  const acts =
+    SVC_ACTIONS.map((a) => svcActBtn(s, sv, a)).join("") + svcTermBtn(s, sv);
+  return (
+    `<li class="svc" title="${inner.title}">` +
+    `<button type="button" class="svc-hit" data-svc="${esc(sv.name)}" aria-haspopup="menu">${inner.html}</button>` +
+    `<span class="svc-hover-acts">${acts}</span></li>`
+  );
+}
+
+/* ---------- the overview row menu ----------
+
+   Clicking a card's service row (not its icons) opens this small menu:
+   the per-service controls plus a deep link to the stack's detail page
+   filtered to that service's logs. A popover, not a dialog: no overlay,
+   no scroll lock — it closes on any click outside, on Esc, on
+   scroll/resize, and on navigation. */
+
+let svcMenuStack = null;  // stack the open menu belongs to
+let svcMenuSvc = null;    // service the open menu belongs to
+let svcMenuCard = null;   // the card element (liveness across poll rewrites)
+let svcMenuAnchor = null; // the row's button (focus-restore target)
+
+function svcMenuOpen() {
+  return !$("svc-menu").classList.contains("hidden");
+}
+
+function openSvcMenu(anchor, card, stack, svcName) {
+  const s = stacks.find((x) => x.name === stack);
+  const sv = s && s.services.find((x) => x.name === svcName);
+  if (!sv) return; // the row vanished from the poll data; nothing to menu
+  closeSvcMenu(false);
+  svcMenuStack = stack;
+  svcMenuSvc = svcName;
+  svcMenuCard = card;
+  svcMenuAnchor = anchor;
+  const menu = $("svc-menu");
+  const item = (act, icon, label, disabled) =>
+    `<button type="button" role="menuitem" data-mact="${act}"${disabled ? " disabled" : ""}>${icon}<span>${esc(label)}</span></button>`;
+  menu.innerHTML =
+    SVC_ACTIONS.map((a) => item(a, ACT_ICONS[a], ACTION_LABELS[a], svcActDisabled(sv, a))).join("") +
+    item("term", TERM_ICON, ACTION_LABELS.term, svcTermDisabled(sv)) +
+    '<div class="svc-menu-sep" role="separator"></div>' +
+    item("logs", ACT_ICONS.logs, `Logs of ${svcName}`, false);
+  menu.classList.remove("hidden");
+  // Anchored under the row, flipped above when it would overflow the
+  // viewport, clamped horizontally.
+  const r = anchor.getBoundingClientRect();
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  let x = r.left;
+  let y = r.bottom + 4;
+  if (y + mh > window.innerHeight - 8) y = Math.max(8, r.top - mh - 4);
+  if (x + mw > window.innerWidth - 8) x = Math.max(8, window.innerWidth - mw - 8);
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+  const first = menu.querySelector("button:not([disabled])");
+  if (first) first.focus();
+}
+
+/* `restore` puts focus back on the row — Esc and the action items want
+   that (the keyboard keeps its place, and the terminal dialog's
+   rememberFocus then restores focus to the row when it closes); an
+   outside click or a navigation has already moved it somewhere
+   deliberate. */
+function closeSvcMenu(restore) {
+  if (!svcMenuOpen()) return;
+  svcMenuStack = null;
+  svcMenuSvc = null;
+  svcMenuCard = null;
+  const anchor = svcMenuAnchor;
+  svcMenuAnchor = null;
+  $("svc-menu").classList.add("hidden");
+  if (restore && anchor && anchor.isConnected) anchor.focus();
 }
 
 /* Service chip for the detail page's strip above the panes: the card's row
-   condensed, plus the per-service action buttons — the detail page is the
-   control surface; the overview cards stay a readout. */
+   condensed, plus the per-service action buttons (the same set the card's
+   hover icons carry — the chips keep them always visible). */
 function renderDetailService(s, sv) {
   const inner = serviceInner(sv);
   const acts =
@@ -663,6 +771,10 @@ function syncLogsServiceOptions(s) {
   sel.dataset.names = names;
   if (prev && s.services.some((sv) => sv.name === prev)) {
     sel.value = prev;
+  } else if (logsService && s.services.some((sv) => sv.name === logsService)) {
+    // A deep-linked service (or a selection that arrived with the first
+    // poll): keep it — enterDetail already pointed the stream at it.
+    sel.value = logsService;
   } else {
     sel.value = "";
     if (logsService) {
@@ -671,6 +783,21 @@ function syncLogsServiceOptions(s) {
       startLogStream();
     }
   }
+}
+
+/* Same stack, different deep-linked service (back/forward between
+   #/stack/x and #/stack/x?svc=y): retarget the log filter without
+   rebuilding the page. A running stream restarts on the new filter; the
+   waiting/ended paths pick it up whenever they respawn. */
+function retargetLogService(svc) {
+  const sel = $("logs-service");
+  logsService = svc || null;
+  const built = sel.dataset.names !== "";
+  if (built && logsService && !Array.from(sel.options).some((o) => o.value === logsService)) {
+    logsService = null; // the deep link names a service this stack doesn't have
+  }
+  sel.value = built ? logsService || "" : "";
+  if (logsEs) startLogStream();
 }
 
 /* The detail page's left sidebar: status dot + name per stack. The list is
@@ -3076,6 +3203,10 @@ document.addEventListener("keydown", (e) => {
       // In the run stage Esc belongs to the terminal (shells and pagers
       // use it); only the pick stage treats it as "close the dialog".
       if (!termRunning()) closeTerm();
+    } else if (svcMenuOpen()) {
+      // The row menu is a popover, not a modal — Esc closes it and puts
+      // focus back on the row it came from.
+      closeSvcMenu(true);
     } else if (route.view === "detail" && !isTyping()) {
       // Back to the overview — after the discard guard if edits are pending.
       confirmLeaveDetail().then((ok) => {
@@ -3084,7 +3215,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || termSvcOpen() || termOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || newFileOpen() || renameOpen() || helpOpen() || termSvcOpen() || termOpen() || svcMenuOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -3198,6 +3329,31 @@ $("grid").addEventListener("click", (e) => {
     if (card && card.dataset.stack) onAction(card.dataset.stack, btn.dataset.act);
     return;
   }
+  // The service row's hover icons: the same per-service actions the detail
+  // page's chips run, delegated from the card (like everything here).
+  const sact = e.target.closest("[data-sact]");
+  if (sact) {
+    const card = sact.closest(".card");
+    if (!card || !card.dataset.stack) return;
+    const stack = card.dataset.stack;
+    const svc = sact.dataset.svc;
+    if (sact.dataset.sact === "term") openTermDialog(stack, svc);
+    else onAction(stack, sact.dataset.sact, svc);
+    return;
+  }
+  // Clicking the rest of a service row opens its menu — the row used to
+  // open the detail page directly; the menu now carries that (as "Logs of
+  // …") plus the per-service controls. The name link still goes straight
+  // to the detail page.
+  const hit = e.target.closest(".svc-hit");
+  if (hit) {
+    const card = hit.closest(".card");
+    if (!card || !card.dataset.stack) return;
+    const sel = window.getSelection ? String(window.getSelection()) : "";
+    if (sel) return; // selecting a service name shouldn't pop the menu
+    openSvcMenu(hit, card, card.dataset.stack, hit.dataset.svc);
+    return;
+  }
   // The whole card opens the detail page — except clicks on its buttons or
   // the name link (which navigate themselves), and while text is selected
   // (copying a service name shouldn't trigger navigation). Skeleton cards
@@ -3209,6 +3365,54 @@ $("grid").addEventListener("click", (e) => {
   if (sel) return;
   navigateStack(card.dataset.stack);
 });
+
+/* The row menu: an item closes it first, then runs — a terminal or action
+   from the row's own context, or the deep link to the stack's logs. */
+$("svc-menu").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-mact]");
+  if (!btn || btn.disabled) return;
+  const act = btn.dataset.mact;
+  const stack = svcMenuStack;
+  const svc = svcMenuSvc;
+  const anchor = svcMenuAnchor;
+  closeSvcMenu(false);
+  if (!stack || !svc) return;
+  if (act === "logs") {
+    location.hash = stackLogsHref(stack, svc);
+    return;
+  }
+  // Keep the keyboard's place: the row regains focus (when it survived
+  // the poll) before the action runs.
+  if (anchor && anchor.isConnected) anchor.focus();
+  if (act === "term") openTermDialog(stack, svc);
+  else onAction(stack, act, svc);
+});
+
+// Arrows walk the menu's items (Home/End jump); focus lands on the first
+// one when it opens, so the keyboard is never stuck outside the list.
+$("svc-menu").addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+  const items = Array.from($("svc-menu").querySelectorAll("button:not([disabled])"));
+  if (!items.length) return;
+  e.preventDefault();
+  const i = items.indexOf(document.activeElement);
+  let next;
+  if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = items.length - 1;
+  else if (e.key === "ArrowDown") next = (i + 1) % items.length;
+  else next = i < 0 ? items.length - 1 : (i - 1 + items.length) % items.length;
+  items[next].focus();
+});
+
+// The menu is a popover: anything that moves the page or the pointer's
+// attention away closes it. Scroll is captured — the card list scrolls
+// inside .services too, which would leave the menu anchored to a row that
+// moved out from under it.
+document.addEventListener("pointerdown", (e) => {
+  if (svcMenuOpen() && !$("svc-menu").contains(e.target)) closeSvcMenu(false);
+});
+window.addEventListener("scroll", () => closeSvcMenu(false), true);
+window.addEventListener("resize", () => closeSvcMenu(false));
 
 $("stack-list").addEventListener("click", async (e) => {
   const item = e.target.closest(".stack-item");

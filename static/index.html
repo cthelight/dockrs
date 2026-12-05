@@ -370,6 +370,12 @@
   </div>
 </div>
 
+<!-- Overview row menu: a popover anchored under a card's service row. Empty
+     here; app.js fills it with the per-service controls plus a "Logs of …"
+     deep link whenever a row is clicked. Closes on outside click, Esc,
+     scroll/resize, and navigation (see the row-menu wiring). -->
+<div id="svc-menu" class="svc-menu hidden" role="menu" aria-label="Service options"></div>
+
 <div id="toasts" class="toasts" aria-live="polite"></div>
 <script src="/highlight.js"></script>
 <script src="/app.js"></script>
