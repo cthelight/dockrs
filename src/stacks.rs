@@ -693,7 +693,9 @@ pub fn spawn_logs(
 /// the buffer past this and gets flushed rather than buffered forever.
 const MAX_PENDING: usize = 1024 * 1024;
 
-/// SSE body for a spawned logs process: one `data:` event per log line, an
+/// SSE body for a spawned logs process: one `data:` event per log line,
+/// `event: stderr` for lines compose writes to its own stderr (warnings
+/// and fatal errors — surfaced instead of silently discarded), an
 /// `event: done` when the process exits (so clients stop reconnecting and
 /// respawning it), and `: ping` comments while idle so a dead client is
 /// noticed and the process is killed (the child is dropped when the stream
@@ -704,33 +706,32 @@ pub fn sse_logs(
     const PING_EVERY: Duration = Duration::from_secs(15);
 
     let stdout = child.stdout.take().expect("stdout is piped");
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut stderr = stderr;
-            let mut buf = [0u8; 4096];
-            loop {
-                match stderr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        });
-    }
+    let stderr = child.stderr.take();
 
     futures_util::stream::unfold(
         (
             Some(child),
             Some(stdout),
+            stderr,
+            Vec::new(),
             Vec::new(),
             Instant::now() + PING_EVERY,
         ),
-        |(mut child_opt, mut stdout_opt, mut pending, mut next_ping)| {
+        |(
+            mut child_opt,
+            mut stdout_opt,
+            mut stderr_opt,
+            mut pending,
+            mut stderr_pending,
+            mut next_ping,
+        )| {
             async move {
                 let stdout = match stdout_opt.as_mut() {
                     Some(s) => s,
                     None => return None,
                 };
                 let mut buf = [0u8; 8192];
+                let mut sbuf = [0u8; 8192];
                 tokio::select! {
                     res = stdout.read(&mut buf) => match res {
                         Ok(n) if n > 0 => {
@@ -738,7 +739,7 @@ pub fn sse_logs(
                             pending.extend_from_slice(&buf[..n]);
                             match take_complete_lines(&mut pending) {
                                 Some(frame) => {
-                                    Some((Ok(frame), (child_opt, stdout_opt, pending, next_ping)))
+                                    Some((Ok(frame), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
                                 }
                                 None => {
                                     if pending.len() > MAX_PENDING {
@@ -746,31 +747,90 @@ pub fn sse_logs(
                                         // flush it instead of buffering forever.
                                         let frame = encode_lines(&String::from_utf8_lossy(&pending));
                                         pending.clear();
-                                        Some((Ok(frame), (child_opt, stdout_opt, pending, next_ping)))
+                                        Some((Ok(frame), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
                                     } else {
-                                        Some((Ok(Vec::new()), (child_opt, stdout_opt, pending, next_ping)))
+                                        Some((Ok(Vec::new()), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
                                     }
                                 }
                             }
                         }
                         _ => {
-                            // EOF: flush a trailing partial line, tell the client
-                            // the stream ended so it stops reconnecting, and reap.
+                            // stdout EOF: flush a trailing partial line, reap,
+                            // then drain whatever is left on stderr and tell
+                            // the client the stream ended.
                             let mut frame = take_complete_lines(&mut pending).unwrap_or_default();
                             if !pending.is_empty() {
                                 frame.extend(encode_lines(&String::from_utf8_lossy(&pending)));
                                 pending.clear();
                             }
-                            frame.extend_from_slice(b"event: done\ndata: stream ended\n\n");
                             if let Some(mut c) = child_opt.take() {
                                 let _ = c.wait().await;
                             }
-                            Some((Ok(frame), (None, None, Vec::new(), next_ping)))
+                            // Reaped, so stderr is at EOF — unless an orphaned
+                            // grandchild inherited the write end, hence the
+                            // grace timeout. compose writes fatal errors to
+                            // stderr right before exiting; those can race with
+                            // stdout's EOF, and this drain catches them.
+                            if let Some(mut pipe) = stderr_opt.take() {
+                                let drain = async {
+                                    loop {
+                                        match pipe.read(&mut sbuf).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                stderr_pending.extend_from_slice(&sbuf[..n]);
+                                                if stderr_pending.len() > MAX_PENDING {
+                                                    frame.extend(encode_stderr_lines(&String::from_utf8_lossy(&stderr_pending)));
+                                                    stderr_pending.clear();
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+                                let _ = tokio::time::timeout(Duration::from_millis(250), drain).await;
+                            }
+                            if let Some(f) = take_stderr_lines(&mut stderr_pending) {
+                                frame.extend(f);
+                            }
+                            if !stderr_pending.is_empty() {
+                                frame.extend(encode_stderr_lines(&String::from_utf8_lossy(&stderr_pending)));
+                                stderr_pending.clear();
+                            }
+                            frame.extend_from_slice(b"event: done\ndata: stream ended\n\n");
+                            Some((Ok(frame), (None, None, None, Vec::new(), Vec::new(), next_ping)))
+                        }
+                    },
+                    res = async {
+                        match stderr_opt.as_mut() {
+                            Some(s) => s.read(&mut sbuf).await,
+                            // Gone: never ready — select! must not spin on a
+                            // permanently-ready arm.
+                            None => std::future::pending::<std::io::Result<usize>>().await,
+                        }
+                    } => match res {
+                        Ok(n) if n > 0 => {
+                            next_ping = Instant::now() + PING_EVERY;
+                            stderr_pending.extend_from_slice(&sbuf[..n]);
+                            if let Some(frame) = take_stderr_lines(&mut stderr_pending) {
+                                Some((Ok(frame), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
+                            } else if stderr_pending.len() > MAX_PENDING {
+                                // Same runaway-line policy as the stdout side.
+                                let frame = encode_stderr_lines(&String::from_utf8_lossy(&stderr_pending));
+                                stderr_pending.clear();
+                                Some((Ok(frame), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
+                            } else {
+                                Some((Ok(Vec::new()), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
+                            }
+                        }
+                        _ => {
+                            // stderr exhausted: stop reading it; the stdout-EOF
+                            // flush still emits any buffered partial line.
+                            stderr_opt = None;
+                            Some((Ok(Vec::new()), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
                         }
                     },
                     _ = sleep_until(next_ping) => {
                         next_ping = Instant::now() + PING_EVERY;
-                        Some((Ok(b": ping\n\n".to_vec()), (child_opt, stdout_opt, pending, next_ping)))
+                        Some((Ok(b": ping\n\n".to_vec()), (child_opt, stdout_opt, stderr_opt, pending, stderr_pending, next_ping)))
                     }
                 }
             }
@@ -786,6 +846,25 @@ fn take_complete_lines(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
     let end = pending.iter().rposition(|&b| b == b'\n')?;
     let complete: Vec<u8> = pending.drain(..=end).collect();
     Some(encode_lines(&String::from_utf8_lossy(&complete)))
+}
+
+/// Like [`take_complete_lines`], but encodes each line as a named
+/// `event: stderr`, so the client can tell compose's own diagnostics apart
+/// from container output.
+fn take_stderr_lines(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let end = pending.iter().rposition(|&b| b == b'\n')?;
+    let complete: Vec<u8> = pending.drain(..=end).collect();
+    Some(encode_stderr_lines(&String::from_utf8_lossy(&complete)))
+}
+
+fn encode_stderr_lines(lines: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(lines.len() + 32 * lines.lines().count());
+    for line in lines.lines() {
+        out.extend_from_slice(b"event: stderr\ndata: ");
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\n\n");
+    }
+    out
 }
 
 fn encode_lines(lines: &str) -> Vec<u8> {
@@ -1102,6 +1181,20 @@ mod tests {
             "data: héllo\n\ndata: wörld\n\n"
         );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn take_stderr_lines_encodes_named_events() {
+        // Each complete line becomes its own `event: stderr`; a trailing
+        // partial line stays buffered for the next read (or the EOF flush).
+        let mut pending = b"warn one\nwarn two\npartial".to_vec();
+        let frame = take_stderr_lines(&mut pending).unwrap();
+        assert_eq!(
+            String::from_utf8(frame).unwrap(),
+            "event: stderr\ndata: warn one\n\nevent: stderr\ndata: warn two\n\n"
+        );
+        assert_eq!(pending, b"partial");
+        assert!(take_stderr_lines(&mut pending).is_none());
     }
 
     /// The job output is tail-capped per stream: a command that emits far

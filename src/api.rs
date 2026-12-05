@@ -1611,7 +1611,7 @@ case "${{1:-}}" in
     fi
     ;;
   up|stop|restart|pull|down) echo "ok" ;;
-  logs) echo "fake log line" ;;
+  logs) echo "fake log line"; echo "fake stderr note" >&2 ;;
   *) echo "fake-compose: unknown subcommand" >&2; exit 1 ;;
 esac
 "#,
@@ -2701,8 +2701,8 @@ esac
             h.invocations()
         );
 
-        // A valid name reaches compose (the fake exits 1 on `logs`, and
-        // the stream ends with its done event — the request completes).
+        // A valid name reaches compose: the stream carries the fake's log
+        // line and ends with its done event — the request completes.
         let (status, _, _) = h
             .send(request(
                 Method::GET,
@@ -2716,6 +2716,34 @@ esac
         assert_eq!(invocations.len(), 1, "{invocations:?}");
         assert!(invocations[0].contains("logs"), "{invocations:?}");
         assert!(invocations[0].contains("web"), "{invocations:?}");
+    }
+
+    /// The SSE stream forwards compose's stderr as named `event: stderr`
+    /// frames instead of discarding it — warnings and fatal errors must be
+    /// visible, not just the container's own stdout.
+    #[tokio::test]
+    async fn logs_endpoint_forwards_stderr_as_named_events() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/logs",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let s = String::from_utf8(body).unwrap();
+        assert!(s.contains("data: fake log line\n\n"), "{s}");
+        assert!(
+            s.contains("event: stderr\ndata: fake stderr note\n\n"),
+            "{s}"
+        );
+        // The stderr event precedes the done event, so a client sees it
+        // before the stream closes.
+        let stderr_at = s.find("event: stderr").unwrap();
+        let done_at = s.find("event: done").unwrap();
+        assert!(stderr_at < done_at, "{s}");
     }
 
     #[tokio::test]

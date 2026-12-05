@@ -145,8 +145,11 @@ commands can take minutes). Job status is one of `queued`, `running`, `ok`,
 `failed`; the finished job carries the command output.
 
 Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
-per-service filtering and an initial tail. The stream ends with a `done`
-event when the underlying process exits (e.g. a stopped stack).
+per-service filtering and an initial tail. Compose's own diagnostics (the
+warnings and fatal errors it writes to stderr) stream through as `stderr`
+events and show up inline, so a failure is never silent. The stream ends
+with a `done` event when the underlying process exits (e.g. a stopped
+stack).
 
 ## File editor
 

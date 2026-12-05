@@ -892,6 +892,10 @@ function startLogStream() {
     setLive(true);
   };
   es.onmessage = (e) => appendLog(e.data);
+  // compose's own diagnostics (warnings, fatal errors) arrive as named
+  // events — `onmessage` never fires for those. Prefixed so they read as
+  // compose output, not container output.
+  es.addEventListener("stderr", (e) => appendLog("[stderr] " + e.data));
   es.addEventListener("done", () => {
     if (logsEs !== es) return; // superseded stream; ignore its late events
     // The server-side `logs -f` exited (e.g. stopped project). Close
