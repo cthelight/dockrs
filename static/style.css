@@ -328,6 +328,28 @@ h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
 a.stack-name { color: inherit; text-decoration: none; }
 a.stack-name:hover { color: var(--accent); }
 
+/* ---------- cards in ---------- */
+
+/* Cards are created once and updated in place (keyed reconciliation), so a
+   plain CSS entrance animation plays exactly once per card: on first load,
+   and when a stack's card is genuinely (re)created. Polls never replay it. */
+.card { animation: card-in 0.25s ease backwards; }
+
+/* A slight cascade so the grid doesn't pop in as one block. The delays are
+   capped at the eighth card — beyond that a list would feel slow, not
+   choreographed. */
+.grid > .card:nth-child(2) { animation-delay: 0.04s; }
+.grid > .card:nth-child(3) { animation-delay: 0.08s; }
+.grid > .card:nth-child(4) { animation-delay: 0.12s; }
+.grid > .card:nth-child(5) { animation-delay: 0.16s; }
+.grid > .card:nth-child(6) { animation-delay: 0.2s; }
+.grid > .card:nth-child(7) { animation-delay: 0.24s; }
+.grid > .card:nth-child(8) { animation-delay: 0.28s; }
+
+@keyframes card-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
 /* ---------- skeleton loading ---------- */
 
 .skeleton { pointer-events: none; }
@@ -616,6 +638,11 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
   border-radius: var(--radius);
   padding: 22px;
   box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  animation: panel-in 0.16s ease;
+}
+
+@keyframes panel-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
 }
 
 /* The dialog panel takes programmatic focus when it opens — the keyboard and
@@ -1579,7 +1606,10 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   .pill-running::before,
   .live.on .live-dot,
   .sdot-running,
-  .sk { animation: none; }
+  .sk,
+  .card,
+  .confirm-panel,
+  .toast { animation: none; }
   .card, .btn, #search, .toolbar-input, .panes-resizer::before { transition: none; }
   .card:hover { transform: none; }
 }
