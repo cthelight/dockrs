@@ -2922,20 +2922,22 @@ function toggleDir(path) {
   }
 }
 
-/* Marks the open file's row. Directory rows are never active, but the
-   ones holding the open file get the tint — with the tree collapsed,
-   that tint is how you find which subtree the open file lives in. */
-function markActiveFile() {
-  const path = currentFile && currentFile.path;
+/* Marks the open file's row — or `path` when given: selectFile tints the
+   clicked row up front, before its load resolves. Directory rows are never
+   active, but the ones holding the open file get the tint — with the tree
+   collapsed, that tint is how you find which subtree the open file lives
+   in. */
+function markActiveFile(path) {
+  const p = path !== undefined ? path : currentFile && currentFile.path;
   document.querySelectorAll("#files-list .file-item").forEach((el) => {
     if (el.dataset.dirPath) {
       el.classList.toggle(
         "holds-open",
-        Boolean(path) && path.startsWith(el.dataset.dirPath + "/")
+        Boolean(p) && p.startsWith(el.dataset.dirPath + "/")
       );
       return;
     }
-    el.classList.toggle("active", Boolean(currentFile) && el.dataset.path === path);
+    el.classList.toggle("active", Boolean(p) && el.dataset.path === p);
   });
 }
 
@@ -2943,7 +2945,7 @@ async function selectFile(path) {
   if (!(await confirmLeaveDetail())) return;
   setEditing(false);
   setDirty(false);
-  markActiveFileTemp(path);
+  markActiveFile(path);
   const seq = ++fileLoadSeq;
   const r = await api(`/api/stacks/${encodeURIComponent(filesStack)}/file?path=${encodeURIComponent(path)}`);
   if (seq !== fileLoadSeq || route.view !== "detail") return; // superseded
@@ -2976,16 +2978,6 @@ async function selectFile(path) {
   hideNotice();
   renderEditor(d.content);
   setViewMode();
-}
-
-function markActiveFileTemp(path) {
-  document.querySelectorAll("#files-list .file-item").forEach((el) => {
-    if (el.dataset.dirPath) {
-      el.classList.toggle("holds-open", path.startsWith(el.dataset.dirPath + "/"));
-      return;
-    }
-    el.classList.toggle("active", el.dataset.path === path);
-  });
 }
 
 let highlightTimer = null;
