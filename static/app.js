@@ -1067,7 +1067,20 @@ function rerenderLogs() {
 
 function updateLogsCount() {
   const n = logLines.length;
-  $("logs-count").textContent = n ? `${n.toLocaleString()} line${n === 1 ? "" : "s"}` : "";
+  if (!n) {
+    $("logs-count").textContent = "";
+    return;
+  }
+  // While filtering, lead with the match count: a blank pane showing only
+  // the buffer total reads like a dead stream, not an empty result.
+  if (logFilterText) {
+    let m = 0;
+    for (const ln of logLines) if (matchesLogFilter(ln)) m++;
+    $("logs-count").textContent =
+      `${m.toLocaleString()} / ${n.toLocaleString()} line${n === 1 ? "" : "s"} match`;
+    return;
+  }
+  $("logs-count").textContent = `${n.toLocaleString()} line${n === 1 ? "" : "s"}`;
 }
 
 /* ----- log follow / jump-to-latest ----- */
