@@ -6,7 +6,7 @@
 //! so `..` and symlink escapes are rejected.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -308,13 +308,19 @@ fn sweep_orphan_temps(dir: &Path) {
     }
 }
 
-/// Saves `content` to `rel_path` atomically (temp file + rename), preserving
-/// the original file's permissions. Refuses to clobber binary files.
+/// Saves `content` to `rel_path` atomically (temp file + fsync + rename),
+/// preserving the original file's permissions. Refuses to clobber binary
+/// files. The fsync before the rename means a crash can never leave a
+/// truncated target behind.
 ///
 /// If `expect_mtime_ms` is `Some`, the save fails with [`MtimeConflict`] when
 /// the file's mtime differs — optimistic locking so a concurrent edit isn't
-/// silently overwritten. `None` skips the check. Returns `(size, mtime_ms)`
-/// so the client can refresh its baseline after saving.
+/// silently overwritten. The check runs a second time after the temp file
+/// is complete and immediately before the rename, shrinking the lost-update
+/// window from the whole save to its last instants; the race itself can't
+/// be closed without a lock the rename would still bypass. `None` skips the
+/// check. Returns `(size, mtime_ms)` so the client can refresh its baseline
+/// after saving.
 pub fn write_file(
     stack_dir: &Path,
     rel_path_str: &str,
@@ -372,9 +378,32 @@ pub fn write_file(
         nonce,
         tail
     ));
-    fs::write(&tmp, content).with_context(|| format!("failed to write `{rel_path_str}`"))?;
+    let mut f =
+        fs::File::create(&tmp).with_context(|| format!("failed to write `{rel_path_str}`"))?;
+    f.write_all(content.as_bytes())
+        .with_context(|| format!("failed to write `{rel_path_str}`"))?;
+    // Durability: the bytes must be on disk before the rename makes them
+    // visible under the target's name — a crash in between would otherwise
+    // leave a truncated (or empty) compose file behind.
+    f.sync_all()
+        .with_context(|| format!("failed to sync `{rel_path_str}`"))?;
+    drop(f);
     if let Ok(m) = fs::metadata(&path) {
         let _ = fs::set_permissions(&tmp, m.permissions());
+    }
+    // Narrow the lost-update window: re-check the mtime after the temp
+    // file is complete and immediately before the rename clobbers the
+    // target. A target deleted in the meantime is not a conflict — the
+    // rename simply recreates it.
+    if let Some(expected) = expect_mtime_ms
+        && let Ok(now) = fs::metadata(&path)
+        && mtime_ms(&now) != expected
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(MtimeConflict(format!(
+            "`{rel_path_str}` changed on disk since it was loaded — reload before saving"
+        ))
+        .into());
     }
     if let Err(e) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
