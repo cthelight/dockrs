@@ -4,6 +4,9 @@
 // (memory reads, ~1 ms), and the grid renders keyed with in-place updates, so
 // polling is cheap: run at the collector's own 2 s cadence for fresher state.
 const POLL_MS = 2000;
+// Health (compose presence + version) changes about as often as a Docker
+// install does — it gets its own slow timer, not every stack poll.
+const HEALTH_POLL_MS = 30000;
 const ACTION_LABELS = { start: "Start", stop: "Stop", restart: "Restart", update: "Update", down: "Down", logs: "Logs", files: "Files" };
 const ACTION_TITLES = {
   start: "up -d (create + start)",
@@ -207,21 +210,34 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const [h, r] = await Promise.all([api("/api/health"), api("/api/stacks")]);
-    composeAvailable = Boolean(h.data && h.data.compose);
-    composeVersion = (h.data && h.data.compose) || null;
+    const r = await api("/api/stacks");
     stacks = Array.isArray(r.data) ? r.data : [];
     lastUpdated = new Date();
     apiFailed = false;
   } catch (e) {
     // Keep the last known stacks: a transient server hiccup shouldn't blank
     // the grid or the detail page — the banner says it all.
-    composeAvailable = false;
-    composeVersion = null;
     apiFailed = true;
   } finally {
     refreshing = false;
     loadedOnce = true;
+  }
+  render();
+}
+
+/* Whether the compose binary exists (and its version) changes about as
+   often as a Docker install does, so health gets its own slow timer —
+   the interval the banner already promises — instead of riding every
+   stack poll. A failure keeps the last known answer: only a confirmed
+   reply flips the chip or the banner, and an unreachable server is
+   already reported by the stack poll's apiFailed. */
+async function refreshHealth() {
+  try {
+    const h = await api("/api/health");
+    composeAvailable = Boolean(h.data && h.data.compose);
+    composeVersion = (h.data && h.data.compose) || null;
+  } catch (e) {
+    // keep the last known state
   }
   render();
 }
@@ -292,7 +308,9 @@ function renderSkeletons() {
 
 function updateBanner() {
   const b = $("no-docker");
-  if (composeAvailable !== false) {
+  // Shown when the server can't be reached (stack poll failed) or when
+  // compose is confirmed missing; the text picks whichever is true.
+  if (composeAvailable !== false && !apiFailed) {
     b.classList.add("hidden");
     return;
   }
@@ -2051,12 +2069,25 @@ window.addEventListener("resize", () => {
 applyTheme(currentTheme(), false);
 applyRoute(); // shows the view the hash names (skeletons until the first poll)
 refresh();
+refreshHealth();
 // Pause polling while the tab is hidden (browsers throttle its timers
-// anyway) and catch up as soon as it becomes visible again.
+// anyway) and catch up as soon as it becomes visible again. Health rides
+// its own slow timer — the compose binary rarely changes (see
+// refreshHealth) — but it also catches up on visibility, so an answer
+// that changed while away shows up immediately.
 setInterval(() => {
   if (!document.hidden) refresh();
 }, POLL_MS);
+setInterval(() => {
+  if (!document.hidden) refreshHealth();
+}, HEALTH_POLL_MS);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refresh();
+  if (!document.hidden) {
+    refresh();
+    refreshHealth();
+  }
 });
-setInterval(updateMeta, 1000);
+// The "updated Xs ago" ticker: no point repainting text nobody can see.
+setInterval(() => {
+  if (!document.hidden) updateMeta();
+}, 1000);
