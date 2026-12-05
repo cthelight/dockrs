@@ -141,6 +141,11 @@
                 <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
               </div>
             </div>
+            <!-- In-flight stack actions: live progress lines polled from
+                 /api/stacks/{name}/jobs while this page is open, so a long
+                 pull or build shows what it is doing instead of a silent
+                 spinner. The strip empties itself when the action finishes. -->
+            <div class="log-progress hidden" id="log-progress" aria-label="Running actions"></div>
             <!-- Recent stack-action failures (replayed when the stream opens,
                  pushed live while it runs). Kept out of #logs-view: the log
                  body is one Text node that can't carry styled entries, and

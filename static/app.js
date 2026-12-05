@@ -160,6 +160,11 @@ function enterDetail(name) {
   // reconnect replays the same jobs, and they dedupe by id — clearing
   // there would flicker the strip empty on every reconnect.)
   resetActionFailures();
+  // Fresh progress strip + poller for the new stack. The poller gates
+  // itself on the stack appearing in the poll data (like the log stream's
+  // "waiting" phase), so starting it before the stack is known is safe.
+  resetActionProgress();
+  startJobsPolling();
   resetEditor();
   // Fresh detail page: back to the logs tab, no usage samples from another
   // stack (colors are assigned per stack, so they reset too).
@@ -180,6 +185,8 @@ function enterDetail(name) {
 function leaveDetail() {
   stopLogStream();
   stopUsagePolling();
+  stopJobsPolling();
+  resetActionProgress();
   logsStack = null;
   logsPhase = "idle";
   filesStack = null;
@@ -672,6 +679,9 @@ function renderDetail() {
   stopLogStream();
   logsPhase = "waiting";
   stopUsagePolling();
+  // The strip empties; the poller's gate keeps it empty until the stack
+  // returns (the timer itself stays — see pollStackJobs).
+  resetActionProgress();
   filesPending = true;
   const waiting = !loadedOnce || apiFailed;
   $("detail-note-back").classList.toggle("hidden", waiting);
@@ -1257,6 +1267,155 @@ function renderActionFailures() {
     pre.textContent = f.output || "no output captured";
     det.append(sum, pre);
     strip.appendChild(det);
+  });
+}
+
+/* ---------- action-progress strip ----------
+ * In-flight stack actions, above the log body: while an action runs (a big
+ * image pull can take minutes), its recent compose output lines are polled
+ * from GET /api/stacks/{name}/jobs — the failure strip shows what broke,
+ * this shows what is happening. The strip empties itself when the action
+ * finishes; the job's full output is then in the toast (ok) or the failure
+ * strip (failed). */
+
+const JOBS_POLL_MS = 1000;
+
+let actionJobs = [];      // in-flight jobs from the last poll, oldest first
+let jobsTimer = null;     // setInterval handle while the detail page is open
+let jobsFetching = false; // a poll is in flight — don't pile up requests
+let jobsSig = "";         // render signature of the last rebuild
+
+/* "12s" / "2m 05s" / "1h 03m" — the strip's elapsed readout. */
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, "0")}m`;
+}
+
+function startJobsPolling() {
+  stopJobsPolling();
+  pollStackJobs(); // first fetch without waiting a full interval
+  jobsTimer = setInterval(() => {
+    // Hidden tabs are throttled by browsers anyway; don't pile up requests.
+    if (!document.hidden) pollStackJobs();
+  }, JOBS_POLL_MS);
+}
+
+function stopJobsPolling() {
+  if (jobsTimer) {
+    clearInterval(jobsTimer);
+    jobsTimer = null;
+  }
+}
+
+/* New stack (or leaving the detail page): drop every trace of the old one.
+   The timer itself is stopped by the caller — renderDetail's stack-gone
+   branch keeps it running so the strip refills when the stack returns. */
+function resetActionProgress() {
+  actionJobs = [];
+  jobsSig = "";
+  renderActionProgress();
+}
+
+async function pollStackJobs() {
+  const stack = route.view === "detail" ? route.stack : null;
+  if (!stack || jobsFetching) return;
+  // Not in the poll data (yet): like the log stream's "waiting" phase, the
+  // timer keeps running but the request waits for the stack to appear —
+  // hammering a 404 every second would be pointless.
+  if (!stacks.some((s) => s.name === stack)) return;
+  jobsFetching = true;
+  try {
+    const r = await api(`/api/stacks/${encodeURIComponent(stack)}/jobs`);
+    // Navigated to another stack (or back to the overview) while in flight.
+    if (stack !== route.stack || route.view !== "detail") return;
+    if (r.status === 200 && Array.isArray(r.data)) {
+      actionJobs = r.data;
+      renderActionProgress();
+      updateJobElapsed();
+    }
+  } catch {
+    // Transient failure: the next tick retries; the last render stands.
+  } finally {
+    jobsFetching = false;
+  }
+}
+
+/* Elapsed ticks every second even when the output hasn't changed — an
+   in-place text update keeps that off the rebuild path (elapsed is
+   deliberately not part of the signature). */
+function updateJobElapsed() {
+  const now = Date.now();
+  document.querySelectorAll("#log-progress .jprogress-elapsed").forEach((el) => {
+    el.textContent = fmtElapsed(now - Number(el.dataset.created));
+  });
+}
+
+/* Rebuilt when the job set, statuses, or output change (signature); the
+   elapsed readouts update in place. Which entries are expanded — and which
+   outputs are scrolled to the bottom — survive the rebuild. Built with
+   textContent: the output is arbitrary compose output and must never be
+   parsed as markup. */
+function renderActionProgress() {
+  const strip = $("log-progress");
+  const sig = actionJobs
+    .map((j) => {
+      const lines = j.progress || [];
+      return `${j.id}:${j.status}:${lines.length}:${lines[lines.length - 1] || ""}`;
+    })
+    .join("|");
+  if (sig === jobsSig) return;
+  jobsSig = sig;
+  const openIds = new Set();
+  const atBottom = new Set();
+  strip.querySelectorAll("details[data-job]").forEach((d) => {
+    if (d.open) openIds.add(d.dataset.job);
+    const pre = d.querySelector("pre");
+    if (pre && pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20) {
+      atBottom.add(d.dataset.job);
+    }
+  });
+  strip.textContent = "";
+  strip.classList.toggle("hidden", actionJobs.length === 0);
+  actionJobs.forEach((j) => {
+    const lines = j.progress || [];
+    const det = document.createElement("details");
+    det.dataset.job = String(j.id);
+    det.open = openIds.has(String(j.id));
+    const sum = document.createElement("summary");
+    if (j.status === "running") {
+      const sp = document.createElement("span");
+      sp.className = "spin";
+      sp.setAttribute("aria-hidden", "true");
+      sum.appendChild(sp);
+    } else {
+      // Queued behind another action on the same stack (per-stack lock).
+      const badge = document.createElement("span");
+      badge.className = "jprogress-badge";
+      badge.textContent = "queued";
+      sum.appendChild(badge);
+    }
+    const title = document.createElement("span");
+    title.className = "jprogress-action";
+    // The badge/spinner carries the state meaning; the title names the action.
+    title.textContent = ACTION_LABELS[j.action] || j.action || "Action";
+    const elapsed = document.createElement("span");
+    elapsed.className = "jprogress-elapsed";
+    elapsed.dataset.created = String(j.created_ms);
+    elapsed.textContent = fmtElapsed(Date.now() - j.created_ms);
+    sum.append(title, elapsed);
+    // The newest output line, full width under the header — the one thing
+    // worth seeing without expanding.
+    const latest = document.createElement("span");
+    latest.className = "jprogress-latest";
+    latest.textContent = lines.length ? lines[lines.length - 1] : "starting…";
+    sum.appendChild(latest);
+    const pre = document.createElement("pre");
+    pre.textContent = lines.join("\n");
+    det.append(sum, pre);
+    strip.appendChild(det);
+    if (atBottom.has(String(j.id))) pre.scrollTop = pre.scrollHeight;
   });
 }
 

@@ -1263,6 +1263,98 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .logs-jump:hover { filter: brightness(1.08); }
 
+/* Action-progress strip: in-flight stack actions, above the log body —
+   live compose output lines polled from /api/stacks/{name}/jobs while a
+   long action (a big image pull) runs, so it shows what it is doing
+   instead of a silent spinner. Accent-tinted (an action in flight is
+   progress, not failure — the red strip below is for failures); capped in
+   height so it can't crowd out the log. Entries are <details> per job. */
+.log-progress {
+  flex-shrink: 0;
+  max-height: 40%;
+  overflow: auto;
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-soft));
+  border-bottom: 1px solid var(--accent-border);
+}
+
+.log-progress details + details {
+  border-top: 1px solid color-mix(in srgb, var(--accent) 12%, var(--border-soft));
+}
+
+.log-progress summary {
+  padding: 7px 16px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.log-progress summary:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+
+/* Spinner for a running job: the .btn .spin rule is scoped to buttons;
+   the keyframes are global. */
+.log-progress .spin {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 8px;
+  vertical-align: -1px;
+  border: 2px solid var(--spin-track);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: rot 0.7s linear infinite;
+}
+
+.jprogress-badge {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.jprogress-action {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.jprogress-elapsed {
+  margin-left: 8px;
+  color: var(--text-faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The newest output line: full width under the header, ellipsized — the
+   one line worth seeing without expanding. */
+.jprogress-latest {
+  display: block;
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.log-progress pre {
+  margin: 0;
+  padding: 2px 16px 10px;
+  max-height: 160px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* Action-failure strip: recent failed stack actions, above the log body.
    A distinct region rather than log lines — an action's output is the
    compose CLI's own stdout/stderr, which never appears in container logs,
@@ -1327,6 +1419,7 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 .logs-pane.usage-mode .live,
 .logs-pane.usage-mode .logs-status,
 .logs-pane.usage-mode .logs-count,
+.logs-pane.usage-mode .log-progress,
 .logs-pane.usage-mode .log-failures { display: none; }
 
 /* ---------- detail page: usage charts ---------- */
