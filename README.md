@@ -233,6 +233,8 @@ the stack's directory:
   directory), renaming a directory moves it with its contents, and
   directories are only deleted when empty — recursive deletion is never
   offered
+- the sidebar lists the stack's directory as a **tree**: directories —
+  empty ones included — fold open and shut, so deep stacks stay scannable
 - paths are sandboxed to the stack directory: `..`, absolute paths, and
   symlinks escaping the directory are rejected
 - files are capped at 1 MiB for editing (request bodies at 4 MiB); recursive
@@ -292,7 +294,8 @@ GET  /api/stacks/{name}/stats                       (cached usage: latest rows
                                                      + 2-min sample history;
                                                      ?since=<ms> for just the
                                                      samples after that point)
-GET  /api/stacks/{name}/files                        (list, flags binary)
+GET  /api/stacks/{name}/files                        (list — files & directories,
+                                                       flags binary)
 POST /api/stacks/{name}/files                        (create; body {name}; 201 —
                                                       a trailing `/` creates a
                                                       directory, 409 on a
