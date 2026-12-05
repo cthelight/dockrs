@@ -233,8 +233,9 @@ the stack's directory:
   directory), renaming a directory moves it with its contents, and
   directories are only deleted when empty — recursive deletion is never
   offered
-- the sidebar lists the stack's directory as a **tree**: directories —
-  empty ones included — fold open and shut, so deep stacks stay scannable
+- the sidebar lists the stack's directory as a **tree**, collapsed by
+  default: directories — empty ones included — fold open and shut, so
+  deep stacks stay scannable
 - paths are sandboxed to the stack directory: `..`, absolute paths, and
   symlinks escaping the directory are rejected
 - files are capped at 1 MiB for editing (request bodies at 4 MiB); recursive
