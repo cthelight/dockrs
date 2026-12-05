@@ -40,6 +40,9 @@
       <input id="search" type="search" placeholder="Filter stacks…" aria-label="Filter stacks by name" autocomplete="off" spellcheck="false">
     </div>
     <span id="meta" class="meta">loading…</span>
+    <button id="add-stack" class="btn icon-btn" title="New stack (n)" aria-label="New stack" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
     <button id="theme-toggle" class="btn icon-btn" title="Toggle light / dark theme" aria-label="Toggle light or dark theme"></button>
     <button id="refresh" class="btn" title="Refresh now (r)">
       <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
@@ -65,7 +68,7 @@
         <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
       </div>
       <h2>No stacks found</h2>
-      <p>Drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
+      <p>Create one with the <strong>+</strong> button above, or drop a directory containing a <code>compose.yml</code> (or <code>docker-compose.yml</code>) into <code>stacks/</code> — it shows up here automatically.</p>
     </div>
 
     <div id="no-match" class="empty hidden">
@@ -212,6 +215,22 @@
     <div class="confirm-actions">
       <button class="btn" id="confirm-cancel">Cancel</button>
       <button class="btn danger-solid" id="confirm-ok">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- New-stack dialog: name in, empty stack created, straight to its
+     detail page where the file editor takes over. -->
+<div id="add-overlay" class="overlay hidden">
+  <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="add-title" tabindex="-1">
+    <h2 id="add-title">New stack</h2>
+    <p class="add-hint">Creates <code>stacks/&lt;name&gt;/compose.yaml</code>, seeded and ready to edit.</p>
+    <label class="add-label" for="add-name">Stack name</label>
+    <input id="add-name" class="add-input" type="text" maxlength="64" placeholder="my-stack" autocomplete="off" spellcheck="false">
+    <p class="add-error hidden" id="add-error" role="alert"></p>
+    <div class="confirm-actions">
+      <button class="btn" id="add-cancel">Cancel</button>
+      <button class="btn primary" id="add-create">Create</button>
     </div>
   </div>
 </div>

@@ -766,6 +766,98 @@ function closeConfirm(result) {
   resolve(result);
 }
 
+/* ---------- new-stack dialog ---------- */
+
+// Mirrors the server's rule (stacks::check_new_stack_name): trimmed, at
+// most 64 chars, alphanumeric first, then [A-Za-z0-9._-]. The server is
+// the source of truth — this only gives immediate feedback; a name that
+// passes here can still collide with an existing stack (409).
+const ADD_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+let adding = false; // a creation request is in flight
+
+function addOpen() {
+  return !$("add-overlay").classList.contains("hidden");
+}
+
+function openAddDialog() {
+  if (addOpen()) return;
+  $("add-name").value = "";
+  clearAddError();
+  $("add-overlay").classList.remove("hidden");
+  rememberFocus();
+  focusDialog("add-overlay");
+  // Focus lands on the name field — the dialog's whole purpose.
+  $("add-name").focus();
+}
+
+function closeAddDialog() {
+  if (!addOpen()) return;
+  $("add-overlay").classList.add("hidden");
+  clearAddError();
+  restoreFocus(null, null);
+}
+
+function showAddError(msg) {
+  $("add-error").textContent = msg;
+  $("add-error").classList.remove("hidden");
+  $("add-name").classList.add("invalid");
+}
+
+function clearAddError() {
+  $("add-error").textContent = "";
+  $("add-error").classList.add("hidden");
+  $("add-name").classList.remove("invalid");
+}
+
+async function submitAddStack() {
+  if (adding) return;
+  const name = $("add-name").value.trim();
+  if (!name) {
+    showAddError("Please enter a stack name.");
+    return;
+  }
+  if (!ADD_NAME_RE.test(name)) {
+    showAddError("Letters, digits, dots, underscores and dashes only — and the first character must be a letter or digit.");
+    return;
+  }
+  clearAddError();
+  adding = true;
+  const btn = $("add-create");
+  btn.disabled = true;
+  let res;
+  try {
+    res = await api("/api/stacks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+  } catch (e) {
+    adding = false;
+    btn.disabled = false;
+    showAddError(`Request failed: ${(e && e.message) || e}`);
+    return;
+  }
+  adding = false;
+  btn.disabled = false;
+
+  if (res.status === 201 && res.data && res.data.ok) {
+    closeAddDialog();
+    toast(`Stack “${res.data.name}” created`, "ok");
+    // Poll first so the detail page opens with data instead of the
+    // waiting state. If a poll was already in flight this returns at
+    // once; the detail view's pending state covers that race.
+    await refresh();
+    // Creating from the detail page navigates away from it — guard the
+    // editor like every other navigation. Cancelling keeps the user
+    // where they are; the new stack is in the list either way.
+    if (!confirmLeaveDetail()) return;
+    navigateStack(res.data.name);
+    return;
+  }
+  showAddError((res.data && res.data.error) || `creation failed (HTTP ${res.status})`);
+}
+
 /* ---------- live logs ---------- */
 
 const MAX_LOG_LINES = 5000; // client-side cap; oldest lines are dropped
@@ -1647,11 +1739,17 @@ function focusDialog(overlayId) {
   if (panel) panel.focus();
 }
 
-// Keep Tab inside the confirm dialog — aria-modal promises focus never
+// Keep Tab inside the open dialog — aria-modal promises focus never
 // escapes.
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Tab" || !confirmOpen()) return;
-  const panel = dialogPanel($("confirm-overlay"));
+  if (e.key !== "Tab") return;
+  const overlay = confirmOpen()
+    ? $("confirm-overlay")
+    : addOpen()
+      ? $("add-overlay")
+      : null;
+  if (!overlay) return;
+  const panel = dialogPanel(overlay);
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
     (el) => el.offsetParent !== null // display:none elements can't take focus
   );
@@ -1678,12 +1776,13 @@ function isTyping() {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (confirmOpen()) closeConfirm(false);
+    else if (addOpen()) closeAddDialog();
     else if (route.view === "detail" && !isTyping() && confirmLeaveDetail()) {
       location.hash = "#/"; // back to the overview
     }
     return;
   }
-  if (confirmOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
@@ -1692,6 +1791,9 @@ document.addEventListener("keydown", (e) => {
     s.select();
   } else if (e.key.toLowerCase() === "r") {
     refresh();
+  } else if (e.key.toLowerCase() === "n") {
+    e.preventDefault();
+    openAddDialog();
   }
 });
 
@@ -1844,6 +1946,21 @@ $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
 $("confirm-ok").addEventListener("click", () => closeConfirm(true));
 $("confirm-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeConfirm(false);
+});
+
+$("add-stack").addEventListener("click", openAddDialog);
+$("add-cancel").addEventListener("click", () => closeAddDialog());
+$("add-create").addEventListener("click", submitAddStack);
+$("add-overlay").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeAddDialog();
+});
+// Typing clears the previous error (and the invalid styling) at once.
+$("add-name").addEventListener("input", clearAddError);
+$("add-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitAddStack();
+  }
 });
 
 $("logs-clear").addEventListener("click", () => {

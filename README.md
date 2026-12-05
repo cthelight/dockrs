@@ -44,7 +44,12 @@ builds (`cargo build --release`) embed them into the binary instead.
 
 ## Adding stacks
 
-The scanner looks in `DOCKRS_STACKS_DIR` for:
+New stacks can be created from the UI: the **+** button in the header (or
+the `n` shortcut) asks for a name and creates `stacks/<name>/` with a seeded
+`compose.yaml`, then opens the stack's detail page — edit the file in the
+built-in editor and press Start.
+
+Otherwise the scanner looks in `DOCKRS_STACKS_DIR` for:
 
 - `stacks/<name>/` directories containing `compose.yml`, `compose.yaml`,
   `docker-compose.yml`, or `docker-compose.yaml` — stack name = directory name
@@ -94,7 +99,7 @@ entirely; the first request resumes full-rate sampling within a tick.
   pill, per-service status, and a live **CPU / memory usage row** (the
   background collector's latest sample, so cards never wait on the
   daemon); **Down** asks for confirmation before removing
-  containers
+  containers; the **+** button (or `n`) creates a new stack from the UI
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
   side holds the action buttons, a service strip, **live logs / usage
@@ -111,8 +116,9 @@ entirely; the first request resumes full-rate sampling within a tick.
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
-  cards and the detail sidebar by name; `r` refreshes, `Esc` closes
-  dialogs / clears the filter / leaves the detail page
+  cards and the detail sidebar by name; `r` refreshes, `n` opens the
+  new-stack dialog, `Esc` closes dialogs / clears the filter / leaves the
+  detail page
 - The log viewer supports **line filtering**, a wrap toggle, a
   jump-to-latest button with a count of new lines while you're scrolled up,
   and copy-to-clipboard
@@ -168,6 +174,9 @@ the stack's directory:
 ```
 GET  /api/health
 GET  /api/stacks
+POST /api/stacks                              (create; body {name}; 201, or 400
+                                              on an invalid name, 409 on a
+                                              collision — seeds compose.yaml)
 POST /api/stacks/{name}/{start|stop|restart|update|down}   (202 + job)
 GET  /api/jobs/{id}                                        (job status/output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)

@@ -632,6 +632,44 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
   margin-top: 20px;
 }
 
+/* ---------- new-stack dialog ---------- */
+
+.add-hint { margin-bottom: 16px; }
+
+.add-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+.add-input {
+  width: 100%;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 8px 11px;
+  font: inherit;
+  font-size: 13px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.add-input::placeholder { color: var(--text-faint); }
+.add-input:hover { border-color: var(--btn-hover-border); }
+.add-input:focus { border-color: var(--accent); outline: none; }
+.add-input:focus-visible { outline: none; }
+/* Invalid input (after a rejected attempt): red border until corrected. */
+.add-input.invalid { border-color: var(--red); }
+.add-input.invalid:focus { border-color: var(--red); }
+
+.add-error {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: var(--red);
+}
+
 /* ---------- overlays ---------- */
 
 .overlay {

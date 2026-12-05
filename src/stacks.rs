@@ -41,7 +41,7 @@ pub struct Stack {
 /// `9lives` → `9lives`. An explicit `--project-name` that violates these
 /// rules is rejected by compose, so stacks with punctuation/uppercase in
 /// their directory names would otherwise be uncontrollable.
-fn normalize_project_name(raw: &str) -> String {
+pub fn normalize_project_name(raw: &str) -> String {
     let lowered: String = raw.chars().map(|c| c.to_ascii_lowercase()).collect();
     let kept: String = lowered
         .chars()
@@ -56,6 +56,46 @@ fn normalize_project_name(raw: &str) -> String {
         return "stack".to_string(); // nothing usable left
     }
     name.to_string()
+}
+
+/// Longest name accepted for a new stack (matches the input's maxlength).
+pub const MAX_NEW_STACK_NAME_LEN: usize = 64;
+
+/// Validates a proposed name for a new stack directory and returns it
+/// trimmed. The charset keeps the name a sane directory name *and* one
+/// that survives normalization into a valid compose project name:
+/// alphanumeric first (so the project name starts cleanly), then
+/// `[A-Za-z0-9._-]`. Returns `Err(message)` for anything else — the
+/// caller turns it into a 400.
+pub fn check_new_stack_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("name must not be empty".to_string());
+    }
+    if name.len() > MAX_NEW_STACK_NAME_LEN {
+        return Err(format!("name must be at most {MAX_NEW_STACK_NAME_LEN} characters"));
+    }
+    let mut chars = name.chars();
+    let first = chars.next().expect("non-empty");
+    if !first.is_ascii_alphanumeric() {
+        return Err("name must start with a letter or digit".to_string());
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err("name may only contain letters, digits, dots, underscores and dashes".to_string());
+    }
+    Ok(name.to_string())
+}
+
+/// The minimal valid compose file a new stack is seeded with. An empty
+/// (or comment-only) file makes `docker compose config` fail with
+/// "empty compose file", and failures are never cached — every status
+/// poll would then spawn a failing compose process. `services: {}` is
+/// valid (verified against compose v5.8.0), so the seed starts the
+/// stack cleanly at zero services until it gets real content.
+pub fn seed_compose(dir_name: &str) -> String {
+    format!(
+        "# {dir_name} — replace `services: {{}}` with your services, then press Start.\nservices: {{}}\n"
+    )
 }
 
 /// Scans `stacks_dir` for stacks: subdirectories containing a compose file,
@@ -731,6 +771,56 @@ mod tests {
         // Nothing usable left → deterministic fallback.
         assert_eq!(normalize_project_name("!!!"), "stack");
         assert_eq!(normalize_project_name(""), "stack");
+    }
+
+    #[test]
+    fn check_new_stack_name_accepts_sane_names() {
+        // Trimming is applied.
+        assert_eq!(check_new_stack_name("my-api").unwrap(), "my-api");
+        assert_eq!(check_new_stack_name("  My_API.v2  ").unwrap(), "My_API.v2");
+        assert_eq!(check_new_stack_name("9lives").unwrap(), "9lives");
+        assert_eq!(
+            check_new_stack_name(&"a".repeat(MAX_NEW_STACK_NAME_LEN)).unwrap().len(),
+            MAX_NEW_STACK_NAME_LEN
+        );
+        // Everything the charset allows, in both cases the first char.
+        assert!(check_new_stack_name("a.b_c-d0").is_ok());
+        // The normalized project name starts alphanumeric.
+        let project = normalize_project_name(&check_new_stack_name("api.v2").unwrap());
+        assert!(project.starts_with(|c: char| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn check_new_stack_name_rejects_bad_names() {
+        for bad in [
+            "",
+            "   ",
+            "../evil",
+            "..",
+            "a/b",
+            "My Stack",
+            "-lead",
+            "_lead",
+            ".lead",
+            "ünïcode",
+            &"a".repeat(MAX_NEW_STACK_NAME_LEN + 1),
+        ] {
+            assert!(check_new_stack_name(bad).is_err(), "should reject {bad:?}");
+        }
+        // Whitespace inside is rejected (it survives the charset check
+        // only if the trim missed it — trim only strips the ends).
+        assert!(check_new_stack_name("my stack").is_err());
+    }
+
+    #[test]
+    fn seed_compose_is_valid_and_self_documenting() {
+        let seed = seed_compose("webapp");
+        assert!(seed.contains("webapp"), "header should name the dir: {seed:?}");
+        assert!(seed.contains("services: {}"), "must be a valid empty service map: {seed:?}");
+        // `services: {}` is the part compose accepts (an empty or
+        // comment-only file fails `config --services`); the header is a
+        // comment, so the file stays valid with it.
+        assert!(seed.lines().last() == Some("services: {}"));
     }
 
     #[test]

@@ -24,7 +24,7 @@ docker run -d --name dockrs \
 
 Then open <http://localhost:8080>.
 
-Put one directory per stack under your `stacks` folder, each containing a `compose.yaml` (or `docker-compose.yml`); top-level `*.yml` files work too. Stacks appear on the overview within seconds — no restart needed.
+Put one directory per stack under your `stacks` folder, each containing a `compose.yaml` (or `docker-compose.yml`); top-level `*.yml` files work too. Stacks appear on the overview within seconds — no restart needed. New stacks can also be created right in the UI: the **+** button asks for a name and seeds the stack directory with a `compose.yaml` to edit.
 
 ### docker compose
 

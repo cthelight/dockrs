@@ -107,7 +107,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             }),
         )
         .route("/api/health", get(health))
-        .route("/api/stacks", get(list_stacks))
+        .route("/api/stacks", get(list_stacks).post(create_stack))
         .route("/api/stacks/{name}/files", get(list_files))
         .route("/api/stacks/{name}/file", get(get_file).put(put_file))
         .route("/api/stacks/{name}/logs", get(stack_logs_live))
@@ -874,6 +874,88 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     }
 
     (StatusCode::OK, Json(out)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct CreateStack {
+    pub name: String,
+}
+
+/// POST /api/stacks — create a new, empty stack. Body: {name}.
+///
+/// Creates `stacks_dir/<name>/` seeded with a minimal valid compose file
+/// and returns the normalized project name. Pure filesystem work — no
+/// compose or engine involved — so it works even while `list_stacks` is
+/// unavailable (503 until Docker is reachable). The client then navigates
+/// to the new stack's detail page, where the editor takes over.
+pub async fn create_stack(State(state): State<Arc<AppState>>, Json(body): Json<CreateStack>) -> Response {
+    let name = match stacks::check_new_stack_name(&body.name) {
+        Ok(name) => name,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
+    let project = stacks::normalize_project_name(&name);
+
+    // Refuse anything that would collide: an existing entry under the
+    // name itself (even a directory without a compose file, which
+    // discovery would skip but the directory would shadow), or a
+    // discovered stack whose normalized project name matches — loose
+    // files (`foo.yml` vs. `Foo`) and differently-cased names included.
+    if std::fs::symlink_metadata(state.stacks_dir.join(&name)).is_ok() {
+        return json_err(StatusCode::CONFLICT, format!("`{name}` already exists"));
+    }
+    if stacks::discover(&state.stacks_dir)
+        .iter()
+        .any(|s| s.name == project)
+    {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("`{name}` clashes with the existing stack `{project}`"),
+        );
+    }
+
+    let dir = state.stacks_dir.join(&name);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        // Another request won the race; treat it as "already exists".
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return json_err(StatusCode::CONFLICT, format!("`{name}` already exists"));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "stacks directory `{}` does not exist",
+                    state.stacks_dir.display()
+                ),
+            );
+        }
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not create `{name}`: {e}"),
+            );
+        }
+    }
+
+    // Seed with a minimal valid compose file (see `seed_compose` for why
+    // an empty file would break the status polling). The directory was
+    // just created exclusively by this request, so the plain write can't
+    // clobber anything; on failure, clean up so no half-made stack lingers.
+    let file = dir.join("compose.yaml");
+    if let Err(e) = std::fs::write(&file, stacks::seed_compose(&name)) {
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not seed `{name}`: {e}"),
+        );
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(json!({ "ok": true, "name": project })),
+    )
+        .into_response()
 }
 
 /// GET /api/stacks/{name}/stats — the stack's usage window from the
@@ -1759,6 +1841,13 @@ esac
         request(Method::PUT, uri, body, &headers)
     }
 
+    /// The POST twin of [`put_json`].
+    fn post_json(uri: &str, body: &str, extra: &[(&str, &str)]) -> Request<Body> {
+        let mut headers = vec![("content-type", "application/json")];
+        headers.extend_from_slice(extra);
+        request(Method::POST, uri, body, &headers)
+    }
+
     #[tokio::test]
     async fn health_reports_the_compose_version() {
         let h = Harness::new();
@@ -2291,6 +2380,147 @@ esac
             "an engine-less app must not query the engine: {:?}",
             h.docker.log()
         );
+    }
+
+    /// POST /api/stacks creates the directory with a valid seed file and
+    /// never touches compose or the engine — creation is pure filesystem
+    /// work, so it costs nothing on the polling paths.
+    #[tokio::test]
+    async fn create_stack_seeds_a_new_stack() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(post_json(
+                "/api/stacks",
+                r#"{"name":"  My.New_App "}"#,
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        // The name is trimmed, and the response carries the normalized
+        // project name the client will navigate to.
+        assert_eq!(v["name"], "mynew_app");
+
+        let dir = h.state.stacks_dir.join("My.New_App");
+        let seed = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
+        assert!(seed.contains("services: {}"), "seed: {seed:?}");
+        assert!(seed.contains("My.New_App"), "seed should name the dir: {seed:?}");
+
+        // Discovery sees it as a normal stack from here on.
+        let found = stacks::discover(&h.state.stacks_dir);
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"mynew_app"), "got {names:?}");
+        let mine = found.iter().find(|s| s.name == "mynew_app").unwrap();
+        assert_eq!(mine.files, ["compose.yaml"]);
+
+        // Nothing was spawned: no compose, no engine calls.
+        assert!(
+            h.invocations().is_empty(),
+            "creation must not run compose: {:?}",
+            h.invocations()
+        );
+        assert_eq!(h.docker.list_count(), 0, "creation must not query the engine");
+    }
+
+    /// Invalid names are rejected with 400 and create nothing.
+    #[tokio::test]
+    async fn create_stack_rejects_bad_names() {
+        let h = Harness::new();
+        for bad in [
+            r#"{"name":""}"#,
+            r#"{"name":"   "}"#,
+            r#"{"name":"../evil"}"#,
+            r#"{"name":"a/b"}"#,
+            r#"{"name":"my stack"}"#,
+            r#"{"name":"-lead"}"#,
+            r#"{"name":"_lead"}"#,
+            r#"{"name":".lead"}"#,
+            r#"{"name":"ünïcode"}"#,
+            &format!(r#"{{"name":"{}"}}"#, "a".repeat(65)),
+        ] {
+            let (status, _, body) = h.send(post_json("/api/stacks", bad, CSRF)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "should reject {bad}");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["ok"], false);
+        }
+        // Only the fixture stack exists; no bad name left anything behind.
+        let mut entries: Vec<String> = std::fs::read_dir(&h.state.stacks_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["faketest"]);
+    }
+
+    /// Collisions are rejected with 409: the exact name (even a directory
+    /// without a compose file), and any name that normalizes onto a
+    /// discovered stack — loose files and case variants included.
+    #[tokio::test]
+    async fn create_stack_rejects_collisions() {
+        let h = Harness::new();
+        // A loose stack file and a directory without a compose file.
+        std::fs::write(h.state.stacks_dir.join("loose.yml"), "services: {}\n").unwrap();
+        std::fs::create_dir(h.state.stacks_dir.join("emptydir")).unwrap();
+
+        for (name, why) in [
+            ("faketest", "existing directory"),
+            ("Faketest", "case-variant of a discovered stack"),
+            ("loose", "loose file `loose.yml`"),
+            ("Loose", "loose file, case-variant"),
+            ("emptydir", "directory without a compose file"),
+        ] {
+            let (status, _, body) = h
+                .send(post_json(
+                    "/api/stacks",
+                    &format!(r#"{{"name":"{name}"}}"#),
+                    CSRF,
+                ))
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name}: {why}");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["ok"], false);
+        }
+        // None of the rejected attempts created anything.
+        let mut entries: Vec<String> = std::fs::read_dir(&h.state.stacks_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["emptydir", "faketest", "loose.yml"]);
+    }
+
+    /// Creation is a pure filesystem op: it works even while the status
+    /// endpoints are unavailable (no engine), which is exactly the state
+    /// a fresh server is in before Docker comes up.
+    #[tokio::test]
+    async fn create_stack_works_without_an_engine() {
+        let h = Harness::without_engine();
+        let (status, _, _) = h
+            .send(request(Method::GET, "/api/stacks", "", &[]))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (status, _, body) = h
+            .send(post_json("/api/stacks", r#"{"name":"newapp"}"#, CSRF))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["name"], "newapp");
+        assert!(h.state.stacks_dir.join("newapp/compose.yaml").is_file());
+    }
+
+    /// The CSRF gate applies to the new endpoint like every mutating one.
+    #[tokio::test]
+    async fn create_stack_requires_the_csrf_header() {
+        let h = Harness::new();
+        let (status, _, _) = h
+            .send(post_json("/api/stacks", r#"{"name":"sneaky"}"#, &[]))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!h.state.stacks_dir.join("sneaky").exists());
     }
 
     /// When the engine's list call fails, every stack reports `unknown`
