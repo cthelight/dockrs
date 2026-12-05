@@ -890,6 +890,30 @@ async function submitAddStack() {
   showAddError((res.data && res.data.error) || `creation failed (HTTP ${res.status})`);
 }
 
+/* ---------- keyboard shortcuts dialog ---------- */
+
+// Mirrors the new-stack dialog: focus in, Tab trapped, focus restored.
+// The list itself is static markup — this only opens and closes it.
+
+function helpOpen() {
+  return !$("help-overlay").classList.contains("hidden");
+}
+
+function openHelp() {
+  if (helpOpen()) return;
+  $("help-overlay").classList.remove("hidden");
+  rememberFocus();
+  focusDialog("help-overlay");
+  // Focus lands on Close — the panel's only control and its safe exit.
+  $("help-close").focus();
+}
+
+function closeHelp() {
+  if (!helpOpen()) return;
+  $("help-overlay").classList.add("hidden");
+  restoreFocus(null, null);
+}
+
 /* ---------- live logs ---------- */
 
 const MAX_LOG_LINES = 5000; // client-side cap; oldest lines are dropped
@@ -1822,7 +1846,9 @@ document.addEventListener("keydown", (e) => {
     ? $("confirm-overlay")
     : addOpen()
       ? $("add-overlay")
-      : null;
+      : helpOpen()
+        ? $("help-overlay")
+        : null;
   if (!overlay) return;
   const panel = dialogPanel(overlay);
   const items = Array.from(panel.querySelectorAll(DIALOG_FOCUSABLE)).filter(
@@ -1852,6 +1878,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (confirmOpen()) closeConfirm(false);
     else if (addOpen()) closeAddDialog();
+    else if (helpOpen()) closeHelp();
     else if (route.view === "detail" && !isTyping()) {
       // Back to the overview — after the discard guard if edits are pending.
       confirmLeaveDetail().then((ok) => {
@@ -1860,13 +1887,17 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (confirmOpen() || addOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (confirmOpen() || addOpen() || helpOpen() || isTyping() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") {
     // Quick "filter the stacks" without reaching for the mouse.
     e.preventDefault();
     const s = $("search");
     s.focus();
     s.select();
+  } else if (e.key === "?") {
+    // Shift+/ — the classic "what can I press?" key.
+    e.preventDefault();
+    openHelp();
   } else if (e.key.toLowerCase() === "r") {
     refresh();
   } else if (e.key.toLowerCase() === "n") {
@@ -2038,6 +2069,12 @@ $("add-cancel").addEventListener("click", () => closeAddDialog());
 $("add-create").addEventListener("click", submitAddStack);
 $("add-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeAddDialog();
+});
+
+$("help-open").addEventListener("click", openHelp);
+$("help-close").addEventListener("click", closeHelp);
+$("help-overlay").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeHelp();
 });
 // Typing clears the previous error (and the invalid styling) at once.
 $("add-name").addEventListener("input", clearAddError);

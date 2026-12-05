@@ -670,6 +670,53 @@ select:hover { color: var(--text); border-color: var(--btn-hover-border); }
   color: var(--red);
 }
 
+/* ---------- keyboard shortcuts dialog ---------- */
+
+/* Rows of key + description, keys left in a steady column. The panel and
+   its action row reuse the confirm dialog's styles. */
+.help-list {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+}
+
+.help-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+/* Hairline between rows, none below the last one. */
+.help-list li + li { border-top: 1px solid var(--border-soft); }
+
+.help-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.help-desc { text-align: right; }
+
+.help-list kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text);
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 3px 6px;
+  white-space: nowrap;
+}
+
 /* ---------- overlays ---------- */
 
 .overlay {

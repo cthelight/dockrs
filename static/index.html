@@ -48,6 +48,9 @@
       <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       Refresh
     </button>
+    <button id="help-open" class="btn icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M6 13h.01M18 13h.01M9.5 13h5"/></svg>
+    </button>
   </div>
 </header>
 
@@ -231,6 +234,27 @@
     <div class="confirm-actions">
       <button class="btn" id="add-cancel">Cancel</button>
       <button class="btn primary" id="add-create">Create</button>
+    </div>
+  </div>
+</div>
+
+<!-- Keyboard shortcuts: the app's keys, made discoverable. Opened from the
+     header button or the "?" key; static content, so only open/close logic
+     lives in app.js. -->
+<div id="help-overlay" class="overlay hidden">
+  <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="help-title" tabindex="-1">
+    <h2 id="help-title">Keyboard shortcuts</h2>
+    <ul class="help-list">
+      <li><span class="help-keys"><kbd>/</kbd></span><span class="help-desc">Filter stacks</span></li>
+      <li><span class="help-keys"><kbd>r</kbd></span><span class="help-desc">Refresh now</span></li>
+      <li><span class="help-keys"><kbd>n</kbd></span><span class="help-desc">New stack</span></li>
+      <li><span class="help-keys"><kbd>?</kbd></span><span class="help-desc">Show this help</span></li>
+      <li><span class="help-keys"><kbd>Esc</kbd></span><span class="help-desc">Close dialogs · back to overview</span></li>
+      <li><span class="help-keys"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>S</kbd></span><span class="help-desc">Save the open file (editor)</span></li>
+      <li><span class="help-keys"><kbd>Tab</kbd></span><span class="help-desc">Indent (editor)</span></li>
+    </ul>
+    <div class="confirm-actions">
+      <button class="btn" id="help-close">Close</button>
     </div>
   </div>
 </div>
