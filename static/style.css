@@ -1176,11 +1176,71 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .logs-jump:hover { background: var(--accent-bright); }
 
+/* Action-failure strip: recent failed stack actions, above the log body.
+   A distinct region rather than log lines — an action's output is the
+   compose CLI's own stdout/stderr, which never appears in container logs,
+   so mixing it in would read like container output. Red-tinted so it
+   stands apart at a glance; capped in height so it can't crowd out the
+   log. Entries are <details>, newest first, newest expanded. */
+.log-failures {
+  flex-shrink: 0;
+  max-height: 40%;
+  overflow: auto;
+  background: color-mix(in srgb, var(--red) 4%, var(--bg-soft));
+  border-bottom: 1px solid color-mix(in srgb, var(--red) 30%, var(--border));
+}
+
+.log-failures details + details {
+  border-top: 1px solid color-mix(in srgb, var(--red) 12%, var(--border-soft));
+}
+
+.log-failures summary {
+  padding: 7px 16px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.log-failures summary:hover { background: color-mix(in srgb, var(--red) 7%, transparent); }
+
+.log-failure-badge {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.log-failure-when {
+  margin-left: 8px;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.log-failures pre {
+  margin: 0;
+  padding: 2px 16px 10px;
+  max-height: 160px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* While the usage charts are showing, log-only controls step aside. */
 .logs-pane.usage-mode .logs-actions,
 .logs-pane.usage-mode .live,
 .logs-pane.usage-mode .logs-status,
-.logs-pane.usage-mode .logs-count { display: none; }
+.logs-pane.usage-mode .logs-count,
+.logs-pane.usage-mode .log-failures { display: none; }
 
 /* ---------- detail page: usage charts ---------- */
 

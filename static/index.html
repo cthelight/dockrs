@@ -141,6 +141,12 @@
                 <button class="btn" id="logs-copy" title="Copy the visible log to the clipboard">Copy</button>
               </div>
             </div>
+            <!-- Recent stack-action failures (replayed when the stream opens,
+                 pushed live while it runs). Kept out of #logs-view: the log
+                 body is one Text node that can't carry styled entries, and
+                 "Clear" wipes the view buffer, not these — they belong to
+                 the stream lifecycle, so a reconnect's replay refills them. -->
+            <div class="log-failures hidden" id="log-failures" aria-label="Recent action failures"></div>
             <div class="logs-scroll" id="logs-view" role="tabpanel" aria-labelledby="tab-logs">
               <pre id="logs-body" class="logs-body"></pre>
               <button id="logs-jump" class="logs-jump hidden" title="Scroll to the newest line">

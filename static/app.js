@@ -66,6 +66,13 @@ let logRetryDelay = 1000;
 // dying while containers are up can't respawn on every poll tick.
 let logEndedAt = 0;
 const LOG_END_RESUME_MS = 3000;
+// Recent failed stack actions, shown in the #log-failures strip above the
+// log body: replayed when the stream opens, pushed live while it runs.
+// Newest first, deduped by job id — a reconnect's replay must not
+// duplicate entries already on screen.
+let actionFailures = [];
+const seenFailures = new Set();
+const MAX_FAILURES_SHOWN = 5;
 
 const $ = (id) => document.getElementById(id);
 
@@ -148,6 +155,11 @@ function enterDetail(name) {
   clearLogsDom();
   updateLogsCount();
   updateJumpBtn();
+  // Fresh failure strip for the new stack — the stream's replay refills
+  // it. (startLogStream deliberately does NOT clear the strip: a
+  // reconnect replays the same jobs, and they dedupe by id — clearing
+  // there would flicker the strip empty on every reconnect.)
+  resetActionFailures();
   resetEditor();
   // Fresh detail page: back to the logs tab, no usage samples from another
   // stack (colors are assigned per stack, so they reset too).
@@ -933,6 +945,61 @@ function closeHelp() {
 
 const MAX_LOG_LINES = 5000; // client-side cap; oldest lines are dropped
 
+/* ---------- action-failure strip ----------
+ * Failed stack actions surface above the log body: what broke, and what
+ * compose said about it. The server sends each failure as an `event:
+ * action` frame — replayed when the stream opens, pushed live while it
+ * runs — and both arrive here through the same handler. */
+
+function resetActionFailures() {
+  actionFailures = [];
+  seenFailures.clear();
+  renderActionFailures();
+}
+
+/* One failure frame (a job's JSON). Deduped by id: the replay at the top
+   of a (re)connected stream repeats entries already on screen. */
+function addLogFailure(f) {
+  if (!f || typeof f.id !== "number" || seenFailures.has(f.id)) return;
+  seenFailures.add(f.id);
+  actionFailures.unshift(f);
+  if (actionFailures.length > MAX_FAILURES_SHOWN) {
+    actionFailures.length = MAX_FAILURES_SHOWN;
+  }
+  renderActionFailures();
+}
+
+/* Rebuilt from scratch on change — entries are few (capped), and a full
+   re-render keeps the newest-first order and the single expanded entry
+   trivial. Built with textContent: the output is arbitrary compose
+   output and must never be parsed as markup. */
+function renderActionFailures() {
+  const strip = $("log-failures");
+  strip.textContent = "";
+  strip.classList.toggle("hidden", actionFailures.length === 0);
+  actionFailures.forEach((f, i) => {
+    // Newest first; only the newest starts expanded — the rest are one
+    // click away, and the strip never dominates the log body.
+    const det = document.createElement("details");
+    if (i === 0) det.open = true;
+    const sum = document.createElement("summary");
+    const badge = document.createElement("span");
+    badge.className = "log-failure-badge";
+    badge.textContent = "failed";
+    const title = document.createElement("span");
+    // The badge carries the "failed" meaning; the title names the action.
+    title.textContent = ACTION_LABELS[f.action] || f.action || "Action";
+    const when = document.createElement("span");
+    when.className = "log-failure-when";
+    when.textContent = ago(new Date(f.finished_ms || f.created_ms || Date.now()));
+    sum.append(badge, title, when);
+    const pre = document.createElement("pre");
+    pre.textContent = f.output || "no output captured";
+    det.append(sum, pre);
+    strip.appendChild(det);
+  });
+}
+
 function startLogStream() {
   stopLogStream();
   if (!logsStack) return;
@@ -967,6 +1034,19 @@ function startLogStream() {
   // events — `onmessage` never fires for those. Prefixed so they read as
   // compose output, not container output.
   es.addEventListener("stderr", (e) => appendLog("[stderr] " + e.data));
+  // Failed stack actions (replayed on open, pushed live while open): a
+  // named event with the job's JSON — the strip renders it, the log body
+  // never sees it.
+  es.addEventListener("action", (e) => {
+    if (logsEs !== es) return; // superseded stream; ignore its late events
+    let f;
+    try {
+      f = JSON.parse(e.data);
+    } catch {
+      return; // a malformed frame isn't worth surfacing
+    }
+    addLogFailure(f);
+  });
   es.addEventListener("done", () => {
     if (logsEs !== es) return; // superseded stream; ignore its late events
     // The server-side `logs -f` exited (e.g. stopped project). Close
