@@ -51,7 +51,8 @@ fn content_etag(content: &[u8]) -> String {
 /// with no body. Debug builds read assets from disk per request (so
 /// on-disk edits show up without a recompile) and re-hash instead.
 #[cfg(not(debug_assertions))]
-static ASSET_ETAGS: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+static ASSET_ETAGS: std::sync::OnceLock<Mutex<HashMap<&'static str, String>>> =
+    std::sync::OnceLock::new();
 
 /// The ETag for one asset: cached in release builds (the embedded bytes can
 /// never change), hashed per request in debug builds (the bytes on disk
