@@ -22,8 +22,11 @@
 //!   fetchers.
 //! - **Retention.** When the last client leaves, the fetchers keep running
 //!   for `RETENTION` so a quick reopen resumes instead of re-tailing from
-//!   scratch; past that the hub shuts down and clears its ring, and the
-//!   next connection starts a fresh generation.
+//!   scratch; past that the hub shuts down and drops the container lines
+//!   (the next attach re-tails them from the containers). Action output is
+//!   the exception: it is kept across the teardown and always seeds — a
+//!   bounded amount of it, regardless of the tail window — because it has
+//!   no source to re-tail from, so losing it would lose it for good.
 //!
 //! Wire format stays the SSE the webui already speaks: container stdout as
 //! `data:` lines, container stderr as `event: stderr`, action output as
@@ -53,6 +56,14 @@ use crate::stacks;
 /// Past this the ring wraps (in bulk), and the webui's own 5000-line buffer
 /// takes over anyway.
 const RING_LINES: usize = 8000;
+
+/// How much action output a fresh client seeds, on top of the tail window.
+/// Action output has no source to re-tail from (the compose run is over and
+/// its output is stored nowhere but the ring), so the seed always carries
+/// the most recent of it — a window that slid past it would drop it from
+/// the pane for good. Bounded because a long-lived hub accumulates plenty
+/// of it (builds); the webui's own buffer takes over from there.
+const ACTION_SEED_LINES: usize = 1000;
 
 /// How long a hub survives without clients before its fetchers are torn
 /// down and the ring cleared. Generous enough that a page reload or a view
@@ -305,7 +316,7 @@ impl LogHub {
         let mut last_sent: Option<u64> = None;
         {
             // Seeding and the supervisor check happen under the ring lock:
-            // `shutdown` clears the ring under the same lock, so a client
+            // `shutdown` rewrites the ring under the same lock, so a client
             // can never seed an already-reaped hub and then stream from a
             // dead supervisor.
             let ring = inner.ring.lock().unwrap_or_else(|e| e.into_inner());
@@ -313,8 +324,24 @@ impl LogHub {
             if let Some(last) = ring.back() {
                 last_sent = Some(last.seq);
             }
-            for line in ring.iter().skip(ring.len().saturating_sub(tail)) {
-                if service_matches(line, service) {
+            // The seed is the last `tail` lines plus the most recent action
+            // output, wherever it sits in the ring: action output has no
+            // source to re-tail from, so the window sliding past it (or a
+            // reap dropping the container lines around it) must not lose it
+            // from the pane — see `shutdown` and `ACTION_SEED_LINES`.
+            let window = ring.len().saturating_sub(tail);
+            let actions = ring.iter().filter(|l| l.action).count();
+            let skip_actions = actions.saturating_sub(ACTION_SEED_LINES);
+            let mut seen_actions = 0usize;
+            for (i, line) in ring.iter().enumerate() {
+                let keep = if line.action {
+                    let keep = seen_actions >= skip_actions;
+                    seen_actions += 1;
+                    keep
+                } else {
+                    i >= window
+                };
+                if keep && service_matches(line, service) {
                     pending.push_back(line.sse_frame());
                 }
             }
@@ -429,15 +456,18 @@ impl LogHub {
                 .unwrap_or(true)
     }
 
-    /// Tear the generation down: cancel every fetcher and clear the ring
-    /// (and the sequence counter) so the next client starts a fresh
-    /// generation. Returns false — and changes nothing — if a client
-    /// attached since the reap check (its counter bump happens before its
-    /// seed, so a nonzero count here means the hub is in use).
+    /// Tear the generation down: cancel every fetcher and drop the
+    /// container lines — the next attach re-tails them from the containers.
+    /// Action output is kept: it has no source to re-tail from, so clearing
+    /// it here would lose it from every future view for good (the seed
+    /// carries it back, bounded — see `ACTION_SEED_LINES`). Returns false —
+    /// and changes nothing — if a client attached since the reap check (its
+    /// counter bump happens before its seed, so a nonzero count here means
+    /// the hub is in use).
     ///
     /// Runs under the ring lock, which is what makes reaping and connecting
     /// atomic with respect to each other (see `serve`): the supervisor is
-    /// marked dead *before* the ring is cleared, so a connect that grabs
+    /// marked dead *before* the ring is rewritten, so a connect that grabs
     /// the lock right after sees the supervisor gone and respawns it.
     fn shutdown(&self) -> bool {
         let inner = &self.inner;
@@ -452,8 +482,10 @@ impl LogHub {
         }
         fetchers.clear();
         drop(fetchers);
-        ring.clear();
-        inner.seq.store(0, Ordering::Relaxed);
+        // The seq counter is deliberately *not* reset: the kept action lines
+        // hold their old seqs, and `accept`/`ring_since` compare seqs — a
+        // reset would make the new lines look older than the kept ones.
+        ring.retain(|l| l.action);
         true
     }
 
@@ -759,5 +791,106 @@ fn service_matches(line: &HubLine, service: Option<&str>) -> bool {
         None => true,
         Some(_) if line.action => true,
         Some(svc) => line.service.as_deref() == Some(svc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Collect the seed frames a fresh stream yields: everything the ring
+    /// hands over before going quiet. The live feed pends once the seed is
+    /// drained (the keepalive is `PING_EVERY` away), so the timeout ends
+    /// the drain deterministically.
+    async fn seed_frames(hub: &LogHub, tail: usize) -> Vec<String> {
+        let mut stream = hub.serve(tail, None);
+        let mut frames = Vec::new();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(150), stream.next()).await
+        {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// The `data:` payload of one SSE frame (named events carry the frame
+    /// kind on a preceding `event:` line).
+    fn payload(frame: &str) -> &str {
+        frame
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap_or("")
+    }
+
+    /// Action output older than the tail window still seeds: it has no
+    /// source to re-tail from, so the window sliding past it must not drop
+    /// it from the pane. Container lines outside the window do drop — the
+    /// containers still hold their history.
+    #[tokio::test]
+    async fn seed_keeps_action_output_beyond_the_tail_window() {
+        let hub = LogHub::new("seedtest", None);
+        hub.push_action("old compose output");
+        for i in 0..100 {
+            hub.push_container(Some("web"), false, &format!("container line {i}"));
+        }
+        let frames = seed_frames(&hub, 10).await;
+        let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
+        assert!(
+            payloads.contains(&"old compose output"),
+            "the action line must seed even past the window: {frames:?}"
+        );
+        // The window holds the last 10 container lines (90..=99); older
+        // ones are dropped.
+        assert!(payloads.contains(&"container line 90"));
+        assert!(payloads.contains(&"container line 99"));
+        assert!(!payloads.contains(&"container line 0"));
+        assert!(!payloads.contains(&"container line 89"));
+        // The action line keeps its event name (the pane styles it apart).
+        let action_frame = frames
+            .iter()
+            .find(|f| f.contains("old compose output"))
+            .unwrap();
+        assert!(
+            action_frame.starts_with("event: action\n"),
+            "action output must keep its wire event: {action_frame:?}"
+        );
+    }
+
+    /// A reap drops the container lines but keeps the action output, so the
+    /// next generation's first client still sees it — and the seq counter
+    /// stays monotonic across the teardown.
+    #[tokio::test]
+    async fn shutdown_keeps_action_output_for_the_next_generation() {
+        let hub = LogHub::new("reaptest", None);
+        hub.push_action("compose output survives a reap");
+        hub.push_container(Some("web"), false, "container line does not");
+        assert!(hub.shutdown(), "no clients attached: the reap may proceed");
+        let frames = seed_frames(&hub, 300).await;
+        let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
+        assert!(
+            payloads.contains(&"compose output survives a reap"),
+            "action output must survive the reap: {frames:?}"
+        );
+        assert!(
+            !payloads.contains(&"container line does not"),
+            "container lines are re-tailable and drop on reap: {frames:?}"
+        );
+        // New lines keep flowing after the teardown, ordered after the kept
+        // ones (the seq counter was not reset).
+        hub.push_action("new action after the reap");
+        let frames = seed_frames(&hub, 300).await;
+        let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
+        let kept = payloads
+            .iter()
+            .position(|p| *p == "compose output survives a reap")
+            .unwrap();
+        let fresh = payloads
+            .iter()
+            .position(|p| *p == "new action after the reap")
+            .unwrap();
+        assert!(
+            kept < fresh,
+            "the kept line must stay ordered ahead: {payloads:?}"
+        );
     }
 }

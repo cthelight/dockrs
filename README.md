@@ -223,7 +223,11 @@ happened. The stream never ends on its own — it carries action output
 even with no containers up, with a `: ping` comment keeping idle
 stretches honest — and clients are seeded from a bounded replay ring,
 so a reconnect (or a late joiner) resumes instead of re-tailing from
-scratch. `?service=` narrows the stream to one service; action output
+scratch. Action output is seeded even when it has aged out of the tail
+window (and survives the idle teardown that drops container logs): it
+has no source to re-tail from, so the hub keeps the most recent of it
+rather than let a long-running stream scroll an action's output out of
+reach. `?service=` narrows the stream to one service; action output
 always passes, being the stack's own output.
 
 ## File editor
