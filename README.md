@@ -105,6 +105,14 @@ entirely; the first request resumes full-rate sampling within a tick.
   entry that deep-links to the detail page with the log filter preset
   to that service. **Down** asks for confirmation before removing
   containers; the **+** button (or `n`) creates a new stack from the UI
+- **Stack states** — the pill and the sidebar's status dot read
+  `running` (green), `partial` (amber, "n/m up" — some containers
+  healthy), `starting` (amber and pulsing — up, but health checks
+  haven't settled yet), `stopped` (red), or `unknown` (gray); service
+  rows carry the per-container state underneath (`running`, `starting`,
+  `unhealthy`, `exited`, …). Actions gate on what's actually up: Start
+  stays disabled while every container is up — starting included — and
+  Stop / Terminal work whenever anything is up
 - **Detail page** — click a card (or its **Logs** / **Files** button) to
   open it: a sidebar lists all stacks (status dot + name), while the right
   side holds the action buttons (ending in a **Terminal** button), a
@@ -115,9 +123,9 @@ entirely; the first request resumes full-rate sampling within a tick.
   stacks" link) goes back to the overview
 - **Interactive terminal** — two ways in: the **Terminal** button in the
   detail page's action bar (asks which service to attach to when the
-  stack has several running containers — one card per service, labelled
+  stack has several containers up — one card per service, labelled
   with the image it resolves to — and goes straight in when there is
-  only one), or the small terminal button on a running service's chip.
+  only one), or the small terminal button on an up service's chip.
   Either way the dialog first probes the container and suggests the
   shells that actually exist in it (a manual path is always accepted),
   then runs [xterm.js](https://xtermjs.org/) themed to match the page;
@@ -139,15 +147,15 @@ entirely; the first request resumes full-rate sampling within a tick.
 - The log viewer supports **line filtering**, a wrap toggle, a
   jump-to-latest button with a count of new lines while you're scrolled up,
   and copy-to-clipboard
-- Running actions show **live progress**: a strip above the log body lists
-  each in-flight action with a spinner, elapsed time, and its latest
-  compose output lines (expandable for recent history), so a big pull or
-  build is visible instead of a silent spinner
+- Running actions show **live progress inline**: the compose output of
+  every job streams into the stack's log pane, interleaved with the
+  container logs in arrival order as accent-tinted blocks — a big pull
+  or build is visible where it happens instead of a silent spinner, and
+  a failure's compose error renders inline too
 - Stacks with `build:` sections are **buildable**: their service rows
-  carry a small hammer marker, the detail page offers a **Build** action
-  (`docker compose build`), and the finished job's output — the build log
-  — rides along in the result toast with a **copy** button, on success as
-  well as failure
+  carry a small hammer marker, and the detail page offers a **Build**
+  action (`docker compose build`) — the build log streams into the log
+  pane like any other action output
 - The editor has **line numbers**, current-line highlighting, Tab-indent,
   and Ctrl/Cmd+S save
 - Loading, empty, and error states are all covered (skeleton cards, an
@@ -168,12 +176,11 @@ entirely; the first request resumes full-rate sampling within a tick.
 Actions run as background jobs: `POST` returns `202 Accepted` with a job
 object, and the UI polls `GET /api/jobs/{id}` until it finishes (compose
 commands can take minutes). Job status is one of `queued`, `running`, `ok`,
-`failed`; the finished job carries the command output, which the UI
-attaches to the result toast — with a copy button — so a build log is easy
-to read and copy while debugging, on success as well as failure. While a
-job runs, `GET /api/stacks/{name}/jobs` lists the in-flight jobs with their
-recent output lines (a capped ring) — the detail page polls it to show a
-long action's progress live.
+`failed`, and the finished job carries the command output — but the output
+doesn't ride in the toast: it streams into the stack's log pane while the
+action runs (see below), so a big pull or build is visible, and copyable
+with the pane's Copy button, exactly where it happened. The toast only
+reports the outcome.
 
 Every service also has its own **start / stop / restart** controls on the
 detail page (small icons on its chip):
@@ -186,17 +193,19 @@ detail page (small icons on its chip):
 
 `--no-deps` keeps the scope tight: dependencies and the rest of the stack
 are never touched — a stopped dependency stays stopped. Like the
-stack-level actions, these run as jobs and their failures land in the same
-progress / failure strips.
+stack-level actions, these run as jobs and their output — success or
+failure — streams into the same log pane.
 
-Every **running** service also has an interactive terminal, reachable
-through the stack's action bar (**Terminal** — when the stack has a
-choice it asks which service to attach to, one card per running service
-labelled with the image it resolves to, and goes straight in when there
-is exactly one running container) or through the small prompt icon on a
-running service's chip. It never touches compose: the server execs into
-the service's running container over the Docker Engine API and bridges
-the shell's TTY to the browser over a WebSocket. Opening the dialog asks
+Every service with a container up also has an interactive terminal,
+reachable through the stack's action bar (**Terminal** — when the stack
+has a choice it asks which service to attach to, one card per up
+service labelled with the image it resolves to, and goes straight in
+when there is exactly one up container) or through the small prompt
+icon on an up service's chip. Up counts the still-starting and
+unhealthy containers too — the server execs into anything Docker
+reports as running. It never touches compose: it execs into the
+service's container over the Docker Engine API and bridges the shell's
+TTY to the browser over a WebSocket. Opening the dialog asks
 which shell to run — the server probes the container (`command -v` over a
 candidate list) and offers the shells that **actually exist in it** as
 suggestions, while the field always accepts a manual path. When the shell
@@ -204,12 +213,18 @@ exits the dialog closes straight away and a toast reports the exit code —
 a terminal that lingers after its shell is gone only invites typing into
 a dead connection.
 
-Logs stream **live** to the browser (SSE) from `docker compose logs -f`, with
-per-service filtering and an initial tail. Compose's own diagnostics (the
-warnings and fatal errors it writes to stderr) stream through as `stderr`
-events and show up inline, so a failure is never silent. The stream ends
-with a `done` event when the underlying process exits (e.g. a stopped
-stack).
+Logs stream **live** to the browser (SSE) from a shared per-stack log
+hub: one fetcher per running container tails it natively through the
+Docker Engine API (no `docker compose logs` fork), and the hub merges
+container stdout, container stderr (`stderr` events), and stack-action
+output (`action` events — the compose progress of running jobs) into a
+single ordered stream, so compose output reads inline exactly where it
+happened. The stream never ends on its own — it carries action output
+even with no containers up, with a `: ping` comment keeping idle
+stretches honest — and clients are seeded from a bounded replay ring,
+so a reconnect (or a late joiner) resumes instead of re-tailing from
+scratch. `?service=` narrows the stream to one service; action output
+always passes, being the stack's own output.
 
 ## File editor
 
@@ -285,12 +300,9 @@ GET  /api/stacks/{name}/services/{service}/attach?shell=<path>
                                                the server; the Origin
                                                header, when present, must
                                                match the Host)
-GET  /api/jobs/{id}                                        (job status/output)
-GET  /api/stacks/{name}/jobs                         (in-flight jobs — each
-                                                     with its recent output
-                                                     lines, oldest first;
-                                                     the UI polls it for
-                                                     live action progress)
+GET  /api/jobs/{id}                                        (job status; the
+                                                     finished job carries
+                                                     its output)
 GET  /api/stacks/{name}/logs?tail=300&service=foo    (SSE, live)
 GET  /api/stacks/{name}/stats                       (cached usage: latest rows
                                                      + 2-min sample history;
@@ -328,8 +340,8 @@ upgrades check the `Origin` header against the `Host` when one is present
 
 - [x] First-class `build:` support — an explicit **Build** action for
       buildable stacks (`docker compose build`), a hammer marker on
-      buildable services, live build progress, and copyable build output
-      in the result toast on success and failure
+      buildable services, and build output streaming inline in the log
+      pane
 - [x] Deployment as a `FROM scratch` Docker image bundling the static
       `docker compose` binary (shipped — see `Dockerfile` and `DOCKERHUB.md`)
 - [x] Per-service actions (start/stop/restart a single service)
