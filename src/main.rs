@@ -1,5 +1,6 @@
 mod ansi;
 mod api;
+mod disk;
 mod engine;
 mod files;
 mod logs;

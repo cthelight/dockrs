@@ -3,7 +3,8 @@
 A small Rust web app for managing a set of docker compose stacks from a
 browser: **start, stop, restart, update, build, down, live logs, an
 interactive terminal, live CPU/memory charts, and a built-in file
-editor** for the stack directories.
+editor** for the stack directories — plus a Docker-wide **cleanup page**
+that shows disk usage and prunes it in one click.
 No auth, no build step — the UI is plain HTML/CSS/JS embedded in the binary.
 
 The server drives `docker compose` (falls back to a standalone
@@ -139,12 +140,30 @@ entirely; the first request resumes full-rate sampling within a tick.
   poll spawning compose. With the daemon unreachable the app degrades
   gracefully — an explicit banner says status is unavailable and the grid
   explains why, instead of pretending there are no stacks
+- **Cleanup page** — the header's **Cleanup** button (or `d`) opens a
+  Docker-wide disk-usage view: one card per category — images,
+  containers, volumes, build cache, networks — with the size in use,
+  what a prune would reclaim, and the active/total counts, over
+  per-object tables whose badges mark exactly what each prune would
+  remove (a row's project chip links back to that stack). Each card
+  carries its category's prune buttons with the CLI's own semantics —
+  stopped containers (`docker container prune`), dangling images
+  (`docker image prune`), every unused image (`docker image prune -a`),
+  unreferenced volumes with their data (`docker volume prune -a`),
+  unused networks (`docker network prune`), and unused build cache
+  (`docker builder prune -a`) — each behind a confirmation. The figures
+  are one `/system/df` pass (the daemon's own arithmetic), fetched on
+  entry and by hand (`r`) and never polled, since the endpoint is
+  expensive; daemons too old for usage summaries (Engine API < 1.52)
+  fall back to the list endpoints and say so on the page — one caveat:
+  Engine 29.0–29.3.x over-reports the images "reclaimable" figure
+  (moby#51775, fixed in 29.4.1), though the prune itself is safe
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
   cards and the detail sidebar by name; `r` refreshes, `n` opens the
-  new-stack dialog, `Esc` closes dialogs / clears the filter / leaves the
-  detail page
+  new-stack dialog, `d` opens the cleanup page, `Esc` closes dialogs /
+  clears the filter / leaves the detail page
 - The log viewer supports **line filtering**, a wrap toggle, a
   jump-to-latest button with a count of new lines while you're scrolled up,
   and copy-to-clipboard
@@ -322,6 +341,21 @@ GET  /api/stacks/{name}/stats                       (cached usage: latest rows
                                                      + 2-min sample history;
                                                      ?since=<ms> for just the
                                                      samples after that point)
+GET  /api/disk                                       (the cleanup page's
+                                                      snapshot: per-category
+                                                      usage summaries +
+                                                      per-object rows; one
+                                                      /system/df pass — an
+                                                      expensive call, so the
+                                                      UI fetches it on entry
+                                                      and by hand, never polls)
+POST /api/disk/prune                                 (body {target}: containers,
+                                                      images, all-images,
+                                                      volumes, networks,
+                                                      build-cache; runs the
+                                                      prune synchronously and
+                                                      reports what it removed
+                                                      and reclaimed)
 GET  /api/stacks/{name}/files                        (list — files & directories,
                                                        flags binary)
 POST /api/stacks/{name}/files                        (create; body {name}; 201 —

@@ -118,6 +118,9 @@ async function api(path, opts) {
 const route = { view: "overview", stack: null, svc: null };
 
 function parseHash() {
+  // The disk page is a plain hash route; anything else under "#/stack/" is
+  // a stack (a stack named "disk" lives at "#/stack/disk", never here).
+  if (location.hash === "#/disk") return { view: "disk", stack: null, svc: null };
   const m = location.hash.match(/^#\/stack\/([^?]+)(?:\?(.*))?$/);
   if (!m) return { view: "overview", stack: null, svc: null };
   // URLSearchParams does the percent-decoding; links always encode the
@@ -156,13 +159,25 @@ function applyRoute() {
   document.body.classList.toggle("detail-mode", route.view === "detail");
   $("overview-view").classList.toggle("hidden", route.view !== "overview");
   $("detail-view").classList.toggle("hidden", route.view !== "detail");
+  $("disk-view").classList.toggle("hidden", route.view !== "disk");
+  $("disk-link").classList.toggle("on", route.view === "disk");
+  // Leaving the detail page — for the overview or the cleanup page — stops
+  // its log stream and usage polling and resets its panes (leaveDetail).
+  // Staying on the same stack's detail never lands here; enterDetail owns
+  // the reset when the stack changes underneath us.
+  if (prevView === "detail" && route.view !== "detail") leaveDetail();
   if (route.view === "detail") {
     document.title = `${route.stack} — dockrs`;
     if (prevView !== "detail" || prevStack !== route.stack) enterDetail(route.stack, route.svc);
     else if (route.svc !== prevSvc) retargetLogService(route.svc);
+  } else if (route.view === "disk") {
+    document.title = "cleanup — dockrs";
+    // Load on entry: the snapshot is one expensive daemon call, so it is
+    // fetched when the page is opened (and by hand after that) — never
+    // polled (see loadDisk).
+    if (prevView !== "disk") loadDisk();
   } else {
     document.title = "dockrs — compose stack manager";
-    if (prevView === "detail") leaveDetail();
   }
   render();
 }
@@ -316,8 +331,11 @@ function ago(date) {
   return `${Math.floor(s / 60)}m ago`;
 }function render() {
   if (route.view === "detail") renderDetail();
+  else if (route.view === "disk") renderDisk();
   else renderOverview();
-  $("search-wrap").classList.toggle("hidden", stacks.length === 0);
+  // The filter input belongs to the overview grid; on the disk page it has
+  // nothing to filter.
+  $("search-wrap").classList.toggle("hidden", stacks.length === 0 || route.view === "disk");
   updateBanner();
   updateChip();
   updateMeta();
@@ -3209,6 +3227,9 @@ document.addEventListener("keydown", (e) => {
       confirmLeaveDetail().then((ok) => {
         if (ok) location.hash = "#/";
       });
+    } else if (route.view === "disk" && !isTyping()) {
+      // The disk page has nothing to guard: straight back.
+      location.hash = "#/";
     }
     return;
   }
@@ -3224,7 +3245,17 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     openHelp();
   } else if (e.key.toLowerCase() === "r") {
-    refresh();
+    refreshCurrent();
+  } else if (e.key.toLowerCase() === "d") {
+    // The cleanup page — a no-op when already there. It is an exit from the
+    // detail page, so unsaved editor changes get the discard prompt first
+    // (confirmLeaveDetail resolves straight away when there is nothing to
+    // guard, so this is instant on the other two views).
+    if (location.hash !== "#/disk") {
+      confirmLeaveDetail().then((ok) => {
+        if (ok) location.hash = "#/disk";
+      });
+    }
   } else if (e.key.toLowerCase() === "n") {
     e.preventDefault();
     openAddDialog();
@@ -3310,9 +3341,441 @@ function setPaneSplit(frac, persist) {
   });
 })();
 
+/* ---------- cleanup page (#/disk) ----------
+
+   Docker-wide disk usage and cleanup. The data is one /system/df pass
+   (the daemon's own arithmetic) plus the networks the df never reports,
+   fetched when the page is opened and by hand afterwards — the endpoint
+   is expensive for the daemon, so this page never polls. A prune is one
+   synchronous daemon call behind a confirm, followed by a re-fetch so
+   the numbers tell the new truth. */
+
+let diskData = null;        // last snapshot from /api/disk (null until the first lands)
+let diskFailed = null;      // error text from the last load attempt; null = all well
+let diskLoading = false;
+let diskLoadedOnce = false; // first load finished → the skeletons may go
+let diskVersion = 0;        // bumped on every state change …
+let diskPainted = -1;       // … and renderDisk repaints only when it moves (polls
+                            // call render() too, and must not wipe selections)
+
+async function loadDisk() {
+  if (diskLoading) return; // an in-flight load already covers this one
+  diskLoading = true;
+  diskFailed = null;
+  diskVersion++;
+  render();
+  try {
+    const r = await api("/api/disk");
+    if (r.status === 200 && r.data && r.data.source) {
+      diskData = r.data;
+    } else if (r.status === 503) {
+      diskFailed = "The Docker daemon is not answering — disk usage is unavailable.";
+    } else {
+      diskFailed = (r.data && r.data.error) || `The server answered ${r.status}.`;
+    }
+  } catch (e) {
+    diskFailed = "Can't reach the dockrs server.";
+  } finally {
+    diskLoading = false;
+    diskLoadedOnce = true;
+    diskVersion++;
+    render();
+  }
+}
+
+/* What the header's Refresh button and the "r" key do depends on where the
+   user is: the disk page refreshes its own (expensive) snapshot, everything
+   else the cheap stack poll. The background poller keeps calling refresh()
+   regardless — the overview's cards and the disk page's stack chips both
+   stay warm either way. */
+function refreshCurrent() {
+  if (route.view === "disk") loadDisk();
+  else refresh();
+}
+
+/* The "updated X ago" line beside the page's Refresh button. The 1s ticker
+   keeps calling this while the disk page is open, so the relative time
+   keeps moving without repainting the (potentially large) tables. */
+function updateDiskMeta() {
+  $("disk-meta").textContent = diskLoading
+    ? "fetching…"
+    : diskData
+      ? `updated ${ago(new Date(diskData.fetched_ms))}${diskFailed ? " (stale)" : ""}`
+      : "";
+}
+
+/* The six cleanup steps, one per prune verb of the CLI. Each entry: the
+   button label (short — the button sits in its category's summary card,
+   which supplies the noun), the confirm dialog, and the wording the result
+   toast uses. Volumes and the all-images sweep are the destructive ones —
+   they get the danger styling and the stronger warning. */
+const PRUNE_INFO = {
+  containers: {
+    button: "Prune stopped",
+    cls: "",
+    label: "stopped containers",
+    tip: "docker container prune — remove every container that is not running",
+    title: "Prune stopped containers?",
+    body: "Removes every container that is not running — exited, created, or dead. Anything stored only in a container's writable layer is deleted; data in volumes and bind mounts is untouched.",
+    okLabel: "Prune containers",
+  },
+  images: {
+    button: "Prune dangling",
+    cls: "",
+    label: "dangling images",
+    tip: "docker image prune — remove images without any tag",
+    title: "Prune dangling images?",
+    body: "Removes images without any tag (the <none> ones). Images a container references are kept.",
+    okLabel: "Prune images",
+  },
+  "all-images": {
+    button: "Prune all unused",
+    cls: "danger",
+    label: "unused images",
+    tip: "docker image prune -a — remove every image no container uses",
+    title: "Prune ALL unused images?",
+    body: "Removes every image no container references — tagged ones included. Docker will have to pull them again when a container needs them, and this cannot be undone.",
+    okLabel: "Prune all unused images",
+  },
+  volumes: {
+    button: "Prune unused",
+    cls: "danger",
+    label: "unused volumes",
+    tip: "docker volume prune -a — remove every volume no container references, named ones included, WITH their data",
+    title: "Prune unused volumes?",
+    body: "Removes every volume no container references — named volumes included — WITH ALL DATA INSIDE IT. Database contents, uploads, anything stored only in a volume, is gone for good. This cannot be undone.",
+    okLabel: "Prune volumes",
+  },
+  networks: {
+    button: "Prune unused",
+    cls: "",
+    label: "unused networks",
+    tip: "docker network prune — remove every network no running container is attached to",
+    title: "Prune unused networks?",
+    body: "Removes every network no running container is connected to — the built-in bridge, host, and none networks are never touched. Stopped containers no longer hold a network, so a stopped stack's networks go too; Compose recreates them on the next up.",
+    okLabel: "Prune networks",
+  },
+  "build-cache": {
+    button: "Prune unused",
+    cls: "",
+    label: "build cache",
+    tip: "docker builder prune -a — remove every build-cache record no build is using",
+    title: "Prune build cache?",
+    body: "Removes every build-cache record no build is using — shared layers and frontend caches included. Records a running build holds are kept, and no image or container is touched, but future builds start colder (nothing is reused).",
+    okLabel: "Prune build cache",
+  },
+};
+
+async function runPrune(target) {
+  const info = PRUNE_INFO[target];
+  if (!info) return;
+  const ok = await askConfirm({
+    title: info.title,
+    body: info.body,
+    okLabel: info.okLabel,
+  });
+  if (!ok) return;
+  const key = `prune|${target}`;
+  busy.add(key);
+  diskVersion++;
+  render(); // the button spins while the daemon works
+  let msg = null;
+  let kind = "ok";
+  let details = null;
+  try {
+    const r = await api("/api/disk/prune", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ target }),
+    });
+    if (r.status === 200 && r.data && r.data.ok) {
+      const deleted = Array.isArray(r.data.deleted) ? r.data.deleted : [];
+      // The count would mislead for images (one deletion reports both the
+      // untagged and the deleted id), so the toast leads with the space
+      // the daemon says it reclaimed.
+      const space = r.data.reclaimed != null ? ` — freed ${fmtBytes(r.data.reclaimed)}` : "";
+      msg = deleted.length
+        ? `Pruned ${info.label}${space}`
+        : `Nothing to prune — no ${info.label}${space}`;
+      await loadDisk(); // the numbers must tell the new truth
+    } else {
+      kind = "error";
+      details = (r.data && r.data.error) || `The server answered ${r.status}.`;
+      msg = "Prune failed";
+    }
+  } catch (e) {
+    kind = "error";
+    details = "Can't reach the dockrs server.";
+    msg = "Prune failed";
+  } finally {
+    busy.delete(key);
+    diskVersion++;
+  }
+  if (msg) toast(msg, kind, details);
+  render();
+}
+
+/* One summary card: the category's headline size, what a prune of it would
+   reclaim, the active/total counts — and, at the bottom, the prune button(s)
+   for exactly this category, so it is plain what each one removes. */
+function diskCard(title, u, countLine, targets) {
+  const reclaim =
+    u.reclaimable != null
+      ? `<div class="disk-card-reclaim">${fmtBytes(u.reclaimable)} reclaimable</div>`
+      : `<div class="disk-card-reclaim dim" title="This Docker daemon did not report a reclaimable size for this category, so no figure can be shown.">Docker didn't report a reclaimable size</div>`;
+  const active = u.active_count == null ? "?" : u.active_count;
+  const actions = pruneButtons(targets);
+  return `<div class="disk-card">
+      <div class="disk-card-title">${title}</div>
+      <div class="disk-card-size">${fmtBytes(u.total_size)}</div>
+      ${reclaim}
+      <div class="disk-card-count">${countLine(active)} of ${u.total_count}</div>
+      ${actions.length ? `<div class="disk-card-actions">${actions.join("")}</div>` : ""}
+    </div>`;
+}
+
+/* One cleanup button per target: spinning while its call is in flight,
+   disabled while a load is pending (the numbers it would act on are in
+   motion). The full CLI semantics live in the tooltip and the confirm. */
+function pruneButtons(targets) {
+  return (targets || []).map((t) => {
+    const info = PRUNE_INFO[t];
+    const spinning = busy.has(`prune|${t}`);
+    const disabled = spinning || diskLoading;
+    return `<button class="btn ${info.cls}" data-prune="${t}" ${disabled ? "disabled" : ""} title="${esc(info.tip)}">${
+      spinning ? '<span class="spin"></span>' : ""
+    }${info.button}</button>`;
+  });
+}
+
+/* The networks card: networks have no size to measure, so this one
+   counts — the headline is how many networks there are, the reclaim line
+   how many a prune would remove (green like the size cards' reclaimable,
+   zero stated as "0 prunable" the way they state "0 B reclaimable"), and
+   the count line how many containers are attached. */
+function diskNetCard(d) {
+  const u = d.networks;
+  const prunable = (d.networks_list || []).filter((n) => n.prunable).length;
+  const active = u.active_count == null ? "?" : u.active_count;
+  const actions = pruneButtons(["networks"]);
+  return `<div class="disk-card">
+      <div class="disk-card-title">Networks</div>
+      <div class="disk-card-size">${u.total_count}</div>
+      <div class="disk-card-reclaim" title="Networks docker network prune would remove: not the built-in bridge, host, or none, and none a running container is attached to.">${prunable} prunable</div>
+      <div class="disk-card-count">${active} in use</div>
+      ${actions.length ? `<div class="disk-card-actions">${actions.join("")}</div>` : ""}
+    </div>`;
+}
+
+function diskSkeleton() {
+  return Array.from(
+    { length: 5 },
+    () => `
+    <div class="disk-card skeleton" aria-hidden="true">
+      <div class="sk sk-head"></div>
+      <div class="sk sk-line"></div>
+      <div class="sk sk-line short"></div>
+    </div>`
+  ).join("");
+}
+
+/* A timestamp — unix seconds (images, containers) or an RFC 3339 string
+   (volumes, build cache) — as "3h ago", or a date beyond a week. */
+function fmtWhen(v) {
+  if (v == null) return "—";
+  const d = new Date(typeof v === "number" ? v * 1000 : v);
+  if (isNaN(d)) return "—";
+  const s = (Date.now() - d.getTime()) / 1000;
+  if (s < 0) return d.toISOString().slice(0, 10);
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  if (s < 7 * 86400) return `${Math.round(s / 86400)}d ago`;
+  return d.toISOString().slice(0, 10);
+}
+
+/* The compose project a row belongs to, as a chip. When the project matches
+   a discovered stack the chip links to its page; otherwise it stays put
+   (the label is still worth showing). */
+function diskProjChip(project) {
+  if (!project) return "";
+  const stack = stacks.find((s) => s.name === project);
+  const inner = esc(project);
+  return stack
+    ? `<a class="chip disk-proj" href="${stackHref(project)}" title="open stack ${inner}">${inner}</a>`
+    : `<span class="chip disk-proj" title="compose project — no stack directory by this name">${inner}</span>`;
+}
+
+function diskStateBadge(state) {
+  const cls =
+    state === "running"
+      ? "green"
+      : state === "exited" || state === "dead"
+        ? "red"
+        : state === "created" || state === "restarting" || state === "stopping" || state === "paused"
+          ? "amber"
+          : "dim";
+  return `<span class="disk-state ${cls}">${esc(state)}</span>`;
+}
+
+/* One table: headers plus rows of already-rendered cell HTML. An empty
+   list gets a quiet one-liner instead of an empty grid. */
+function diskTable(headers, rows) {
+  if (!rows.length) return '<div class="disk-empty">Nothing here.</div>';
+  return `<table>
+      <thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>
+      <tbody>${rows
+        .map((cells) => `<tr>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+        .join("")}</tbody>
+    </table>`;
+}
+
+function diskCountChip(id, n, hidden) {
+  const el = $(id);
+  el.classList.toggle("hidden", hidden);
+  el.textContent = String(n);
+}
+
+function renderDisk() {
+  if (diskPainted === diskVersion) return; // see diskVersion: polls must not repaint
+  diskPainted = diskVersion;
+  const d = diskData;
+
+  // The error box and the degraded-data caveat.
+  $("disk-error").classList.toggle("hidden", !diskFailed);
+  if (diskFailed) $("disk-error-text").textContent = diskFailed;
+  const note = $("disk-note");
+  const showNote = Boolean(d && d.note);
+  note.classList.toggle("hidden", !showNote);
+  if (showNote) note.textContent = d.note;
+
+  updateDiskMeta();
+
+  const sections = Array.from(document.querySelectorAll("#disk-view .disk-section"));
+  if (!d) {
+    // No data yet: skeletons until the first load lands, then nothing but
+    // the error box above (a failed first load has no story to tell).
+    $("disk-summary").innerHTML = diskLoadedOnce ? "" : diskSkeleton();
+    for (const s of sections) s.classList.add("hidden");
+    return;
+  }
+  for (const s of sections) s.classList.remove("hidden");
+  // The lists fallback (old daemon) never sees the build cache at all.
+  $("disk-cache-section").classList.toggle("hidden", d.source === "lists");
+
+  // Each card carries the prune button(s) for its own category, so the
+  // verb sits right under the numbers it would change. The networks card
+  // counts instead of measuring — networks occupy no disk (see
+  // diskNetCard).
+  $("disk-summary").innerHTML =
+    diskCard("Images", d.images, (a) => `${a} active`, ["images", "all-images"]) +
+    diskCard("Containers", d.containers, (a) => `${a} running`, ["containers"]) +
+    diskCard("Volumes", d.volumes, (a) => `${a} in use`, ["volumes"]) +
+    diskCard("Build cache", d.build_cache, (a) => `${a} in use`, ["build-cache"]) +
+    diskNetCard(d);
+
+  diskCountChip("disk-count-containers", d.containers.total_count, false);
+  diskCountChip("disk-count-images", d.images.total_count, false);
+  diskCountChip("disk-count-volumes", d.volumes.total_count, false);
+  diskCountChip("disk-count-cache", d.build_cache.total_count, d.source === "lists");
+  diskCountChip("disk-count-networks", d.networks.total_count, false);
+
+  $("disk-list-containers").innerHTML = diskTable(
+    ["name", "image", "state", "size", "created", "stack"],
+    d.containers_list.map((c) => [
+      `<span class="disk-mono" title="${esc(c.id)}">${esc(c.name || c.id)}</span>`,
+      esc(c.image),
+      diskStateBadge(c.state) +
+        (c.prunable ? ' <span class="disk-badge amber" title="docker container prune would remove it">removable</span>' : ""),
+      c.size_rw != null ? fmtBytes(c.size_rw) : "—",
+      esc(fmtWhen(c.created)),
+      diskProjChip(c.project),
+    ])
+  );
+
+  $("disk-list-images").innerHTML = diskTable(
+    ["id", "tags", "size", "used by", "created", "stack"],
+    d.images_list.map((i) => {
+      const badges = [
+        i.dangling ? '<span class="disk-badge amber" title="docker image prune would remove it">dangling</span>' : "",
+        i.unused === true
+          ? '<span class="disk-badge amber" title="docker image prune -a would remove it">unused</span>'
+          : "",
+        i.unused == null && !i.dangling
+          ? '<span class="disk-badge dim" title="the daemon did not report container usage">usage ?</span>'
+          : "",
+      ].join(" ");
+      return [
+        `<span class="disk-mono" title="${esc(i.id)}">${esc(i.id.slice(0, 12))}</span>`,
+        i.tags.length
+          ? `${esc(i.tags.join(", "))} ${badges}`
+          : `<span class="disk-dim">— no tags —</span> ${badges}`,
+        i.size != null ? fmtBytes(i.size) : "—",
+        i.containers == null ? "?" : String(i.containers),
+        esc(fmtWhen(i.created)),
+        diskProjChip(i.project),
+      ];
+    })
+  );
+
+  $("disk-list-volumes").innerHTML = diskTable(
+    ["name", "size", "refs", "created", "status", "stack"],
+    d.volumes_list.map((v) => [
+      `<span class="disk-mono" title="${esc(v.mountpoint || "")}">${esc(v.name)}</span>`,
+      v.size != null ? fmtBytes(v.size) : "—",
+      v.ref_count == null ? "?" : String(v.ref_count),
+      esc(fmtWhen(v.created_at)),
+      v.prunable === true
+        ? '<span class="disk-badge red" title="docker volume prune -a would remove it — with its data">unused</span>'
+        : v.prunable === false
+          ? ""
+          : '<span class="disk-badge dim" title="the reference count is unknown">refs ?</span>',
+      diskProjChip(v.project),
+    ])
+  );
+
+  $("disk-list-cache").innerHTML = diskTable(
+    ["id", "description", "size", "created", "last used", "status"],
+    d.build_cache_list.map((c) => [
+      `<span class="disk-mono">${esc(c.id.slice(0, 12))}</span>`,
+      esc(c.description),
+      c.size != null ? fmtBytes(c.size) : "—",
+      esc(fmtWhen(c.created_at)),
+      esc(fmtWhen(c.last_used_at)),
+      c.prunable
+        ? '<span class="disk-badge amber" title="docker builder prune -a would remove it">unused</span>'
+        : "",
+    ])
+  );
+
+  $("disk-list-networks").innerHTML = diskTable(
+    ["name", "driver", "created", "stack", "status"],
+    d.networks_list.map((n) => [
+      `<span class="disk-mono" title="${esc(n.id)}">${esc(n.name)}</span>`,
+      esc(n.driver),
+      esc(fmtWhen(n.created)),
+      diskProjChip(n.project),
+      n.prunable
+        ? '<span class="disk-badge amber" title="docker network prune would remove it">unused</span>'
+        : n.in_use
+          ? ""
+          : '<span class="disk-badge dim" title="the daemon never prunes the built-in networks (bridge, host, none), and config-only networks are placeholders it skips too">built-in</span>',
+    ])
+  );
+}
+
 /* ---------- wiring ---------- */
 
-$("refresh").addEventListener("click", refresh);
+$("refresh").addEventListener("click", refreshCurrent);
+// The disk page's own controls: the header Refresh and "r" route here too
+// (refreshCurrent).
+$("disk-refresh").addEventListener("click", loadDisk);
+$("disk-retry").addEventListener("click", loadDisk);
+// The prune buttons live inside the summary cards, which re-render
+// wholesale — so delegate through the summary container, which persists.
+$("disk-summary").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-prune]");
+  if (btn && !btn.disabled) runPrune(btn.dataset.prune);
+});
 // "Check again now" re-checks both halves: the stack poll and the compose
 // probe the banner's text talks about.
 $("banner-retry").addEventListener("click", () => {
@@ -3453,20 +3916,24 @@ $("search").addEventListener("keydown", (e) => {
   }
 });
 
-// Back links (the sidebar's, the detail note's, and the brand logo): don't
-// navigate away while the editor has unsaved changes. They are anchors, so
-// the default navigation can't be taken back — intercept first when edits
-// would be lost, then navigate manually once the discard dialog is confirmed.
-function guardBack(e) {
-  if (!editing || !dirty) return;
-  e.preventDefault();
-  confirmLeaveDetail().then((ok) => {
-    if (ok) location.hash = "#/";
-  });
+// Anchors that leave the detail page (the sidebar's, the detail note's, the
+// brand logo, the cleanup link): don't navigate away while the editor has
+// unsaved changes. The default navigation can't be taken back — intercept
+// first when edits would be lost, then navigate manually once the discard
+// dialog is confirmed. With nothing to guard, the default runs untouched.
+function guardNav(hash) {
+  return (e) => {
+    if (!editing || !dirty) return;
+    e.preventDefault();
+    confirmLeaveDetail().then((ok) => {
+      if (ok) location.hash = hash;
+    });
+  };
 }
-$("side-back").addEventListener("click", guardBack);
-$("detail-note-back").addEventListener("click", guardBack);
-$("brand").addEventListener("click", guardBack);
+$("side-back").addEventListener("click", guardNav("#/"));
+$("detail-note-back").addEventListener("click", guardNav("#/"));
+$("brand").addEventListener("click", guardNav("#/"));
+$("disk-link").addEventListener("click", guardNav("#/disk"));
 
 $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
 $("confirm-ok").addEventListener("click", () => closeConfirm(true));
@@ -3675,7 +4142,10 @@ document.addEventListener("visibilitychange", () => {
     refreshHealth();
   }
 });
-// The "updated Xs ago" ticker: no point repainting text nobody can see.
+// The "updated Xs ago" tickers: no point repainting text nobody can see.
+// The disk page's line only moves while its page is the one on screen.
 setInterval(() => {
-  if (!document.hidden) updateMeta();
+  if (document.hidden) return;
+  updateMeta();
+  if (route.view === "disk") updateDiskMeta();
 }, 1000);

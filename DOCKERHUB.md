@@ -1,6 +1,6 @@
 # dockrs
 
-A fast, self-contained web UI for [Docker Compose](https://docs.docker.com/compose/) stacks — one card per stack, live container status, resource usage charts, log streaming, an interactive terminal for any running container, and an in-browser file editor for compose files.
+A fast, self-contained web UI for [Docker Compose](https://docs.docker.com/compose/) stacks — one card per stack, live container status, resource usage charts, log streaming, an interactive terminal for any running container, an in-browser file editor for compose files, and a disk-usage cleanup page that prunes images, containers, volumes, networks, and build cache in one click.
 
 This repository's container image runs **dockrs + docker compose and nothing else**: a [`FROM scratch`](https://scratch.build) image with two statically linked binaries. No libc, no shell, no package manager — the smallest possible thing that can run it.
 

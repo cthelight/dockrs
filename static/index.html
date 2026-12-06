@@ -23,7 +23,7 @@
 <body>
 <header>
   <!-- The brand doubles as the way back to the overview grid: a real anchor
-       (middle-click and keyboard friendly), guarded by guardBack in app.js
+       (middle-click and keyboard friendly), guarded by guardNav in app.js
        so unsaved editor edits still ask before navigating away. -->
   <a class="brand" id="brand" href="#/">
     <div class="logo" aria-hidden="true">
@@ -59,6 +59,10 @@
       <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       Refresh
     </button>
+    <a id="disk-link" class="btn" href="#/disk" title="Cleanup — disk usage &amp; prune (d)">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/><path d="M6 16h.01"/><path d="M10 16h.01"/></svg>
+      Cleanup
+    </a>
     <button id="help-open" class="btn icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" aria-haspopup="dialog">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M6 13h.01M18 13h.01M9.5 13h5"/></svg>
     </button>
@@ -251,6 +255,78 @@
       </div>
     </section>
   </div>
+
+  <!-- Cleanup: Docker-wide disk usage and cleanup (the #/disk page). The
+       data is one /system/df pass plus the networks the df never reports,
+       fetched on entry and by hand — the endpoint is expensive for the
+       daemon, so this page never polls. Each summary card carries the
+       prune button(s) for its own category; every one runs the CLI's
+       prune verb, behind a confirm. -->
+  <div id="disk-view" class="disk hidden">
+    <a class="side-back" href="#/" title="Back to all stacks (Esc)">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+      <span>all stacks</span>
+    </a>
+
+    <div class="disk-head">
+      <h2>Cleanup</h2>
+      <div class="disk-head-actions">
+        <span id="disk-meta" class="meta"></span>
+        <button id="disk-refresh" class="btn" title="Refresh now (r)">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          Refresh
+        </button>
+      </div>
+    </div>
+
+    <p id="disk-note" class="disk-note hidden"></p>
+    <div id="disk-error" class="disk-error hidden" role="alert">
+      <span id="disk-error-text"></span>
+      <button class="btn" id="disk-retry">Retry</button>
+    </div>
+
+    <div id="disk-summary" class="disk-summary" aria-label="Usage summaries and cleanup"></div>
+
+    <section class="disk-section">
+      <div class="disk-section-head">
+        <h3>Containers</h3>
+        <span id="disk-count-containers" class="chip hidden"></span>
+      </div>
+      <div id="disk-list-containers" class="disk-table"></div>
+    </section>
+
+    <section class="disk-section">
+      <div class="disk-section-head">
+        <h3>Images</h3>
+        <span id="disk-count-images" class="chip hidden"></span>
+      </div>
+      <div id="disk-list-images" class="disk-table"></div>
+    </section>
+
+    <section class="disk-section">
+      <div class="disk-section-head">
+        <h3>Volumes</h3>
+        <span id="disk-count-volumes" class="chip hidden"></span>
+      </div>
+      <div id="disk-list-volumes" class="disk-table"></div>
+    </section>
+
+    <section class="disk-section" id="disk-cache-section">
+      <div class="disk-section-head">
+        <h3>Build cache</h3>
+        <span id="disk-count-cache" class="chip hidden"></span>
+      </div>
+      <div id="disk-list-cache" class="disk-table"></div>
+    </section>
+
+    <section class="disk-section">
+      <div class="disk-section-head">
+        <h3>Networks</h3>
+        <span id="disk-count-networks" class="chip hidden"></span>
+      </div>
+      <div id="disk-list-networks" class="disk-table"></div>
+    </section>
+  </div>
 </main>
 
 <div id="confirm-overlay" class="overlay hidden">
@@ -329,6 +405,7 @@
       <li><span class="help-keys"><kbd>/</kbd></span><span class="help-desc">Filter stacks</span></li>
       <li><span class="help-keys"><kbd>r</kbd></span><span class="help-desc">Refresh now</span></li>
       <li><span class="help-keys"><kbd>n</kbd></span><span class="help-desc">New stack</span></li>
+      <li><span class="help-keys"><kbd>d</kbd></span><span class="help-desc">Cleanup — disk usage &amp; prune</span></li>
       <li><span class="help-keys"><kbd>?</kbd></span><span class="help-desc">Show this help</span></li>
       <li><span class="help-keys"><kbd>Esc</kbd></span><span class="help-desc">Close dialogs · back to overview</span></li>
       <li><span class="help-keys"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>S</kbd></span><span class="help-desc">Save file (editor)</span></li>

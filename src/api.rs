@@ -14,6 +14,7 @@ use rust_embed::RustEmbed;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::disk;
 use crate::engine;
 use crate::files::{self, FileRead};
 use crate::logs::LogHub;
@@ -199,6 +200,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/stacks/{name}/{action}", post(stack_action))
         .route("/api/jobs/{id}", get(job_status))
+        // Disk usage + cleanup (the #/disk page). Static segments under a
+        // distinct prefix, so they never collide with the stack routes.
+        .route("/api/disk", get(disk_snapshot))
+        .route("/api/disk/prune", post(disk_prune))
         // Cap request bodies: the editor accepts 1 MiB of content, and JSON
         // escaping can roughly double that; 4 MiB bounds memory use without
         // affecting legitimate saves.
@@ -1977,6 +1982,80 @@ fn human_size(n: u64) -> String {
     }
 }
 
+/* ---------- disk usage / cleanup ---------- */
+
+/// GET /api/disk — the disk page's data in one payload: per-category usage
+/// summaries and per-object rows (images, containers, volumes, build
+/// cache) with the flags saying whether a prune would remove each one.
+///
+/// Synchronous by design: the daemon computes the snapshot in a single
+/// `GET /system/df` pass (seconds at most, and only while nothing else
+/// holds the daemon), so there is nothing to hand to the job machinery.
+/// The client gates its own refresh rate — the endpoint is expensive for
+/// the daemon and must not be polled.
+pub async fn disk_snapshot(State(state): State<Arc<AppState>>) -> Response {
+    let Some(engine) = state.engine() else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "docker engine is unavailable".to_string(),
+        );
+    };
+    match disk::snapshot(&engine).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => json_err(
+            StatusCode::BAD_GATEWAY,
+            format!("docker engine disk query failed: {e}"),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct DiskPrune {
+    pub target: String,
+}
+
+/// POST /api/disk/prune — runs one cleanup step (`docker container prune`,
+/// `docker image prune [-a]`, `docker volume prune`, `docker network
+/// prune`, `docker builder prune`) and returns what the daemon reports it
+/// removed. Body: {target}.
+///
+/// Synchronous like the snapshot: one prune is a single daemon call, and
+/// the job machinery is stack-scoped (per-stack locks, log hubs) and does
+/// not apply. The client shows its busy state while the call is in flight.
+pub async fn disk_prune(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DiskPrune>,
+) -> Response {
+    let Some(target) = disk::PruneTarget::parse(&body.target) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown prune target `{}` (expected: containers, images, all-images, volumes, networks, build-cache)",
+                body.target
+            ),
+        );
+    };
+    let Some(engine) = state.engine() else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "docker engine is unavailable".to_string(),
+        );
+    };
+    match disk::prune(&engine, target).await {
+        Ok(report) => Json(json!({
+            "ok": true,
+            "target": report.target,
+            "deleted": report.deleted,
+            "reclaimed": report.reclaimed,
+        }))
+        .into_response(),
+        Err(e) => json_err(
+            StatusCode::BAD_GATEWAY,
+            format!("docker engine prune failed: {e}"),
+        ),
+    }
+}
+
 /* ---------- router integration tests ----------
  *
  * The whole app is driven in-process: each test builds a temp tree with one
@@ -2316,6 +2395,10 @@ esac
                 ("HTTP/1.1 200 OK", stopped_list_body())
             } else if dir.join("starting").exists() {
                 ("HTTP/1.1 200 OK", starting_list_body())
+            } else if dir.join("with-mounts").exists() {
+                // The disk fallback's reference-count source: the running
+                // container mounts a named volume.
+                ("HTTP/1.1 200 OK", running_mounts_list_body())
             } else {
                 ("HTTP/1.1 200 OK", running_list_body())
             }
@@ -2328,6 +2411,59 @@ esac
             } else {
                 let n = stats_calls.fetch_add(1, Ordering::SeqCst) + 1;
                 ("HTTP/1.1 200 OK", stats_body(n))
+            }
+        } else if request_line.contains("/system/df") {
+            // The disk page's data source. `df-fail` makes the daemon
+            // error out; `df-legacy` answers like a daemon older than
+            // API 1.52 — legacy item arrays only, no `*Usage` aggregates
+            // — which sends the snapshot down the list-endpoint fallback.
+            if dir.join("df-fail").exists() {
+                (
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"message":"fake df failure"}"#.to_string(),
+                )
+            } else if dir.join("df-legacy").exists() {
+                ("HTTP/1.1 200 OK", legacy_df_body())
+            } else {
+                ("HTTP/1.1 200 OK", df_body())
+            }
+        } else if request_line.contains("/images/json") {
+            // Only the disk fallback reads this; the default list body
+            // above answers the Engine's container queries.
+            ("HTTP/1.1 200 OK", images_list_body())
+        } else if request_line.contains("/containers/prune") {
+            prune_response(
+                &dir,
+                r#"{"ContainersDeleted":["ctrdead"],"SpaceReclaimed":4096}"#,
+            )
+        } else if request_line.contains("/images/prune") {
+            prune_response(
+                &dir,
+                r#"{"ImagesDeleted":[{"Untagged":"web:old","Deleted":"sha256:imgold","Size":1024}],"SpaceReclaimed":1024}"#,
+            )
+        } else if request_line.contains("/volumes/prune") {
+            prune_response(
+                &dir,
+                r#"{"VolumesDeleted":["volgone"],"SpaceReclaimed":2048}"#,
+            )
+        } else if request_line.contains("/networks/prune") {
+            prune_response(&dir, r#"{"NetworksDeleted":["netgone"]}"#)
+        } else if request_line.contains("/build/prune") {
+            prune_response(
+                &dir,
+                r#"{"CachesDeleted":["sha256:cachebb"],"SpaceReclaimed":512}"#,
+            )
+        } else if request_line.contains("/networks") {
+            // The disk page's networks summary — both snapshot paths
+            // read it here (df never mentions networks).
+            ("HTTP/1.1 200 OK", networks_list_body())
+        } else if request_line.contains("/volumes") {
+            if dir.join("vol-options").exists() {
+                // The disk fallback's prune-eligibility fixture: includes
+                // volumes the daemon's prune never removes.
+                ("HTTP/1.1 200 OK", volumes_with_options_body())
+            } else {
+                ("HTTP/1.1 200 OK", volumes_list_body())
             }
         } else if request_line.contains("/exec/") && request_line.contains("/json") {
             // Inspect: the exec has already ended by the time anything
@@ -2486,6 +2622,13 @@ esac
                 "Image": "web:latest",
                 "State": "running",
                 "Status": "Up 2 seconds",
+                // The disk page's networks summary reads the attachment
+                // from here — the network the running container sits on.
+                "NetworkSettings": {
+                    "Networks": {
+                        "netkeep": {"IPAddress": "172.20.0.2"},
+                    },
+                },
                 "Labels": {
                     "com.docker.compose.project": "faketest",
                     "com.docker.compose.service": "web",
@@ -2565,6 +2708,371 @@ esac
             },
         ])
         .to_string()
+    }
+
+    /// The disk page's df fixture: a modern daemon (API >= 1.52) answering
+    /// `GET /system/df` with usage summaries plus the item arrays. Two
+    /// images (one tagged and used, one dangling), two containers (one
+    /// running, one exited with a writable layer), two volumes (one
+    /// referenced, one not), two build-cache records (one in use).
+    fn df_body() -> String {
+        json!({
+            "LayersSize": 0,
+            "ImageUsage": {
+                "TotalCount": 2,
+                "ActiveCount": 1,
+                "Reclaimable": 100,
+                "TotalSize": 300,
+                "Items": [
+                    {
+                        "Id": "sha256:imgaa",
+                        "RepoTags": ["web:latest"],
+                        "Created": 1700000000i64,
+                        "Size": 200,
+                        "SharedSize": 0,
+                        "Containers": 1,
+                        "Labels": {"com.docker.compose.project": "faketest"},
+                    },
+                    {
+                        "Id": "sha256:imgbb",
+                        "RepoTags": null,
+                        "Created": 1700000001i64,
+                        "Size": 100,
+                        "SharedSize": 0,
+                        "Containers": 0,
+                        "Labels": {},
+                    },
+                ],
+            },
+            "ContainerUsage": {
+                "TotalCount": 2,
+                "ActiveCount": 1,
+                "Items": [
+                    {
+                        "Id": "ctrweb",
+                        "Names": ["/ctrweb"],
+                        "Image": "web:latest",
+                        "State": "running",
+                        "Status": "Up 2 seconds",
+                        "Created": 1700000002i64,
+                        "Labels": {
+                            "com.docker.compose.project": "faketest",
+                            "com.docker.compose.service": "web",
+                        },
+                    },
+                    {
+                        "Id": "ctrdb",
+                        "Names": ["/ctrdb"],
+                        "Image": "db:latest",
+                        "State": "exited",
+                        "Status": "Exited (0) a minute ago",
+                        "Created": 1700000003i64,
+                        "SizeRw": 512,
+                        "Labels": {
+                            "com.docker.compose.project": "faketest",
+                            "com.docker.compose.service": "db",
+                        },
+                    },
+                ],
+            },
+            "VolumeUsage": {
+                "TotalCount": 2,
+                "ActiveCount": 1,
+                "Reclaimable": 2048,
+                "TotalSize": 3072,
+                "Items": [
+                    {
+                        "Name": "volkeep",
+                        "Driver": "local",
+                        "Mountpoint": "/var/lib/docker/volumes/volkeep/_data",
+                        "CreatedAt": "2025-01-01T00:00:00Z",
+                        "Labels": {
+                            "com.docker.compose.project": "faketest",
+                            "com.docker.compose.volume": "data",
+                        },
+                        "UsageData": {"RefCount": 1, "Size": 1024},
+                    },
+                    {
+                        "Name": "volgone",
+                        "Driver": "local",
+                        "Mountpoint": "/var/lib/docker/volumes/volgone/_data",
+                        "CreatedAt": "2025-01-02T00:00:00Z",
+                        "Labels": {},
+                        "UsageData": {"RefCount": 0, "Size": 2048},
+                    },
+                ],
+            },
+            "BuildCacheUsage": {
+                "TotalCount": 2,
+                "ActiveCount": 1,
+                "TotalSize": 640,
+                "Items": [
+                    {
+                        "ID": "sha256:cacheaa",
+                        "Type": "moebius",
+                        "Description": "in-use record",
+                        "InUse": true,
+                        "Shared": false,
+                        "Size": 128,
+                        "CreatedAt": "2025-01-03T00:00:00Z",
+                        "LastUsedAt": "2025-01-04T00:00:00Z",
+                        "UsageCount": 3,
+                    },
+                    {
+                        "ID": "sha256:cachebb",
+                        "Type": "moebius",
+                        "Description": "stale record",
+                        "InUse": false,
+                        "Shared": false,
+                        "Size": 512,
+                        "CreatedAt": "2025-01-03T00:00:00Z",
+                        "LastUsedAt": null,
+                        "UsageCount": 0,
+                    },
+                ],
+            },
+        })
+        .to_string()
+    }
+
+    /// The legacy df fixture: a daemon older than API 1.52 answers with
+    /// only the legacy item arrays. The typed client models just the
+    /// `*Usage` aggregates and drops the rest, so the snapshot sees an
+    /// all-`None` response and falls back to the list endpoints.
+    fn legacy_df_body() -> String {
+        json!({
+            "LayersSize": 0,
+            "Images": [],
+            "Containers": [],
+            "Volumes": [],
+            "BuildCache": [],
+        })
+        .to_string()
+    }
+
+    /// The `GET /images/json` fixture for the legacy fallback: the same
+    /// two images as [`df_body`], in the list shape (`SharedSize: -1` is
+    /// the daemon's "not computed").
+    fn images_list_body() -> String {
+        json!([
+            {
+                "Id": "sha256:imgaa",
+                "ParentId": "",
+                "RepoTags": ["web:latest"],
+                "RepoDigests": [],
+                "Created": 1700000000i64,
+                "Size": 200,
+                "SharedSize": -1,
+                "Labels": {"com.docker.compose.project": "faketest"},
+                "Containers": 1,
+            },
+            {
+                "Id": "sha256:imgbb",
+                "ParentId": "",
+                "RepoTags": [],
+                "RepoDigests": [],
+                "Created": 1700000001i64,
+                "Size": 100,
+                "SharedSize": -1,
+                "Labels": {},
+                "Containers": 0,
+            },
+        ])
+        .to_string()
+    }
+
+    /// The `GET /volumes` fixture for the legacy fallback: the same two
+    /// volumes as [`df_body`], minus `UsageData` — the real daemon never
+    /// populates it here, which is exactly why the fallback counts the
+    /// containers' mounts instead.
+    fn volumes_list_body() -> String {
+        json!({
+            "Volumes": [
+                {
+                    "Name": "volkeep",
+                    "Driver": "local",
+                    "Mountpoint": "/var/lib/docker/volumes/volkeep/_data",
+                    "CreatedAt": "2025-01-01T00:00:00Z",
+                    "Labels": {
+                        "com.docker.compose.project": "faketest",
+                        "com.docker.compose.volume": "data",
+                    },
+                    "Scope": "local",
+                    "Options": {},
+                },
+                {
+                    "Name": "volgone",
+                    "Driver": "local",
+                    "Mountpoint": "/var/lib/docker/volumes/volgone/_data",
+                    "CreatedAt": "2025-01-02T00:00:00Z",
+                    "Labels": {},
+                    "Scope": "local",
+                    "Options": {},
+                },
+            ],
+            "Warnings": [],
+        })
+        .to_string()
+    }
+
+    /// The `GET /volumes` fixture for the `vol-options` marker: the same
+    /// two volumes plus a local one with mount options and a non-local
+    /// one. The daemon's prune never removes either kind — even with
+    /// `all` — so the disk page must not claim them as prunable.
+    fn volumes_with_options_body() -> String {
+        json!({
+            "Volumes": [
+                {
+                    "Name": "volkeep",
+                    "Driver": "local",
+                    "Mountpoint": "/var/lib/docker/volumes/volkeep/_data",
+                    "CreatedAt": "2025-01-01T00:00:00Z",
+                    "Labels": {
+                        "com.docker.compose.project": "faketest",
+                        "com.docker.compose.volume": "data",
+                    },
+                    "Scope": "local",
+                    "Options": {},
+                },
+                {
+                    "Name": "volgone",
+                    "Driver": "local",
+                    "Mountpoint": "/var/lib/docker/volumes/volgone/_data",
+                    "CreatedAt": "2025-01-02T00:00:00Z",
+                    "Labels": {},
+                    "Scope": "local",
+                    "Options": {},
+                },
+                {
+                    "Name": "volmounted",
+                    "Driver": "local",
+                    "Mountpoint": "/var/lib/docker/volumes/volmounted/_data",
+                    "CreatedAt": "2025-01-03T00:00:00Z",
+                    "Labels": {},
+                    "Scope": "local",
+                    "Options": {"device": "/srv/data", "type": "none", "o": "bind"},
+                },
+                {
+                    "Name": "voltmpfs",
+                    "Driver": "tmpfs",
+                    "Mountpoint": "",
+                    "CreatedAt": "2025-01-04T00:00:00Z",
+                    "Labels": {},
+                    "Scope": "local",
+                    "Options": {},
+                },
+            ],
+            "Warnings": [],
+        })
+        .to_string()
+    }
+
+    /// The `GET /networks` fixture for the disk page's networks summary
+    /// (both snapshot paths read it): the two built-in networks, one
+    /// network the running container is attached to, and one nothing is
+    /// attached to. The attachment itself comes from the container list
+    /// (`GET /networks` never populates its own) — see
+    /// [`running_list_body`].
+    fn networks_list_body() -> String {
+        json!([
+            {
+                "Name": "bridge",
+                "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "Created": "2024-12-01T00:00:00Z",
+                "Driver": "bridge",
+                "Scope": "local",
+            },
+            {
+                "Name": "host",
+                "Id": "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "Created": "2024-12-01T00:00:00Z",
+                "Driver": "host",
+                "Scope": "local",
+            },
+            {
+                "Name": "netkeep",
+                "Id": "2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "Created": "2025-01-01T00:00:00Z",
+                "Driver": "bridge",
+                "Scope": "local",
+                "Labels": {"com.docker.compose.project": "faketest"},
+            },
+            {
+                "Name": "netgone",
+                "Id": "3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "Created": "2025-01-02T00:00:00Z",
+                "Driver": "bridge",
+                "Scope": "local",
+                "Labels": {},
+            },
+        ])
+        .to_string()
+    }
+
+    /// The running list with `ctrweb` mounting the `volkeep` volume — the
+    /// disk fallback's reference-count source (the `with-mounts` marker).
+    /// The exited container carries a writable-layer size, which the real
+    /// daemon reports once the list is requested with `size=1` — the
+    /// fallback's only container-size source.
+    fn running_mounts_list_body() -> String {
+        json!([
+            {
+                "Id": "ctrweb",
+                "Names": ["/ctrweb"],
+                "Image": "web:latest",
+                "State": "running",
+                "Status": "Up 2 seconds",
+                "NetworkSettings": {
+                    "Networks": {
+                        "netkeep": {"IPAddress": "172.20.0.2"},
+                    },
+                },
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "web",
+                },
+                "Mounts": [
+                    {
+                        "Type": "volume",
+                        "Name": "volkeep",
+                        "Source": "/var/lib/docker/volumes/volkeep/_data",
+                        "Destination": "/data",
+                        "Driver": "local",
+                        "Mode": "rw",
+                        "RW": true,
+                    },
+                ],
+            },
+            {
+                "Id": "ctrdb",
+                "Names": ["/ctrdb"],
+                "Image": "db:latest",
+                "State": "exited",
+                "Status": "Exited (0) a minute ago",
+                "SizeRw": 777,
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "db",
+                },
+            },
+        ])
+        .to_string()
+    }
+
+    /// Answers one of the prune endpoints: `prune-fail` makes the daemon
+    /// reject every one of them (500), otherwise the canned report goes
+    /// out. The per-target reports mirror the daemon's shapes — image
+    /// deletions carry both the untagged and the deleted id, as the real
+    /// endpoint does.
+    fn prune_response(dir: &Path, ok_body: &str) -> (&'static str, String) {
+        if dir.join("prune-fail").exists() {
+            (
+                "HTTP/1.1 500 Internal Server Error",
+                r#"{"message":"fake prune failure"}"#.to_string(),
+            )
+        } else {
+            ("HTTP/1.1 200 OK", ok_body.to_string())
+        }
     }
 
     /// A one-shot stats fixture for the running container. The nth call
@@ -5619,5 +6127,425 @@ esac
             ))
             .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /* ---------- disk usage / cleanup ---------- */
+
+    /// GET /api/disk serves the df path: the daemon's usage summaries
+    /// become the category aggregates, the item arrays become the rows,
+    /// and the prunability flags follow the CLI's rules — a dangling
+    /// image is prunable, a stopped container is, an unreferenced volume
+    /// is, an unused cache record is.
+    #[tokio::test]
+    async fn disk_snapshot_serves_the_df_path() {
+        let h = Harness::new();
+        let (status, _, body) = h.send(request(Method::GET, "/api/disk", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["source"], "df");
+        assert!(v["note"].is_null());
+
+        // The category summaries pass the daemon's figures through.
+        assert_eq!(v["images"]["total_count"], 2);
+        assert_eq!(v["images"]["active_count"], 1);
+        assert_eq!(v["images"]["total_size"], 300);
+        assert_eq!(v["images"]["reclaimable"], 100);
+        // Containers carry no daemon-reported category size: the snapshot
+        // sums the writable layers instead (only the exited one has one,
+        // and it is the prunable one).
+        assert_eq!(v["containers"]["total_count"], 2);
+        assert_eq!(v["containers"]["active_count"], 1);
+        assert_eq!(v["containers"]["total_size"], 512);
+        assert_eq!(v["containers"]["reclaimable"], 512);
+        assert_eq!(v["volumes"]["reclaimable"], 2048);
+        // The build cache has no daemon reclaimable figure either: the
+        // snapshot sums the prunable records.
+        assert_eq!(v["build_cache"]["total_size"], 640);
+        assert_eq!(v["build_cache"]["reclaimable"], 512);
+
+        // Image rows: the tagged, used image is untouchable; the
+        // dangling one is prunable by every sweep.
+        let imgs = v["images_list"].as_array().unwrap();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0]["id"], "imgaa");
+        assert_eq!(imgs[0]["dangling"], false);
+        assert_eq!(imgs[0]["unused"], false);
+        assert_eq!(imgs[0]["prunable"], false);
+        assert_eq!(imgs[0]["project"], "faketest");
+        assert_eq!(imgs[1]["id"], "imgbb");
+        assert_eq!(imgs[1]["dangling"], true);
+        assert_eq!(imgs[1]["unused"], true);
+        assert_eq!(imgs[1]["prunable"], true);
+
+        // Container rows: the name loses its leading slash, compose
+        // labels map through, and only the exited one is prunable.
+        let ctrs = v["containers_list"].as_array().unwrap();
+        assert_eq!(ctrs.len(), 2);
+        assert_eq!(ctrs[0]["name"], "ctrweb");
+        assert_eq!(ctrs[0]["project"], "faketest");
+        assert_eq!(ctrs[0]["service"], "web");
+        assert_eq!(ctrs[0]["prunable"], false);
+        assert_eq!(ctrs[1]["prunable"], true);
+
+        // Volume rows: the compose volume name maps, and only the
+        // unreferenced volume is prunable.
+        let vols = v["volumes_list"].as_array().unwrap();
+        assert_eq!(vols[0]["name"], "volkeep");
+        assert_eq!(vols[0]["volume"], "data");
+        assert_eq!(vols[0]["ref_count"], 1);
+        assert_eq!(vols[0]["prunable"], false);
+        assert_eq!(vols[1]["ref_count"], 0);
+        assert_eq!(vols[1]["prunable"], true);
+
+        // Build-cache rows: in-use records survive a prune.
+        let cache = v["build_cache_list"].as_array().unwrap();
+        assert_eq!(cache[0]["id"], "cacheaa");
+        assert_eq!(cache[0]["prunable"], false);
+        assert_eq!(cache[1]["prunable"], true);
+
+        // Networks: df reports nothing about them, so the summary comes
+        // from the list endpoints — and carries no sizes, since
+        // networks occupy no disk. The built-ins are never prunable,
+        // the attached network is in use, the idle one is.
+        assert_eq!(v["networks"]["total_count"], 4);
+        assert_eq!(v["networks"]["active_count"], 1);
+        assert!(v["networks"]["total_size"].is_null());
+        assert!(v["networks"]["reclaimable"].is_null());
+        let nets = v["networks_list"].as_array().unwrap();
+        let net = |name: &str| nets.iter().find(|n| n["name"] == name).unwrap();
+        assert_eq!(net("bridge")["id"], "0123456789ab");
+        assert_eq!(net("bridge")["prunable"], false); // built-in
+        assert_eq!(net("host")["prunable"], false); // built-in
+        assert_eq!(net("netkeep")["in_use"], true); // ctrweb is attached
+        assert_eq!(net("netkeep")["prunable"], false);
+        assert_eq!(net("netkeep")["project"], "faketest");
+        assert_eq!(net("netgone")["in_use"], false);
+        assert_eq!(net("netgone")["prunable"], true);
+
+        // One daemon call, one connection.
+        assert_eq!(
+            h.docker
+                .log()
+                .iter()
+                .filter(|l| l.contains("/system/df"))
+                .count(),
+            1
+        );
+    }
+
+    /// On a daemon that reports no usage summaries (older than API 1.52)
+    /// the snapshot falls back to the list endpoints and computes the
+    /// aggregates itself: volume reference counts come from the
+    /// containers' mounts (GET /volumes never populates UsageData), and
+    /// the payload carries a note saying the figures are sums.
+    #[tokio::test]
+    async fn disk_snapshot_falls_back_to_the_lists_on_legacy_daemons() {
+        let h = Harness::new();
+        h.docker.mark("df-legacy");
+        h.docker.mark("with-mounts");
+        let (status, _, body) = h.send(request(Method::GET, "/api/disk", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["source"], "lists");
+        assert!(
+            v["note"].as_str().unwrap().contains("1.52"),
+            "the note should explain the degraded figures"
+        );
+
+        // Aggregates summed from the lists: the dangling image is the
+        // only reclaimable one.
+        assert_eq!(v["images"]["total_count"], 2);
+        assert_eq!(v["images"]["total_size"], 300);
+        assert_eq!(v["images"]["reclaimable"], 100);
+        assert_eq!(v["containers"]["total_count"], 2);
+        assert_eq!(v["volumes"]["total_count"], 2);
+        // The build cache is not reported on this path at all.
+        assert_eq!(v["build_cache"]["total_count"], 0);
+        assert_eq!(v["build_cache_list"].as_array().unwrap().len(), 0);
+
+        // Networks are reported on both paths — df never mentions them,
+        // so the lists path reads them from the list endpoints too.
+        assert_eq!(v["networks"]["total_count"], 4);
+        assert_eq!(v["networks"]["active_count"], 1);
+
+        // Reference counts from the container mounts: volkeep is mounted
+        // by ctrweb, volgone by nothing.
+        let vols = v["volumes_list"].as_array().unwrap();
+        let volkeep = vols.iter().find(|x| x["name"] == "volkeep").unwrap();
+        assert_eq!(volkeep["ref_count"], 1);
+        assert_eq!(volkeep["prunable"], false);
+        let volgone = vols.iter().find(|x| x["name"] == "volgone").unwrap();
+        assert_eq!(volgone["ref_count"], 0);
+        assert_eq!(volgone["prunable"], true);
+
+        // The fallback read all three list endpoints.
+        let log = h.docker.log();
+        assert!(log.iter().any(|l| l.contains("/images/json")));
+        assert!(log.iter().any(|l| l.contains("/volumes")));
+        assert!(log.iter().any(|l| l.contains("/containers/json")));
+    }
+
+    /// Without an engine connection both disk endpoints 503 with a JSON
+    /// error — and the daemon is never queried.
+    #[tokio::test]
+    async fn disk_endpoints_503_without_an_engine() {
+        let h = Harness::without_engine();
+        let (status, _, body) = h.send(request(Method::GET, "/api/disk", "", &[])).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        let (status, _, body) = h
+            .send(post_json(
+                "/api/disk/prune",
+                r#"{"target":"containers"}"#,
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(
+            h.docker.log().is_empty(),
+            "an engine-less app must not query the engine: {:?}",
+            h.docker.log()
+        );
+    }
+
+    /// POST /api/disk/prune runs the daemon's prune for the requested
+    /// target and returns its report; the request log shows the exact
+    /// endpoint each target maps to.
+    #[tokio::test]
+    async fn disk_prune_runs_the_target_and_reports() {
+        let h = Harness::new();
+        for (target, path, deleted, reclaimed) in [
+            ("containers", "/containers/prune", "ctrdead", Some(4096)),
+            ("images", "/images/prune", "sha256:imgold", Some(1024)),
+            ("volumes", "/volumes/prune", "volgone", Some(2048)),
+            ("networks", "/networks/prune", "netgone", None),
+            ("build-cache", "/build/prune", "sha256:cachebb", Some(512)),
+        ] {
+            let (status, _, body) = h
+                .send(post_json(
+                    "/api/disk/prune",
+                    &format!(r#"{{"target":"{target}"}}"#),
+                    CSRF,
+                ))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{target}");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["target"], target);
+            let ids: Vec<&str> = v["deleted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d.as_str().unwrap())
+                .collect();
+            assert!(ids.contains(&deleted), "{target} deleted {ids:?}");
+            match reclaimed {
+                Some(n) => assert_eq!(v["reclaimed"], n, "{target}"),
+                None => assert!(v["reclaimed"].is_null(), "{target}"),
+            }
+            let log = h.docker.log();
+            assert!(
+                log.iter().any(|l| l.contains(path)),
+                "{target} should hit {path}: {log:?}"
+            );
+        }
+        // Image deletions carry both ids the daemon reports (untagged +
+        // deleted): the plain sweep's report lists both.
+        let (status, _, body) = h
+            .send(post_json("/api/disk/prune", r#"{"target":"images"}"#, CSRF))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["deleted"],
+            json!(["web:old", "sha256:imgold"]),
+            "an image deletion reports both ids"
+        );
+    }
+
+    /// The `-a` sweep: `image prune -a` sends the `dangling=false`
+    /// filter — what distinguishes it from the plain dangling sweep in
+    /// the daemon's API. The plain sweep carries no filter at all.
+    #[tokio::test]
+    async fn disk_prune_all_images_sends_the_dangling_filter() {
+        let h = Harness::new();
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/disk/prune",
+                r#"{"target":"all-images"}"#,
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let log = h.docker.log();
+        let prune_line = log
+            .iter()
+            .find(|l| l.contains("/images/prune"))
+            .expect("images prune request");
+        assert!(
+            prune_line.contains("dangling"),
+            "the -a sweep must carry the filter: {prune_line}"
+        );
+
+        let (status, _, _) = h
+            .send(post_json("/api/disk/prune", r#"{"target":"images"}"#, CSRF))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let log = h.docker.log();
+        let plain = log
+            .iter()
+            .rev()
+            .find(|l| l.contains("/images/prune"))
+            .expect("images prune request");
+        assert!(!plain.contains("dangling"), "the plain sweep: {plain}");
+    }
+
+    /// The build-cache sweep carries `all=true` — the `-a` semantics.
+    /// Without it a BuildKit daemon only removes records that are
+    /// neither shared nor internal/frontend (typically nothing: most
+    /// records are shared between builds), while the page's reclaimable
+    /// figure counts every record no build is using.
+    #[tokio::test]
+    async fn disk_prune_build_cache_sends_all() {
+        let h = Harness::new();
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/disk/prune",
+                r#"{"target":"build-cache"}"#,
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let log = h.docker.log();
+        let prune_line = log
+            .iter()
+            .find(|l| l.contains("/build/prune"))
+            .expect("build prune request");
+        assert!(
+            prune_line.contains("all=true"),
+            "the sweep must carry all=true: {prune_line}"
+        );
+    }
+
+    /// The volume sweep carries the `all` filter — the `-a` semantics.
+    /// Without it the daemon removes only anonymous volumes, while the
+    /// page's reclaimable figure counts every unused one (named compose
+    /// and buildx state volumes included) — the button would reclaim
+    /// nothing on a daemon whose unused volumes are all named.
+    #[tokio::test]
+    async fn disk_prune_volumes_sends_all() {
+        let h = Harness::new();
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/disk/prune",
+                r#"{"target":"volumes"}"#,
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let log = h.docker.log();
+        let prune_line = log
+            .iter()
+            .find(|l| l.contains("/volumes/prune"))
+            .expect("volume prune request");
+        // bollard serializes the filters as JSON: {"all":["true"]}
+        assert!(
+            prune_line.contains("%22all%22%3A%5B%22true%22%5D"),
+            "the sweep must carry the all=true filter: {prune_line}"
+        );
+    }
+
+    /// The lists fallback asks the container list for writable-layer
+    /// sizes (its only size source) and never claims prune-immune
+    /// volumes — non-local driver or mount options — as prunable: the
+    /// daemon's prune skips them even with `all`.
+    #[tokio::test]
+    async fn disk_lists_path_respects_prune_eligibility() {
+        let h = Harness::new();
+        h.docker.mark("df-legacy");
+        h.docker.mark("with-mounts");
+        h.docker.mark("vol-options");
+        let (status, _, body) = h.send(request(Method::GET, "/api/disk", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["source"], "lists");
+
+        let vols = v["volumes_list"].as_array().unwrap();
+        let volmounted = vols.iter().find(|x| x["name"] == "volmounted").unwrap();
+        // Nothing mounts it, but the prune skips it anyway (options).
+        assert_eq!(volmounted["ref_count"], 0);
+        assert_eq!(volmounted["prunable"], false);
+        let voltmpfs = vols.iter().find(|x| x["name"] == "voltmpfs").unwrap();
+        assert_eq!(voltmpfs["prunable"], false);
+        let volgone = vols.iter().find(|x| x["name"] == "volgone").unwrap();
+        assert_eq!(volgone["prunable"], true);
+
+        // The exited container's writable layer is the reclaimable sum.
+        assert_eq!(v["containers"]["reclaimable"], 777);
+
+        let log = h.docker.log();
+        let list_line = log
+            .iter()
+            .find(|l| l.contains("/containers/json"))
+            .expect("container list request");
+        assert!(
+            list_line.contains("size=true"),
+            "the fallback needs container sizes: {list_line}"
+        );
+    }
+
+    /// Prune input validation: an unknown target is a 400 that never
+    /// reaches the daemon, and a POST without the CSRF header is rejected
+    /// by the middleware before the handler runs.
+    #[tokio::test]
+    async fn disk_prune_validates_its_input() {
+        let h = Harness::new();
+        let (status, _, body) = h
+            .send(post_json("/api/disk/prune", r#"{"target":"system"}"#, CSRF))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        let (status, _, _) = h
+            .send(post_json(
+                "/api/disk/prune",
+                r#"{"target":"containers"}"#,
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            !h.docker.log().iter().any(|l| l.contains("/prune")),
+            "no prune should have reached the daemon: {:?}",
+            h.docker.log()
+        );
+    }
+
+    /// Daemon failures surface as 502s carrying the daemon's message —
+    /// the disk page shows them as toasts, not crashes.
+    #[tokio::test]
+    async fn disk_daemon_failures_are_502s() {
+        let h = Harness::new();
+        h.docker.mark("df-fail");
+        let (status, _, body) = h.send(request(Method::GET, "/api/disk", "", &[])).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("fake df failure"));
+
+        h.docker.mark("prune-fail");
+        let (status, _, body) = h
+            .send(post_json(
+                "/api/disk/prune",
+                r#"{"target":"containers"}"#,
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("fake prune failure"));
     }
 }
