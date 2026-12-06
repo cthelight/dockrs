@@ -1255,12 +1255,13 @@ pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoRespons
     // Overlay the collector's latest sample: a cache read is instant, so
     // the status poll never waits on `compose stats` (which takes a second
     // or two per stack). Empty until the collector has a fresh sample.
-    // Only stacks with something running are overlaid: a just-stopped
-    // stack's last sample would otherwise linger for up to a collector
-    // tick (or longer, while `compose stats` keeps erroring), showing
-    // usage for containers that are no longer up.
+    // Only stacks with something up are overlaid (`up` counts the still-
+    // starting/unhealthy containers too — the collector samples those): a
+    // just-stopped stack's last sample would otherwise linger for up to a
+    // collector tick (or longer, while `compose stats` keeps erroring),
+    // showing usage for containers that are no longer up.
     for status in &mut out {
-        if status.running > 0
+        if status.up > 0
             && let Some(stats) = latest_usage(&state, &status.name)
         {
             status.stats = stats;
@@ -2265,6 +2266,8 @@ esac
     /// - `stats-fail`: the stats endpoint answers 409 (container stopped).
     /// - `stopped`: the list reports every container exited (no running
     ///   ones to sample), simulating a stopped stack.
+    /// - `starting`: the list reports every container up with its health
+    ///   check still starting, simulating a freshly launched stack.
     /// - `term-close`: the fake TTY shell exits right after its banner
     ///   instead of echoing, so the exit-code path can be observed.
     ///
@@ -2421,6 +2424,8 @@ esac
                 )
             } else if dir.join("stopped").exists() {
                 ("HTTP/1.1 200 OK", stopped_list_body())
+            } else if dir.join("starting").exists() {
+                ("HTTP/1.1 200 OK", starting_list_body())
             } else {
                 ("HTTP/1.1 200 OK", running_list_body())
             }
@@ -2583,6 +2588,38 @@ esac
                 "Image": "db:latest",
                 "State": "exited",
                 "Status": "Exited (0) a minute ago",
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "db",
+                },
+            },
+        ])
+        .to_string()
+    }
+
+    /// The `starting` fixture: both containers up, health checks not yet
+    /// passing — the intermediate state between stopped and running.
+    fn starting_list_body() -> String {
+        json!([
+            {
+                "Id": "ctrweb",
+                "Names": ["/ctrweb"],
+                "Image": "web:latest",
+                "State": "running",
+                "Status": "Up 2 seconds (starting)",
+                "Health": {"Status": "starting"},
+                "Labels": {
+                    "com.docker.compose.project": "faketest",
+                    "com.docker.compose.service": "web",
+                },
+            },
+            {
+                "Id": "ctrdb",
+                "Names": ["/ctrdb"],
+                "Image": "db:latest",
+                "State": "running",
+                "Status": "Up 2 seconds (starting)",
+                "Health": {"Status": "starting"},
                 "Labels": {
                     "com.docker.compose.project": "faketest",
                     "com.docker.compose.service": "db",
@@ -3608,6 +3645,31 @@ esac
             "stats only inside the collector, for the one running container: {:?}",
             h.docker.log()
         );
+    }
+
+    /// A freshly launched stack whose health checks haven't passed reports
+    /// the intermediate `starting` state — up but not running, and far
+    /// from stopped — with the up-but-unhealthy containers counted in `up`
+    /// so stop/terminal stay available.
+    #[tokio::test]
+    async fn stacks_report_starting_while_health_checks_settle() {
+        let h = Harness::new();
+        h.docker.mark("starting");
+        let (status, _, body) = h.send(request(Method::GET, "/api/stacks", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let s = &v.as_array().unwrap()[0];
+        assert_eq!(s["name"], "faketest");
+        assert_eq!(s["state"], "starting");
+        assert_eq!(s["running"], 0);
+        assert_eq!(s["up"], 2);
+        assert_eq!(s["containers"], 2);
+        let services = s["services"].as_array().unwrap();
+        for sv in services {
+            assert_eq!(sv["up"], 1);
+            assert_eq!(sv["running"], 0);
+            assert_eq!(sv["states"], json!(["starting"]));
+        }
     }
 
     /// The list endpoint serves repeated polls from the status cache — no

@@ -430,6 +430,7 @@ function updateMeta() {
 function stackState(s) {
   if (s.state === "running") return { cls: "running", label: "running" };
   if (s.state === "partial") return { cls: "partial", label: `${s.running}/${s.containers} up` };
+  if (s.state === "starting") return { cls: "starting", label: "starting" };
   if (s.state === "stopped") return { cls: "stopped", label: "stopped" };
   return { cls: "unknown", label: "unknown" };
 }
@@ -487,7 +488,7 @@ function updateCard(el, s) {
   }
   cardSigs.set(el, parts);
   if (!prev || prev.cls !== parts.cls) {
-    el.classList.remove("state-running", "state-partial", "state-stopped", "state-unknown");
+    el.classList.remove("state-running", "state-partial", "state-starting", "state-stopped", "state-unknown");
     el.classList.add(parts.cls);
   }
   const head = el.querySelector(".card-head");
@@ -549,8 +550,11 @@ function actionBtn(s, act) {
   }
   const key = s.name + "|" + act;
   let disabled = false;
-  if (act === "start") disabled = s.state === "running";
-  if (act === "stop") disabled = s.running === 0;
+  // Start is pointless when every container of the stack is up — including
+  // the still-starting/unhealthy ones (gated on `up`, not the healthy-only
+  // `running`); stop works whenever anything is up.
+  if (act === "start") disabled = s.containers > 0 && s.up === s.containers;
+  if (act === "stop") disabled = s.up === 0;
   // Restart is never disabled: the server falls back to `up -d` when there
   // is nothing running, so it also starts a stopped stack.
   if (act === "down") disabled = s.containers === 0;
@@ -567,23 +571,25 @@ function actionBtn(s, act) {
 /* Shared gating for the per-service action buttons — the detail page's
    chips, the overview rows' hover icons, and the row menu all disable by
    the same rules: start is pointless when every container of the service
-   is up, stop when none is running, restart always works (the server
+   is up, stop when none is up, restart always works (the server
    brings a service up when it has no containers), services the compose
    file doesn't define can't act — and nothing can act while compose is
    confirmed missing or the server is unreachable. */
 function svcActDisabled(sv, act) {
   if (!sv.defined || composeAvailable === false || apiFailed) return true;
-  if (act === "start") return sv.containers > 0 && sv.running === sv.containers;
-  if (act === "stop") return sv.running === 0;
+  // `up` counts the still-starting/unhealthy containers too, so neither
+  // action is gated out while a service is up but not yet healthy.
+  if (act === "start") return sv.containers > 0 && sv.up === sv.containers;
+  if (act === "stop") return sv.up === 0;
   return false;
 }
 
 /* The terminal is the one per-service action that needs no compose CLI
    (the server execs over the Docker API) — a missing compose doesn't gate
-   it; a running container does (and, like the other actions, the service
+   it; an up container does (and, like the other actions, the service
    must be defined). */
 function svcTermDisabled(sv) {
-  return !(sv.running > 0 && sv.defined && !apiFailed);
+  return !(sv.up > 0 && sv.defined && !apiFailed);
 }
 
 /* One per-service action button — the detail page's chips and the
@@ -608,7 +614,7 @@ function svcTermBtn(s, sv) {
    into the terminal. Not a compose action (no job, no compose CLI): it
    opens the terminal flow, which asks which service when the stack has a
    choice and goes straight in when there is exactly one. Services count
-   exactly as they do on the chips (defined, something running). */
+   exactly as they do on the chips (defined, something up). */
 function detailTermBtn(s) {
   const svc = attachableServices(s);
   const disabled = apiFailed || svc.length === 0;
@@ -875,10 +881,10 @@ function renderDetail() {
     // The stream may have been waiting for this stack to show up in polls.
     if (logsPhase === "waiting") startLogStream();
     // Or it ended when the stack went down: resume once containers are
-    // running again (gated, so a dying `logs -f` can't respawn every tick).
+    // up again (gated, so a dying `logs -f` can't respawn every tick).
     else if (
       logsPhase === "ended" &&
-      s.running > 0 &&
+      s.up > 0 &&
       Date.now() - logEndedAt >= LOG_END_RESUME_MS
     )
       startLogStream();
@@ -1635,11 +1641,12 @@ function retintTerminal() {
 /* ----- stack-level entry: which service? ----- */
 
 /* Services of `s` whose container can be attached to — the same gating as
-   the chip's terminal button: defined in compose and something running.
+   the chip's terminal button: defined in compose and something up (the
+   server execs into Docker-running containers, starting or not).
    (Server reachability is the callers' concern: the button disables on
    apiFailed, the dialog reports a probe failure inline.) */
 function attachableServices(s) {
-  return (s && s.services ? s.services : []).filter((sv) => sv.running > 0 && sv.defined);
+  return (s && s.services ? s.services : []).filter((sv) => sv.up > 0 && sv.defined);
 }
 
 function termSvcOpen() {

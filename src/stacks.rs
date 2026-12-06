@@ -715,6 +715,11 @@ impl ServiceAction {
 pub enum StackState {
     Running,
     Partial,
+    /// Up, but not (fully) healthy: every container runs while its health
+    /// check is still settling or failing. The amber intermediate between
+    /// launching a stack and having it running — without it such stacks
+    /// read as stopped until the first healthy poll.
+    Starting,
     Stopped,
     Unknown,
 }
@@ -735,6 +740,10 @@ pub struct ServiceStatus {
     pub image: Option<String>,
     pub containers: u32,
     pub running: u32,
+    /// Containers Docker reports as running — `running` plus the up-but-
+    /// not-healthy `starting`/`unhealthy` ones. Actions that make sense
+    /// while a container is up (stop, terminal) gate on this count.
+    pub up: u32,
     /// One entry per container: "running", "exited", "unhealthy", …
     pub states: Vec<String>,
 }
@@ -745,6 +754,9 @@ pub struct StackStatus {
     pub state: StackState,
     pub services: Vec<ServiceStatus>,
     pub running: u32,
+    /// Containers Docker reports as running — `running` plus the up-but-
+    /// not-healthy `starting`/`unhealthy` ones (see `ServiceStatus::up`).
+    pub up: u32,
     pub containers: u32,
     /// True when any service defines a `build:` section — the detail page
     /// shows a Build action for such stacks.
@@ -865,9 +877,10 @@ pub async fn load_config(cmd: &ComposeCmd, stack: &Stack) -> Option<StackConfig>
 ///
 /// A container counts toward `running` only when its display state is
 /// exactly `running` — `unhealthy` and `starting` containers are up but
-/// not healthy, and the old compose-based aggregation never counted them.
-/// Containers without a service label are skipped (they cannot be placed
-/// on a service row).
+/// not healthy; they count toward `up` instead. A stack whose containers
+/// are all up but none healthy reports the intermediate `starting` state
+/// rather than `stopped`. Containers without a service label are skipped
+/// (they cannot be placed on a service row).
 ///
 /// Usage is deliberately *not* part of this: it belongs to the background
 /// collector (see `api::collect_tick`), and the list endpoint overlays
@@ -894,15 +907,23 @@ pub fn aggregate_status(
         if c.state == "running" {
             services[i].running += 1;
         }
+        if c.running {
+            services[i].up += 1;
+        }
         services[i].states.push(c.state.clone());
     }
 
     let running: u32 = services.iter().map(|s| s.running).sum();
+    let up: u32 = services.iter().map(|s| s.up).sum();
     let total: u32 = services.iter().map(|s| s.containers).sum();
     let state = if services.is_empty() {
         StackState::Unknown
     } else if total > 0 && running == total {
         StackState::Running
+    } else if running == 0 && up > 0 {
+        // Up, but no container has passed its health check yet — the
+        // intermediate state, not "stopped".
+        StackState::Starting
     } else if running == 0 {
         StackState::Stopped
     } else {
@@ -914,6 +935,7 @@ pub fn aggregate_status(
         state,
         services,
         running,
+        up,
         containers: total,
         buildable: config.buildable,
         // Filled in by the list endpoint from the collector's cache; see
@@ -932,6 +954,7 @@ pub fn unknown_status(name: &str) -> StackStatus {
         state: StackState::Unknown,
         services: Vec::new(),
         running: 0,
+        up: 0,
         containers: 0,
         buildable: false,
         stats: Vec::new(),
@@ -955,6 +978,7 @@ fn slot(
         image: None,
         containers: 0,
         running: 0,
+        up: 0,
         states: Vec::new(),
     });
     index.insert(name.to_string(), i);
@@ -1412,7 +1436,9 @@ mod tests {
         assert!(parse_config_json(r#"{"name":"ft"}"#).is_none()); // no services key
     }
 
-    /// An engine-reported container of the `ft` project.
+    /// An engine-reported container of the `ft` project. The `running`
+    /// flag mirrors `engine::from_summary`: Docker-level up-ness, true for
+    /// `running` as well as the up-but-unhealthy `starting`/`unhealthy`.
     fn info(service: Option<&str>, state: &str) -> engine::ContainerInfo {
         engine::ContainerInfo {
             id: format!("id-{}", service.unwrap_or("none")),
@@ -1420,7 +1446,7 @@ mod tests {
             service: service.map(str::to_string),
             project: Some("ft".to_string()),
             state: state.to_string(),
-            running: state == "running",
+            running: matches!(state, "running" | "starting" | "unhealthy"),
         }
     }
 
@@ -1447,6 +1473,7 @@ mod tests {
         let s = aggregate_status("ft", &cfg, &containers);
         assert_eq!(s.state, StackState::Partial);
         assert_eq!(s.running, 1);
+        assert_eq!(s.up, 1); // the exited container is not up
         assert_eq!(s.containers, 2);
         // Defined services keep their slots even with no container.
         assert_eq!(s.services.len(), 2);
@@ -1492,17 +1519,33 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_unhealthy_and_starting_do_not_count_as_running() {
+    fn aggregate_unhealthy_and_starting_report_the_starting_state() {
         let cfg = config_of(&["web", "db"]);
         let containers = [info(Some("web"), "unhealthy"), info(Some("db"), "starting")];
         let s = aggregate_status("ft", &cfg, &containers);
-        // Up but not healthy: containers exist, none counts as running —
-        // strict parity with the compose-based aggregation.
-        assert_eq!(s.state, StackState::Stopped);
+        // Up but not healthy: nothing counts as running, yet the stack is
+        // far from stopped — the amber intermediate state.
+        assert_eq!(s.state, StackState::Starting);
         assert_eq!(s.containers, 2);
         assert_eq!(s.running, 0);
+        assert_eq!(s.up, 2);
+        assert_eq!(s.services[0].up, 1);
+        assert_eq!(s.services[1].up, 1);
         assert_eq!(s.services[0].states, ["unhealthy"]);
         assert_eq!(s.services[1].states, ["starting"]);
+    }
+
+    #[test]
+    fn aggregate_healthy_plus_starting_is_partial_with_both_up() {
+        let cfg = config_of(&["web"]);
+        let containers = [info(Some("web"), "running"), info(Some("web"), "starting")];
+        let s = aggregate_status("ft", &cfg, &containers);
+        // One healthy, one still settling: partial — but both count up,
+        // so stop/terminal stay available for the settling one.
+        assert_eq!(s.state, StackState::Partial);
+        assert_eq!(s.running, 1);
+        assert_eq!(s.up, 2);
+        assert_eq!(s.services[0].up, 2);
     }
 
     #[test]
@@ -1552,6 +1595,7 @@ mod tests {
         assert_eq!(s.state, StackState::Unknown);
         assert!(s.services.is_empty());
         assert_eq!(s.running, 0);
+        assert_eq!(s.up, 0);
         assert_eq!(s.containers, 0);
         assert!(!s.buildable);
         assert!(s.stats.is_empty());
