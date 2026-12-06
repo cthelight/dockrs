@@ -2162,7 +2162,7 @@ esac
         // The container logs follow-stream hijacks the connection too:
         // 200 + multiplexed frames, held open until the client hangs up.
         if request_line.contains("/containers/") && request_line.contains("/logs") {
-            serve_container_logs(stream).await;
+            serve_container_logs(stream, &request_line).await;
             return;
         }
 
@@ -2233,7 +2233,12 @@ esac
     /// The hold loop drips a zero-length frame every second — a keepalive
     /// that also fails once the client has hung up, ending the task with
     /// the connection.
-    async fn serve_container_logs(mut stream: tokio::net::UnixStream) {
+    ///
+    /// Like the daemon, the request's `tail` decides the history: `tail=0`
+    /// (the hub's re-attach of an already-tailed container) gets follow-only
+    /// — no history frames — which is what lets the tests observe that a
+    /// restart doesn't re-inject it.
+    async fn serve_container_logs(mut stream: tokio::net::UnixStream, request_line: &str) {
         let head =
             "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.docker.multiplexed-stream\r\n\r\n";
         if stream.write_all(head.as_bytes()).await.is_err() {
@@ -2247,12 +2252,14 @@ esac
             (1, "fake split "),
             (1, "line two\n"),
         ];
-        for (kind, payload) in frames {
-            let mut frame = vec![kind, 0, 0, 0];
-            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            frame.extend_from_slice(payload.as_bytes());
-            if stream.write_all(&frame).await.is_err() {
-                return;
+        if !request_line.contains("tail=0") {
+            for (kind, payload) in frames {
+                let mut frame = vec![kind, 0, 0, 0];
+                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame.extend_from_slice(payload.as_bytes());
+                if stream.write_all(&frame).await.is_err() {
+                    return;
+                }
             }
         }
         loop {
@@ -4074,6 +4081,80 @@ esac
             h.docker.log().iter().all(|l| !l.contains("/logs")),
             "{:?}",
             h.docker.log()
+        );
+    }
+
+    /// A restarted container must not re-flood the stream with its history.
+    /// The hub injects a container's history once per generation (the first
+    /// attach tails it in; a re-attach after the container comes back up
+    /// follows only fresh lines). Re-tailing on every re-attach would push
+    /// the same lines into the ring — and into every open pane — a second
+    /// time on each restart, burying everything else under a wall of stale
+    /// output.
+    #[tokio::test]
+    async fn reattaching_a_tailed_container_does_not_reflood_its_history() {
+        let h = Harness::new();
+        let (status, _, body) = open_logs(&h, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+
+        // First attach: the container's history streams into the ring once.
+        let mut acc = String::new();
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            if acc.contains("fake split line two") {
+                break;
+            }
+            tokio::select! {
+                chunk = stream.next() => match chunk {
+                    Some(Ok(bytes)) => acc.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Err(e)) => panic!("log stream errored: {e}"),
+                    None => panic!("log stream ended before the history arrived; got: {acc}"),
+                },
+                () = &mut deadline => panic!("the history never arrived; got: {acc}"),
+            }
+        }
+        assert_eq!(
+            acc.matches("fake log line").count(),
+            1,
+            "the first attach injects the history once: {acc}"
+        );
+
+        // The stack stops and comes back up. The marker plus a notify stand
+        // in for what the supervisor observes on its own: the first rescan
+        // cancels the fetcher (nothing running), the second spawns its
+        // replacement — which must follow only fresh lines.
+        h.mark_stopped();
+        h.state.hub("faketest").notify_changed();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await; // the cancel lands
+        h.docker.unmark("stopped");
+        h.state.hub("faketest").notify_changed();
+
+        // The fake drips nothing but zero-length keepalives after a
+        // follow-only attach, so quiet is the expected outcome; the window
+        // only has to be long enough for a wrongful re-tail to show up.
+        let idle = tokio::time::sleep(std::time::Duration::from_secs(3));
+        tokio::pin!(idle);
+        loop {
+            tokio::select! {
+                chunk = stream.next() => match chunk {
+                    Some(Ok(bytes)) => acc.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Err(e)) => panic!("log stream errored: {e}"),
+                    None => break,
+                },
+                () = &mut idle => break,
+            }
+        }
+        assert_eq!(
+            acc.matches("fake log line").count(),
+            1,
+            "the restart must not re-inject the history: {acc}"
+        );
+        assert_eq!(
+            acc.matches("fake stderr note").count(),
+            1,
+            "neither may the stderr history: {acc}"
         );
     }
 

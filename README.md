@@ -227,7 +227,10 @@ scratch. Action output is seeded even when it has aged out of the tail
 window (and survives the idle teardown that drops container logs): it
 has no source to re-tail from, so the hub keeps the most recent of it
 rather than let a long-running stream scroll an action's output out of
-reach. `?service=` narrows the stream to one service; action output
+reach. Each container's history is injected once per hub generation —
+a fetcher re-attaching after a restart follows only fresh lines — so a
+restart can't flood every pane with a wall of stale duplicates.
+`?service=` narrows the stream to one service; action output
 always passes, being the stack's own output.
 
 ## File editor

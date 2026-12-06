@@ -14,7 +14,12 @@
 //! - **Resilience.** Containers restart and get replaced mid-action, and
 //!   a daemon hiccup ends a follow-stream early. Fetchers retry errored
 //!   streams with a backoff, and the supervisor re-scans periodically (and
-//!   on demand, after an action) so replacements are picked up.
+//!   on demand, after an action) so replacements are picked up. A
+//!   container's history is injected into the ring **once per hub
+//!   generation**: a fetcher re-attaching after a restart follows only
+//!   fresh lines, so a restart can't re-flood every pane with history it
+//!   already carries (the reap re-arms the injection — a fresh generation
+//!   has dropped the history, and a new client deserves the context).
 //! - **One ring.** Every client sees the same buffer: a late joiner gets
 //!   the last lines and then live output. Action output is pushed straight
 //!   into the ring as it runs (the action layer holds a hub handle), so it
@@ -34,7 +39,7 @@
 //! ends on its own — a `: ping` comment every [`PING_EVERY`] of quiet
 //! keeps proxies (and the client's liveness check) honest.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -89,6 +94,13 @@ const RETRY: Duration = Duration::from_secs(1);
 /// history can't blow up the ring on join; the webui's tail request is the
 /// UX knob for "how much history do I want".
 const TAIL: &str = "500";
+
+/// Tail for a re-attach of a container whose history this hub generation
+/// has already injected: follow-only. Re-tailing the history would push
+/// the very lines already in the ring — and already on every open pane —
+/// a second time, flooding the stream with stale duplicates the moment a
+/// container restarts.
+const TAIL_FOLLOW_ONLY: &str = "0";
 
 /// Capacity of the live broadcast. Receivers that fall this far behind
 /// refill from the ring (which keeps far more) rather than showing a gap.
@@ -200,6 +212,13 @@ struct HubState {
     /// Wakes the supervisor for an immediate re-scan (after an action).
     wake: Notify,
     fetchers: Mutex<HashMap<String, Fetcher>>,
+    /// Containers whose history this hub generation has already injected
+    /// into the ring. A fetcher re-attaching one of these follows only
+    /// fresh lines ([`TAIL_FOLLOW_ONLY`]) instead of re-tailing history
+    /// every open pane has already seen. Cleared by the reap: a fresh
+    /// generation has dropped the container lines, and its next attach is
+    /// the only path back to the context.
+    tailed: Mutex<HashSet<String>>,
     /// True when no supervisor is running. CAS'd dead→alive by
     /// `LogHub::ensure_supervisor` so racing connects start exactly one.
     supervisor_dead: AtomicBool,
@@ -235,6 +254,7 @@ impl LogHub {
                 last_client: Mutex::new(None),
                 wake: Notify::new(),
                 fetchers: Mutex::new(HashMap::new()),
+                tailed: Mutex::new(HashSet::new()),
                 supervisor_dead: AtomicBool::new(true), // nothing running yet
                 generation: AtomicU64::new(0),
             }),
@@ -486,6 +506,14 @@ impl LogHub {
         // hold their old seqs, and `accept`/`ring_since` compare seqs — a
         // reset would make the new lines look older than the kept ones.
         ring.retain(|l| l.action);
+        // Re-arm the history injection: the ring just dropped the container
+        // lines, so the next generation's attaches are the only way back to
+        // the context — a re-attach must re-inject it, not follow-only.
+        self.inner
+            .tailed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         true
     }
 
@@ -538,12 +566,23 @@ impl LogHub {
             let cancel = Cancel::new();
             let hub = self.clone();
             let fid = id.clone();
+            // First attach of this container in this generation injects its
+            // history; a re-attach (the container restarted) follows only
+            // fresh lines — the history is already in the ring and on every
+            // open pane.
+            let mut tailed = self.inner.tailed.lock().unwrap_or_else(|e| e.into_inner());
+            let tail = if tailed.insert(id.clone()) {
+                TAIL
+            } else {
+                TAIL_FOLLOW_ONLY
+            };
+            drop(tailed);
             // The task owns the original `cancel` (to await cancellation);
             // the map keeps a clone — both drive the same watch channel,
             // so a rescan cancel reaches the running fetcher.
             let fetcher_cancel = cancel.clone();
             let task = tokio::spawn(async move {
-                hub.follow(&fid, service.as_deref(), &cancel).await;
+                hub.follow(&fid, service.as_deref(), tail, &cancel).await;
             });
             fetchers.insert(
                 id,
@@ -556,10 +595,11 @@ impl LogHub {
     }
 
     /// Follow one container's log stream into the hub until it ends or is
-    /// cancelled, retrying errored streams with a backoff.
-    async fn follow(&self, id: &str, service: Option<&str>, cancel: &Cancel) {
+    /// cancelled, retrying errored streams with a backoff. `tail` is the
+    /// history window the rescan picked for this attach (see its comment).
+    async fn follow(&self, id: &str, service: Option<&str>, tail: &str, cancel: &Cancel) {
         loop {
-            match self.tail_one(id, service, cancel).await {
+            match self.tail_one(id, service, tail, cancel).await {
                 TailOutcome::Retry => {
                     tokio::select! {
                         () = cancel.cancelled() => return,
@@ -571,8 +611,17 @@ impl LogHub {
         }
     }
 
-    /// Read one container's log stream into the hub.
-    async fn tail_one(&self, id: &str, service: Option<&str>, cancel: &Cancel) -> TailOutcome {
+    /// Read one container's log stream into the hub. `tail` is the history
+    /// window for this attach (`"0"` = follow-only): a retry re-reads with
+    /// the same window, so it never duplicates what the hub already pushed
+    /// either.
+    async fn tail_one(
+        &self,
+        id: &str,
+        service: Option<&str>,
+        tail: &str,
+        cancel: &Cancel,
+    ) -> TailOutcome {
         let Some(engine) = self.inner.engine.as_ref() else {
             return TailOutcome::Stop;
         };
@@ -581,7 +630,7 @@ impl LogHub {
             .stdout(true)
             .stderr(true)
             .timestamps(false)
-            .tail(TAIL)
+            .tail(tail)
             .build();
         let mut stream = engine.docker().logs(id, Some(opts));
         // Log writes can split a line across chunks (or pack several into
@@ -589,9 +638,9 @@ impl LogHub {
         // buffered per stream (stdout/stderr separately: a stderr chunk
         // must not join a half-read stdout line) and only decoded once a
         // newline completes the line. A trailing partial line at stream end
-        // is dropped, not flushed: the retry path re-tails from history,
-        // and flushing here would duplicate it when the re-tail delivers
-        // the completed line.
+        // is dropped, not flushed: a retry with a history window re-tails
+        // it, and flushing here would duplicate it when the re-tail
+        // delivers the completed line.
         let mut stdout_buf: Vec<u8> = Vec::new();
         let mut stderr_buf: Vec<u8> = Vec::new();
         loop {
