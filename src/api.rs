@@ -230,6 +230,14 @@ const COMPOSE_REPROBE_SECS: u64 = 30;
 /// errors still recover on their own. Same shape as `COMPOSE_REPROBE_SECS`.
 const CONFIG_FAIL_BACKOFF_MS: u64 = 30_000;
 
+/// Cap on concurrent `compose config` loads. A cold start — or changes
+/// across the whole tree — makes every stack a fingerprint miss at once;
+/// uncapped, that's N stacks spawning N compose processes simultaneously,
+/// each a Go binary with its own RSS spike, thrashing the small machines
+/// this app targets. The status aggregation doesn't care about order, so
+/// queueing the spawns is free.
+const MAX_CONFIG_LOADS: usize = 4;
+
 /// Re-probes for `docker compose` in the background when it wasn't available
 /// at startup, so installing Docker later doesn't require a restart. The task
 /// resolves as soon as compose appears; while it's still missing it retries at
@@ -511,6 +519,14 @@ async fn sample_statuses_with(
                 }
                 None => match state.compose() {
                     Some(cmd) => {
+                        // Bounded fan-out: a burst of cache misses queues
+                        // here instead of spawning a compose process per
+                        // stack at once (see `MAX_CONFIG_LOADS`).
+                        let _permit = state
+                            .config_loads
+                            .acquire()
+                            .await
+                            .expect("config-load semaphore never closes");
                         let computed = stacks::load_config(&cmd, &stack).await;
                         let failed = computed.is_none();
                         (computed.clone().unwrap_or_default(), computed, failed)
@@ -800,6 +816,8 @@ pub struct AppState {
     /// Length of the failure-backoff window — `CONFIG_FAIL_BACKOFF_MS` in
     /// production; tests shrink or zero it to observe expiry.
     config_fail_backoff_ms: AtomicU64,
+    /// Gates concurrent `compose config` spawns (see `MAX_CONFIG_LOADS`).
+    config_loads: tokio::sync::Semaphore,
     /// Per-stack usage history gathered by the background collector
     /// (`spawn_collector`): stack name → recent samples. Status and
     /// stats requests read from here and never sample themselves.
@@ -840,6 +858,7 @@ impl AppState {
             defined_cache: Mutex::new(HashMap::new()),
             config_fail: Mutex::new(HashMap::new()),
             config_fail_backoff_ms: AtomicU64::new(CONFIG_FAIL_BACKOFF_MS),
+            config_loads: tokio::sync::Semaphore::new(MAX_CONFIG_LOADS),
             stats_cache: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(HashMap::new()),
             // Active from the moment of construction: the collectors'
@@ -3774,6 +3793,69 @@ esac
         std::fs::write(h.stack_dir.join("compose.yml"), "services:\n  web:\n").unwrap();
         h.collect().await;
         assert_eq!(spawn_count(), 3, "a compose edit must clear the backoff");
+    }
+
+    /// A burst of config-cache misses (cold start, or a `touch` across the
+    /// whole tree) must not spawn one compose process per stack at once:
+    /// the loads run with bounded parallelism — overlapping, but never past
+    /// the cap.
+    #[tokio::test]
+    async fn config_loads_run_with_bounded_parallelism() {
+        let h = Harness::new();
+        // Eight more stacks, so one sampling pass fans out over nine
+        // cold misses.
+        let stacks_dir = h._tmp.path().join("stacks");
+        for i in 0..8 {
+            let dir = stacks_dir.join(format!("s{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("compose.yml"), "services:\n  web:\n").unwrap();
+        }
+        // A slow compose that brackets each run with a start/end event;
+        // the failure is fine — only the concurrency is measured.
+        let events = h._tmp.path().join("config-events.log");
+        let script = h._tmp.path().join("slow-compose.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 's\\n' >> '{}'\nsleep 0.3\nprintf 'e\\n' >> '{}'\nexit 1\n",
+                events.display(),
+                events.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        h.state.set_compose(stacks::ComposeCmd::new(
+            script.to_str().unwrap(),
+            Vec::new(),
+            "v9.9.9-slow",
+        ));
+
+        // One sampling pass over all nine stacks: every one a miss.
+        let found = h.state.discover();
+        assert_eq!(found.len(), 9);
+        sample_statuses_with(&h.state, &found, Arc::new(Vec::new())).await;
+
+        // Concurrency from the interleaved start/end log: genuinely
+        // parallel (a serialized regression would show depth 1), but never
+        // past the cap.
+        let mut depth = 0i32;
+        let mut max = 0;
+        for line in std::fs::read_to_string(&events).unwrap().lines() {
+            if line == "s" {
+                depth += 1;
+                max = max.max(depth);
+            } else {
+                depth -= 1;
+            }
+        }
+        assert!(
+            max <= MAX_CONFIG_LOADS as i32,
+            "parallelism exceeded the cap: {max}"
+        );
+        assert!(max >= 2, "loads must actually overlap, saw depth {max}");
     }
 
     #[tokio::test]
