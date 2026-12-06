@@ -913,7 +913,9 @@ pub fn compose_fingerprint(stack: &Stack) -> Fingerprint {
 /// `None` when the call failed (compose missing, bad file, timeout, or
 /// unparseable output) — callers treat that as "unknown" and do not cache
 /// it, so a transient error doesn't stick around until the compose file
-/// changes.
+/// changes. Callers back off before retrying a failure for the same files,
+/// so a permanently broken file doesn't re-spawn compose every poll
+/// (see `CONFIG_FAIL_BACKOFF_MS` in the API layer).
 pub async fn load_config(cmd: &ComposeCmd, stack: &Stack) -> Option<StackConfig> {
     let cfg_args = [
         "config".to_string(),

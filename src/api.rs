@@ -219,6 +219,17 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// second.
 const COMPOSE_REPROBE_SECS: u64 = 30;
 
+/// How long a *failed* `compose config` load is not retried for the same
+/// compose files. Successes are cached per fingerprint, but a failure was
+/// deliberately not cached (a transient error shouldn't stick around) —
+/// which, for a *permanently* broken compose file, meant re-spawning the
+/// compose process every collector pass forever: measured in seconds of
+/// wall time and tens of MB of RSS per stack on the small machines this
+/// app targets. The failure is now remembered (per fingerprint, see
+/// `AppState::config_fail`) and retried only after this window; transient
+/// errors still recover on their own. Same shape as `COMPOSE_REPROBE_SECS`.
+const CONFIG_FAIL_BACKOFF_MS: u64 = 30_000;
+
 /// Re-probes for `docker compose` in the background when it wasn't available
 /// at startup, so installing Docker later doesn't require a restart. The task
 /// resolves as soon as compose appears; while it's still missing it retries at
@@ -488,17 +499,26 @@ async fn sample_statuses_with(
         handles.push(tokio::spawn(async move {
             // Cache hit: the cached definitions stand. Miss: recompute via
             // compose when available; a failed recompute yields the empty
-            // definition, deliberately not cached.
-            let (cfg, to_cache) = match defined {
-                Some(d) => (d, None),
-                None => {
-                    let computed = match state.compose() {
-                        Some(cmd) => stacks::load_config(&cmd, &stack).await,
-                        None => None,
-                    };
-                    let d = computed.clone().unwrap_or_default();
-                    (d, computed)
+            // definition, deliberately not cached — but *remembered*, so a
+            // permanently broken compose file doesn't re-spawn the process
+            // on every pass (see `CONFIG_FAIL_BACKOFF_MS`).
+            let (cfg, to_cache, failed) = match defined {
+                Some(d) => (d, None, false),
+                None if state.config_backed_off(&stack, &fp) => {
+                    // Recently failed for exactly these files: report the
+                    // empty definition without spawning anything.
+                    (stacks::StackConfig::default(), None, false)
                 }
+                None => match state.compose() {
+                    Some(cmd) => {
+                        let computed = stacks::load_config(&cmd, &stack).await;
+                        let failed = computed.is_none();
+                        (computed.clone().unwrap_or_default(), computed, failed)
+                    }
+                    // No compose installed: nothing spawned, nothing to
+                    // back off — the re-probe loop's business, not this.
+                    None => (stacks::StackConfig::default(), None, false),
+                },
             };
             let mine: Vec<engine::ContainerInfo> = containers
                 .iter()
@@ -506,7 +526,7 @@ async fn sample_statuses_with(
                 .cloned()
                 .collect();
             let status = stacks::aggregate_status(&stack.name, &cfg, &mine);
-            (stack, fp, status, to_cache)
+            (stack, fp, status, to_cache, failed)
         }));
     }
 
@@ -521,15 +541,19 @@ async fn sample_statuses_with(
 
     let now = now_ms();
     let mut fresh = Vec::new();
+    let mut failed = Vec::new();
     let mut out = Vec::with_capacity(sampled.len());
     {
         let mut cache = state
             .status_cache
             .lock()
             .expect("status cache mutex poisoned");
-        for (stack, fp, status, to_cache) in sampled {
+        for (stack, fp, status, to_cache, cfg_failed) in sampled {
             if let Some(defined) = to_cache {
                 fresh.push((stack.name.clone(), fp.clone(), defined));
+            }
+            if cfg_failed {
+                failed.push((stack.name.clone(), fp.clone()));
             }
             cache.insert(
                 stack.name.clone(),
@@ -543,6 +567,9 @@ async fn sample_statuses_with(
         }
     }
     state.update_defined_cache(fresh);
+    for (name, fp) in failed {
+        state.note_config_failure(&name, fp);
+    }
     out
 }
 
@@ -763,6 +790,16 @@ pub struct AppState {
     /// skip the config spawn while the fingerprint (compose file paths +
     /// mtimes) is unchanged — see `stacks::compose_fingerprint`.
     defined_cache: Mutex<HashMap<String, (stacks::Fingerprint, stacks::StackConfig)>>,
+    /// Per-stack record of the last *failed* `compose config` load: stack
+    /// name → (fingerprint it failed for, when it failed). A fingerprint
+    /// match within the backoff window skips the re-spawn — see
+    /// `CONFIG_FAIL_BACKOFF_MS`. Entries are only consulted when the
+    /// defined cache misses for the same fingerprint, and `prune_caches`
+    /// drops them with the rest.
+    config_fail: Mutex<HashMap<String, (stacks::Fingerprint, u64)>>,
+    /// Length of the failure-backoff window — `CONFIG_FAIL_BACKOFF_MS` in
+    /// production; tests shrink or zero it to observe expiry.
+    config_fail_backoff_ms: AtomicU64,
     /// Per-stack usage history gathered by the background collector
     /// (`spawn_collector`): stack name → recent samples. Status and
     /// stats requests read from here and never sample themselves.
@@ -801,6 +838,8 @@ impl AppState {
             hubs: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(0),
             defined_cache: Mutex::new(HashMap::new()),
+            config_fail: Mutex::new(HashMap::new()),
+            config_fail_backoff_ms: AtomicU64::new(CONFIG_FAIL_BACKOFF_MS),
             stats_cache: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(HashMap::new()),
             // Active from the moment of construction: the collectors'
@@ -996,6 +1035,29 @@ impl AppState {
         Some(defined.services.iter().any(|s| s.name == service))
     }
 
+    /// Whether a config load for this stack recently *failed* for exactly
+    /// these files: within the backoff window the caller skips the re-spawn
+    /// and reports the empty definition (see `CONFIG_FAIL_BACKOFF_MS`).
+    /// Fingerprint-scoped, so editing the compose files clears the backoff
+    /// immediately — the fix is picked up on the next pass, not after 30 s.
+    fn config_backed_off(&self, stack: &stacks::Stack, fp: &stacks::Fingerprint) -> bool {
+        let fails = self.config_fail.lock().expect("config_fail mutex poisoned");
+        fails.get(&stack.name).is_some_and(|(ffp, at)| {
+            ffp == fp
+                && now_ms().saturating_sub(*at)
+                    < self.config_fail_backoff_ms.load(Ordering::Relaxed)
+        })
+    }
+
+    /// Record a failed config load so `config_backed_off` can gate the
+    /// retry. Keyed by fingerprint: a later failure for *different* files
+    /// replaces it, and a success (which populates the defined cache) makes
+    /// the entry unreachable rather than stale.
+    fn note_config_failure(&self, name: &str, fp: stacks::Fingerprint) {
+        let mut fails = self.config_fail.lock().expect("config_fail mutex poisoned");
+        fails.insert(name.to_string(), (fp, now_ms()));
+    }
+
     /// Record freshly computed definitions. Retention of vanished stacks
     /// is `prune_caches`' job (only full passes know the complete set).
     fn update_defined_cache(&self, fresh: Vec<(String, stacks::Fingerprint, stacks::StackConfig)>) {
@@ -1039,9 +1101,9 @@ impl AppState {
     }
 
     /// Drops cache entries for stacks that are no longer discovered, from
-    /// both the status and defined caches. Called with the full discovered
-    /// set (the list endpoint on every poll, the collector on every tick) —
-    /// partial sampling passes must not prune.
+    /// the status, defined, and config-failure caches. Called with the full
+    /// discovered set (the list endpoint on every poll, the collector on
+    /// every tick) — partial sampling passes must not prune.
     fn prune_caches(&self, found: &[stacks::Stack]) {
         let seen: std::collections::BTreeSet<String> =
             found.iter().map(|s| s.name.clone()).collect();
@@ -1056,6 +1118,8 @@ impl AppState {
             .lock()
             .expect("defined_cache mutex poisoned");
         defined.retain(|name, _| seen.contains(name));
+        let mut fails = self.config_fail.lock().expect("config_fail mutex poisoned");
+        fails.retain(|name, _| seen.contains(name));
     }
 }
 
@@ -3647,6 +3711,69 @@ esac
         let (status, _, _) = poll().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(h.docker.list_count(), 2);
+    }
+
+    /// A *failing* `compose config` — what a broken compose file looks like
+    /// to the collector — must not re-spawn the process on every pass: the
+    /// failure is negatively cached per fingerprint and retried only after
+    /// the backoff window, but never when the files change (a fix must not
+    /// wait out the window).
+    #[tokio::test]
+    async fn failed_config_loads_back_off_instead_of_respawning_forever() {
+        let h = Harness::new();
+        // A compose stand-in that logs every invocation and fails.
+        let spawns = h._tmp.path().join("broken-spawns.log");
+        let script = h._tmp.path().join("broken-compose.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' config >> '{}'\nexit 1\n",
+                spawns.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        h.state.set_compose(stacks::ComposeCmd::new(
+            script.to_str().unwrap(),
+            Vec::new(),
+            "v9.9.9-broken",
+        ));
+        let spawn_count = || {
+            std::fs::read_to_string(&spawns)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // First pass: the spawn happens, fails, and the failure is recorded
+        // against the current fingerprint.
+        h.collect().await;
+        assert_eq!(spawn_count(), 1);
+
+        // Immediately after: the defined cache still misses (the failure is
+        // not cached as definitions), but the backoff suppresses the
+        // re-spawn — the pass runs without touching compose at all.
+        h.collect().await;
+        h.collect().await;
+        assert_eq!(spawn_count(), 1, "the backoff must suppress the retry");
+
+        // Expired window: the retry proceeds — and failing again restarts
+        // the backoff.
+        h.state.config_fail_backoff_ms.store(0, Ordering::Relaxed);
+        h.collect().await;
+        assert_eq!(spawn_count(), 2);
+
+        // Fingerprint-scoped: with the full window back in effect, editing
+        // the compose files must clear the backoff, so a fix is picked up
+        // on the very next pass instead of waiting it out.
+        h.state
+            .config_fail_backoff_ms
+            .store(CONFIG_FAIL_BACKOFF_MS, Ordering::Relaxed);
+        std::fs::write(h.stack_dir.join("compose.yml"), "services:\n  web:\n").unwrap();
+        h.collect().await;
+        assert_eq!(spawn_count(), 3, "a compose edit must clear the backoff");
     }
 
     #[tokio::test]
