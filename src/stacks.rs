@@ -386,7 +386,10 @@ async fn run_cmd(
     // is dropped: `kill_on_drop` terminates the process, the pipes hit EOF,
     // and the detached drain tasks finish and drop their buffers.
     let (status, stdout, stderr) = tokio::time::timeout(timeout, async {
-        let status = child.wait().await.context("failed to wait for the command")?;
+        let status = child
+            .wait()
+            .await
+            .context("failed to wait for the command")?;
         let stdout = stdout_task.await.context("stdout reader failed")?;
         let stderr = stderr_task.await.context("stderr reader failed")?;
         anyhow::Ok((status, stdout, stderr))
