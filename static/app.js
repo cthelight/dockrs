@@ -472,15 +472,15 @@ function updateCard(el, s) {
     el.classList.add(parts.cls);
   }
   const head = el.querySelector(".card-head");
-  if (!prev || prev.head !== parts.head) head.innerHTML = parts.head;
+  if (!prev || prev.head !== parts.head) keepingFocus(head, () => { head.innerHTML = parts.head; });
   // The stats row is always shown (placeholder when there's nothing to
   // report), so every card keeps the same height.
   const stats = el.querySelector(".card-stats");
-  if (!prev || prev.stats !== parts.stats) stats.innerHTML = parts.stats;
+  if (!prev || prev.stats !== parts.stats) keepingFocus(stats, () => { stats.innerHTML = parts.stats; });
   const services = el.querySelector(".services");
-  if (!prev || prev.services !== parts.services) services.innerHTML = parts.services;
+  if (!prev || prev.services !== parts.services) keepingFocus(services, () => { services.innerHTML = parts.services; });
   const actions = el.querySelector(".card-actions");
-  if (!prev || prev.actions !== parts.actions) actions.innerHTML = parts.actions;
+  if (!prev || prev.actions !== parts.actions) keepingFocus(actions, () => { actions.innerHTML = parts.actions; });
 }
 
 /* Overview-card usage row: CPU and memory totals across the stack's
@@ -743,7 +743,8 @@ function renderDetailServices(s) {
     : '<span class="svc-none">no services discovered</span>';
   if (detailServicesSig === html) return;
   detailServicesSig = html;
-  $("detail-services").innerHTML = html;
+  const box = $("detail-services");
+  keepingFocus(box, () => { box.innerHTML = html; });
 }
 
 /* Rebuild the log service picker only when the service list actually
@@ -816,7 +817,7 @@ function renderSidebar() {
   }
   if (sidebarSig === html) return;
   sidebarSig = html;
-  list.innerHTML = html;
+  keepingFocus(list, () => { list.innerHTML = html; });
 }
 
 const DETAIL_ACTIONS = ["start", "stop", "restart", "update", "build", "down"];
@@ -854,7 +855,7 @@ function renderDetail() {
         .join("") + detailTermBtn(s);
     if (actionsSig !== actionsHtml) {
       actionsSig = actionsHtml;
-      actions.innerHTML = actionsHtml;
+      keepingFocus(actions, () => { actions.innerHTML = actionsHtml; });
     }
     renderDetailServices(s);
     syncLogsServiceOptions(s);
@@ -3028,6 +3029,38 @@ function restoreFocus(stack, act) {
   if (target && !target.disabled) target.focus();
 }
 
+/* Rewrites a region that may hold the focused element, carrying focus across
+   the replacement. Poll re-renders swap a subtree's markup when it changes —
+   the busy spinner flipping an action button, a status dot flipping a row —
+   and the browser drops focus with the old node, leaving keyboard users
+   tabbing through the whole page again after every poll tick. The focused
+   element's position inside the container is recorded (as a chain of
+   same-tag sibling indices), `rewrite` runs, and if focus actually landed
+   on <body> the element now sitting at that position gets it back. A
+   position that no longer exists simply stays unfocused — the old
+   behavior. (The file tree's toggle does the same for its row, on its own.) */
+function keepingFocus(container, rewrite) {
+  const active = document.activeElement;
+  if (!container.contains(active)) {
+    rewrite();
+    return;
+  }
+  const path = [];
+  for (let el = active; el && el !== container; el = el.parentElement) {
+    const sibs = Array.from(el.parentElement.children).filter((c) => c.tagName === el.tagName);
+    path.unshift([el.tagName, sibs.indexOf(el)]);
+  }
+  rewrite();
+  if (document.activeElement !== document.body) return; // focus was never lost
+  let el = container;
+  for (const [tag, idx] of path) {
+    const next = Array.from(el.children).filter((c) => c.tagName === tag)[idx];
+    if (!next) return;
+    el = next;
+  }
+  if (typeof el.focus === "function" && !el.disabled) el.focus();
+}
+
 function dialogPanel(overlay) {
   return overlay.querySelector('[role="dialog"], [role="alertdialog"]');
 }
@@ -3495,6 +3528,12 @@ $("logs-copy").addEventListener("click", () => {
     .filter(matchesLogEntry)
     .map((en) => en.text)
     .join("\n");
+  // An empty pane (or a filter matching nothing) has nothing to put on the
+  // clipboard — saying "copied" would have the user paste air somewhere.
+  if (!text) {
+    toast("No lines to copy", "ok");
+    return;
+  }
   navigator.clipboard
     .writeText(text)
     .then(
