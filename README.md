@@ -169,7 +169,7 @@ entirely; the first request resumes full-rate sampling within a tick.
 | Start   | `docker compose up -d --remove-orphans`             |
 | Stop    | `docker compose stop`                               |
 | Restart | `docker compose restart` (falls back to `up -d`)    |
-| Update  | `docker compose pull`, then `up -d --build --remove-orphans` |
+| Update  | `docker compose pull`, then `up -d --build --remove-orphans`; pull-only when nothing is running (never starts a stopped stack) |
 | Build   | `docker compose build` (detail page, buildable stacks only) |
 | Down    | `docker compose down --remove-orphans` (volumes kept; UI confirms first) |
 

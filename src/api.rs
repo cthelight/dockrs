@@ -1902,10 +1902,10 @@ mod tests {
     /// Writes a fake `docker compose` shell script: logs every invocation to
     /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
     /// dispatch sees the bare subcommand, then answers the subcommands
-    /// dockrs uses. `ps -q --all` (the restart probe) prints container IDs
-    /// only while the `qfile` marker exists; a bare `ps` now exits 1 —
-    /// status comes from the Engine API, so any `ps` call is a regression
-    /// and the failure makes it visible. `config --format json` answers
+    /// dockrs uses. `ps -q [--all]` (the restart and update probes) prints
+    /// container IDs only while the `qfile` marker exists; a bare `ps` now
+    /// exits 1 — status comes from the Engine API, so any `ps` call is a
+    /// regression and the failure makes it visible. `config --format json` answers
     /// with a fixed JSON document (web image-only, db buildable) and
     /// writes stderr noise around it — structured `time=…` log lines and a
     /// classic `WARN[…]` note — mimicking what real compose emits; dockrs
@@ -1952,7 +1952,8 @@ case "${{1:-}}" in
     ;;
   ps)
     if [ "${{2:-}}" = "-q" ]; then
-      # Restart probe: container IDs, but only if the marker file exists.
+      # Container probe (restart `--all`, update): container IDs, but
+      # only if the marker file exists.
       if [ -f '{qfile}' ]; then
         printf 'fakectr1\nfakectr2\n'
       fi
@@ -2460,8 +2461,9 @@ esac
         router: Router,
         stack_dir: PathBuf,
         log_path: PathBuf,
-        /// Marker file the fake's `ps -q --all` probe checks to decide
-        /// whether the stack has containers.
+        /// Marker file the fake's container probes (`ps -q [--all]` —
+        /// restart, update) check to decide whether the stack has
+        /// (running) containers.
         qfile: PathBuf,
         /// Marker file that makes the fake's stack actions exit 1.
         failfile: PathBuf,
@@ -2978,6 +2980,142 @@ esac
                 .iter()
                 .any(|i| i.ends_with("config --format json")),
             "the post-job resample needs the definitions: {invocations:?}"
+        );
+    }
+
+    /// Update on a stack with nothing running must pull the fresh images
+    /// but never start containers: the `ps -q` probe reports nothing up,
+    /// so the action stops after the pull and says so — `up -d` would
+    /// otherwise create and start the stack (the pre-fix behavior).
+    #[tokio::test]
+    async fn update_pulls_but_never_starts_a_stopped_stack() {
+        let h = Harness::new();
+        // No marker file: the fake's `ps -q` probe prints nothing —
+        // nothing is running (stopped, or down entirely).
+        let job = run_action_ok(&h, "update").await;
+        let output = job["output"].as_str().unwrap();
+        assert!(output.contains("pull:"), "unexpected output: {output}");
+        assert!(
+            output.contains("nothing running"),
+            "the output must explain why nothing was started: {output}"
+        );
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("ps -q")),
+            "expected a running-containers probe, got {invocations:?}"
+        );
+        assert!(
+            invocations.iter().any(|i| i.ends_with("pull")),
+            "expected a `pull` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains("up -d")),
+            "a stopped stack must not be brought up: {invocations:?}"
+        );
+    }
+
+    /// The pull-only path's explanation streams into the log pane as an
+    /// action line: the note is the whole story of why nothing was started,
+    /// and the job output (its only other home) is no longer where the UI
+    /// looks. The stream is open before the action starts, so this is the
+    /// live path.
+    #[tokio::test]
+    async fn update_pull_only_note_streams_into_the_log_pane() {
+        let h = Harness::new();
+        // No marker file: the probe cleanly reports nothing running, so the
+        // update takes the pull-only path.
+        let (status, _, body) = open_logs(&h, "").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, post) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/update",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&post).unwrap();
+        let id = job["id"].as_u64().unwrap();
+
+        // The note arrives as an action frame, after the pull's own lines.
+        let s = read_sse_until(body, |acc| {
+            acc.contains("event: action\ndata: (nothing running — images refreshed; the next start will use them)")
+        })
+        .await;
+        let pulled = s
+            .find("event: action\ndata: ok")
+            .expect("the pull's output should stream too");
+        let noted = s
+            .find("event: action\ndata: (nothing running")
+            .expect("the note should stream");
+        assert!(
+            pulled < noted,
+            "the note must follow the pull's output: {s}"
+        );
+
+        let (job_status, _) = wait_for_job(&h, id).await;
+        assert_eq!(job_status, "ok");
+    }
+
+    /// Update on a running stack keeps the full path: pull, then
+    /// `up -d --build --remove-orphans` to apply the fresh images.
+    #[tokio::test]
+    async fn update_applies_to_a_running_stack() {
+        let h = Harness::new();
+        h.mark_has_containers();
+        let job = run_action_ok(&h, "update").await;
+        let output = job["output"].as_str().unwrap();
+        assert!(
+            output.contains("--- up -d --build ---"),
+            "unexpected output: {output}"
+        );
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("ps -q")),
+            "expected a running-containers probe, got {invocations:?}"
+        );
+        assert!(
+            invocations.iter().any(|i| i.ends_with("pull")),
+            "expected a `pull` invocation, got {invocations:?}"
+        );
+        assert!(
+            invocations
+                .iter()
+                .any(|i| i.contains("up -d --build --remove-orphans")),
+            "expected the `up -d --build` apply step, got {invocations:?}"
+        );
+    }
+
+    /// The pull-only path owns the job's result: a failing pull fails
+    /// the job with the command's diagnostic (there is no `up -d` step
+    /// to mask it).
+    #[tokio::test]
+    async fn update_pull_only_path_reports_pull_failures() {
+        let h = Harness::new();
+        h.mark_action_fails();
+        // No marker file either: the probe cleanly reports nothing
+        // running, so the pull is the whole action.
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/update",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "failed", "job should fail: {final_job}");
+        let output = final_job["output"].as_str().unwrap();
+        assert!(
+            output.contains("error while applying fake changes"),
+            "the pull's diagnostic must reach the job: {output}"
         );
     }
 

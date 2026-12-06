@@ -429,8 +429,9 @@ impl Action {
     }
 
     /// `progress`, when given, receives every command's output lines as
-    /// they arrive (see [`ProgressSink`]). The restart container probe is
-    /// excluded — its container-ID output would be noise in the strip.
+    /// they arrive (see [`ProgressSink`]). The container probes (restart,
+    /// update) are excluded — their container-ID output would be noise in
+    /// the stream.
     pub async fn run(
         self,
         cmd: &ComposeCmd,
@@ -518,10 +519,62 @@ impl Action {
                 })
             }
             Self::Update => {
+                // Update refreshes images and applies them to what's
+                // running — it must never bring a stopped stack up. Probe
+                // first: `ps -q` prints the *running* containers' IDs and
+                // nothing when the stack is stopped or down (the restart
+                // probe's `--all` variant would also see stopped ones).
+                // Only a clean, empty answer counts as confirmed-stopped;
+                // a probe that errored keeps the full path below, so a
+                // broken compose still surfaces from pull/up. The probe
+                // reads stdout only and carries no progress sink: its
+                // container IDs would be noise.
+                let probe = cmd
+                    .run(
+                        stack,
+                        &["ps".to_string(), "-q".to_string()],
+                        Duration::from_secs(15),
+                        None,
+                    )
+                    .await;
+                let stopped = matches!(&probe, Ok(o) if o.ok && o.stdout.trim().is_empty());
+                if stopped {
+                    // Nothing to apply: pull the fresh images and stop
+                    // there — the next start uses them. The pull is the
+                    // whole action now, so its failure fails the job.
+                    let pull = cmd
+                        .run(
+                            stack,
+                            &["pull".to_string()],
+                            Duration::from_secs(600),
+                            progress.clone(),
+                        )
+                        .await?;
+                    let note = if pull.ok {
+                        "(nothing running — images refreshed; the next start will use them)"
+                    } else {
+                        "(nothing running — the pull failed, so nothing was started)"
+                    };
+                    // The note is the whole story of this path — why nothing
+                    // was started — and the job output is where the UI no
+                    // longer looks, so it streams into the log pane too. A
+                    // closed sink (the job outlived its watcher) just loses
+                    // the live copy; the job output carries it either way.
+                    if let Some(sink) = progress.as_ref() {
+                        let _ = sink.send(note.to_string()).await;
+                    }
+                    return Ok(CommandOutput {
+                        ok: pull.ok,
+                        code: pull.code,
+                        // Display-only synthesis; nothing parses `stdout`.
+                        stdout: String::new(),
+                        output: format!("pull:\n{}\n\n{note}", pull.output),
+                    });
+                }
                 // Best-effort pull (build-only services have nothing to pull),
                 // then rebuild buildable services and recreate what changed.
-                // Both commands feed the same progress sink: the strip shows
-                // whichever phase is running.
+                // Both commands feed the same progress sink: the log stream
+                // shows whichever phase is running.
                 let pull = cmd
                     .run(
                         stack,
@@ -606,7 +659,7 @@ impl ServiceAction {
 
     /// `progress`, when given, receives every command's output lines as
     /// they arrive (see [`ProgressSink`]). The restart container probe is
-    /// excluded — its container-ID output would be noise in the strip.
+    /// excluded — its container-ID output would be noise in the stream.
     pub async fn run(
         self,
         cmd: &ComposeCmd,

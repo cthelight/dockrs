@@ -12,7 +12,7 @@ const ACTION_TITLES = {
   start: "up -d (create + start)",
   stop: "stop containers",
   restart: "restart containers (starts it if stopped)",
-  update: "pull, then up -d --build (recreate changed)",
+  update: "pull, then up -d --build (recreate changed) — pull-only when stopped",
   build: "build images (docker compose build)",
   down: "stop & remove containers (volumes kept)",
 };
