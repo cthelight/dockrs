@@ -377,15 +377,22 @@ async fn run_cmd(
     let stdout_task = tokio::spawn(tail_read(stdout, OUTPUT_CAP, progress.clone()));
     let stderr_task = tokio::spawn(tail_read(stderr, OUTPUT_CAP, progress));
 
-    // On timeout the future — with the child handle inside it — is dropped:
-    // `kill_on_drop` terminates the process, the pipes hit EOF, and the
-    // detached drain tasks finish and drop their buffers.
-    let status = tokio::time::timeout(timeout, child.wait())
-        .await
-        .map_err(|_| anyhow!("timed out after {}s", timeout.as_secs()))?
-        .context("failed to wait for the command")?;
-    let stdout = stdout_task.await.context("stdout reader failed")?;
-    let stderr = stderr_task.await.context("stderr reader failed")?;
+    // The timeout covers the wait *and* the drain, not just the wait:
+    // `child.wait()` returns when the direct child exits, but a pipe only
+    // hits EOF once every holder has closed it — a grandchild that inherited
+    // stdout/stderr and outlives the child would otherwise hang the drain
+    // forever, with the job stuck "Running" and the stack's action lock held
+    // indefinitely. On timeout the future — with the child handle inside it —
+    // is dropped: `kill_on_drop` terminates the process, the pipes hit EOF,
+    // and the detached drain tasks finish and drop their buffers.
+    let (status, stdout, stderr) = tokio::time::timeout(timeout, async {
+        let status = child.wait().await.context("failed to wait for the command")?;
+        let stdout = stdout_task.await.context("stdout reader failed")?;
+        let stderr = stderr_task.await.context("stderr reader failed")?;
+        anyhow::Ok((status, stdout, stderr))
+    })
+    .await
+    .map_err(|_| anyhow!("timed out after {}s", timeout.as_secs()))??;
 
     let stdout = ansi::strip_ansi(&String::from_utf8_lossy(&stdout));
     let stderr = ansi::strip_ansi(&String::from_utf8_lossy(&stderr));
@@ -1572,5 +1579,30 @@ mod tests {
         assert_eq!(size_later, size, "the child is still running");
 
         let _ = std::fs::remove_file(&out_file);
+    }
+
+    /// A grandchild that outlives the child and keeps the pipes open must
+    /// not hang the job: the timeout covers the drain, not just the wait.
+    /// The child exits at once; the backgrounded `sleep` inherits stdout and
+    /// holds the pipe's write end, so only the timeout can end the call.
+    #[tokio::test]
+    async fn run_cmd_times_out_when_a_grandchild_holds_the_pipes() {
+        let started = std::time::Instant::now();
+        let err = run_cmd(
+            "/bin/sh",
+            &["-c".into(), "sleep 5 & exit 0".into()],
+            None,
+            Duration::from_millis(300),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        // The call ended on the timeout, not on the grandchild's exit.
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "drain outlived the timeout: {:?}",
+            started.elapsed()
+        );
     }
 }
