@@ -4,6 +4,10 @@
 //! only plain relative components are accepted and the final path must
 //! canonicalize to somewhere inside the (canonicalized) stack directory,
 //! so `..` and symlink escapes are rejected.
+//!
+//! File names that are not valid UTF-8 cannot be represented in the JSON
+//! API: they are listed with U+FFFD substitution (and can therefore not be
+//! fetched back by path). Renaming or removing them takes a shell.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -320,10 +324,13 @@ fn sweep_orphan_temps(dir: &Path) {
     }
 }
 
-/// Saves `content` to `rel_path` atomically (temp file + fsync + rename),
-/// preserving the original file's permissions. Refuses to clobber binary
-/// files. The fsync before the rename means a crash can never leave a
-/// truncated target behind.
+/// Saves `content` to `rel_path` atomically (temp file + fsync + rename +
+/// directory fsync), preserving the original file's permissions. Refuses to
+/// clobber binary files. The fsync before the rename means the new bytes are
+/// on disk before the target's name points at them, and the directory fsync
+/// after it makes the rename itself durable — together, a crash can never
+/// leave a truncated target behind (the rename either survived and the new
+/// content is there, or it didn't and the old content is).
 ///
 /// If `expect_mtime_ms` is `Some`, the save fails with [`MtimeConflict`] when
 /// the file's mtime differs — optimistic locking so a concurrent edit isn't
@@ -333,6 +340,11 @@ fn sweep_orphan_temps(dir: &Path) {
 /// be closed without a lock the rename would still bypass. `None` skips the
 /// check. Returns `(size, mtime_ms)` so the client can refresh its baseline
 /// after saving.
+///
+/// Known limitation of the locking: mtime is compared in *milliseconds*
+/// (see [`mtime_ms`]), so two saves within the same millisecond are
+/// indistinguishable and the second one would not see a conflict. A
+/// single-user editing tool makes that window academic.
 pub fn write_file(
     stack_dir: &Path,
     rel_path_str: &str,
@@ -420,6 +432,13 @@ pub fn write_file(
     if let Err(e) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(anyhow::Error::new(e).context(format!("failed to save `{rel_path_str}`")));
+    }
+    // Make the rename durable: without syncing the directory, a power loss
+    // can roll the rename back (the file reverts to its old content — not
+    // truncated, but not saved either). Best-effort: some platforms refuse
+    // to open a directory for syncing, and the save itself succeeded.
+    if let Ok(dir_f) = fs::File::open(dir) {
+        let _ = dir_f.sync_all();
     }
     let after = fs::metadata(&path).with_context(|| format!("failed to stat `{rel_path_str}`"))?;
     Ok((content.len() as u64, mtime_ms(&after)))
@@ -585,6 +604,11 @@ pub fn rename_entry(stack_dir: &Path, from: &str, to: &str) -> Result<RenamedEnt
     if is_dir && dst.starts_with(&src) {
         return Err(BadRequest(format!("`{from}` cannot be moved into itself")).into());
     }
+    // Check-then-act: `fs::rename` overwrites an existing target, so the
+    // never-overwrite guarantee is this check plus the (tiny) window after
+    // it. std exposes no RENAME_NOREPLACE; closing the window would need
+    // libc, which isn't worth it for a racer that already needs write
+    // access to the stack directory.
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(Conflict(format!("`{to}` already exists in this stack")).into());
     }
