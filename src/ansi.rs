@@ -1,4 +1,13 @@
 /// Strips ANSI escape sequences (CSI and OSC) from a string.
+///
+/// Edge behaviors, both benign for the log pane's plain-text rendering:
+/// - An *unterminated* CSI/OSC sequence consumes the remainder of the
+///   input (the scanners run to EOF looking for a terminator that never
+///   comes). Only reachable when a line is truncated mid-sequence.
+/// - Two-byte escapes that are neither CSI nor OSC (`ESC (B`, `ESC 7`, …)
+///   keep the byte after the ESC, which can leave a stray glyph; the
+///   alternative — eating the next byte unconditionally — would silently
+///   drop real text after a lone ESC.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
