@@ -137,7 +137,8 @@ entirely; the first request resumes full-rate sampling within a tick.
   window, so the tab just reads the cached history — it opens full even
   mid-session, and every client shares one sampling rate instead of each
   poll spawning compose. With the daemon unreachable the app degrades
-  gracefully — cards and charts just stay empty instead of failing
+  gracefully — an explicit banner says status is unavailable and the grid
+  explains why, instead of pretending there are no stacks
 - **Light / dark themes** — follows `prefers-color-scheme` on first visit;
   the header toggle switches and remembers your choice
 - **Stack filter** — type in the header box (or press `/`) to filter the
@@ -159,8 +160,9 @@ entirely; the first request resumes full-rate sampling within a tick.
 - The editor has **line numbers**, current-line highlighting, Tab-indent,
   and Ctrl/Cmd+S save
 - Loading, empty, and error states are all covered (skeleton cards, an
-  explicit "server unreachable" banner vs. a missing compose binary, and
-  per-type icons in the file list)
+  explicit "server unreachable" banner vs. a missing compose binary vs. an
+  unreachable Docker daemon — each says which it is, and the banner's Retry
+  re-checks both halves, and per-type icons in the file list)
 
 ## Actions
 

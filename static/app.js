@@ -63,6 +63,7 @@ let lastUpdated = null;
 let composeAvailable = null; // null = unknown yet
 let composeVersion = null;   // full version string from /api/health
 let apiFailed = false;       // last refresh could not reach the server at all
+let statusUnavailable = false; // server reachable but the status list is a 503: the Docker daemon or compose is down
 let loadedOnce = false;      // first refresh finished → drop the skeletons
 let searchQuery = "";
 const busy = new Set(); // "name|action"
@@ -270,8 +271,14 @@ async function refresh() {
   refreshing = true;
   try {
     const r = await api("/api/stacks");
-    stacks = Array.isArray(r.data) ? r.data : [];
-    lastUpdated = new Date();
+    // A 503 means the server is up but cannot serve status (the Docker
+    // daemon or compose is down): keep the last known stacks and say so —
+    // presenting that as "no stacks found" would be a lie.
+    statusUnavailable = r.status === 503;
+    if (!statusUnavailable) {
+      stacks = Array.isArray(r.data) ? r.data : [];
+      lastUpdated = new Date();
+    }
     apiFailed = false;
   } catch (e) {
     // Keep the last known stacks: a transient server hiccup shouldn't blank
@@ -348,7 +355,11 @@ function renderOverview() {
   // Stacks that disappeared (or got filtered out) lose their cards.
   for (const el of existing.values()) el.remove();
 
-  $("empty").classList.toggle("hidden", stacks.length > 0);
+  // "No stacks found" is only honest when the server actually answered with
+  // an empty list — a 503 (daemon down) gets its own explanation instead.
+  const showUnavailable = statusUnavailable && stacks.length === 0;
+  $("empty").classList.toggle("hidden", stacks.length > 0 || showUnavailable);
+  $("empty-unavailable").classList.toggle("hidden", !showUnavailable);
   const noMatch = stacks.length > 0 && visible.length === 0;
   $("no-match").classList.toggle("hidden", !noMatch);
   if (noMatch) $("no-match-q").textContent = searchQuery.trim();
@@ -368,19 +379,34 @@ function renderSkeletons() {
     </div>`).join("");
 }
 
+/* Which failure is in effect, most fundamental first: the server itself is
+   unreachable, compose is confirmed missing, or the server is up but the
+   Docker daemon is not answering (the status list is a 503). null = all
+   well. The banner and the meta line both derive their wording from this,
+   so they can never disagree about the cause. */
+function statusKind() {
+  if (apiFailed) return "server";
+  if (composeAvailable === false) return "compose";
+  if (statusUnavailable) return "daemon";
+  return null;
+}
+
 function updateBanner() {
   const b = $("no-docker");
-  // Shown when the server can't be reached (stack poll failed) or when
-  // compose is confirmed missing; the text picks whichever is true.
-  if (composeAvailable !== false && !apiFailed) {
+  const kind = statusKind();
+  if (!kind) {
     b.classList.add("hidden");
     return;
   }
   b.classList.remove("hidden");
-  // A network failure is not the same as a missing compose binary; say which.
-  $("banner-text").innerHTML = apiFailed
-    ? "<strong>can't reach the dockrs server</strong> — retrying automatically…"
-    : "<strong>docker compose not found</strong> — install Docker with the compose plugin. Actions stay disabled until then; dockrs re-checks every 30 s.";
+  // Each failure says which it is — a network failure is not a missing
+  // compose binary, and neither is an unanswered daemon.
+  $("banner-text").innerHTML =
+    kind === "server"
+      ? "<strong>can't reach the dockrs server</strong> — retrying automatically…"
+      : kind === "compose"
+        ? "<strong>docker compose not found</strong> — install Docker with the compose plugin. Actions stay disabled until then; dockrs re-checks every 30 s."
+        : "<strong>Docker daemon unreachable</strong> — stack status and usage are unavailable. dockrs keeps retrying; your stacks are untouched.";
 }
 
 function updateChip() {
@@ -399,7 +425,15 @@ function updateChip() {
 
 function updateMeta() {
   if (!lastUpdated) {
-    $("meta").textContent = "loading…";
+    // No data yet: say whether that is still loading or one of the known
+    // failures (the banner carries the full explanation).
+    const kind = statusKind();
+    $("meta").textContent =
+      kind === "daemon"
+        ? "status unavailable — the Docker daemon is not answering"
+        : kind === "compose"
+          ? "status unavailable — docker compose not found"
+          : "loading…";
     return;
   }
   const running = stacks.filter((s) => s.state === "running").length;
@@ -3249,7 +3283,12 @@ function setPaneSplit(frac, persist) {
 /* ---------- wiring ---------- */
 
 $("refresh").addEventListener("click", refresh);
-$("banner-retry").addEventListener("click", refresh);
+// "Check again now" re-checks both halves: the stack poll and the compose
+// probe the banner's text talks about.
+$("banner-retry").addEventListener("click", () => {
+  refresh();
+  refreshHealth();
+});
 
 /* Click delegation for the polled regions (cards, sidebar, detail actions):
    their markup is rewritten in place only when it changes, and listeners
