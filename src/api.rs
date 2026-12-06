@@ -1428,10 +1428,20 @@ fn spawn_action_job(
         // (or vice versa): they touch the same containers.
         let _guard = lock.lock().await;
         jobs_state.set_job_running(id);
+        // The engine answers the restart/update container probes natively
+        // when there is one (see `stacks::probe_all`); bound so the borrow
+        // outlives the call.
+        let engine = jobs_state.engine();
         let result = match work {
-            JobWork::Stack(action) => action.run(&compose, &stack, Some(progress_tx)).await,
+            JobWork::Stack(action) => {
+                action
+                    .run(&compose, engine.as_deref(), &stack, Some(progress_tx))
+                    .await
+            }
             JobWork::Service(action, svc) => {
-                action.run(&compose, &stack, &svc, Some(progress_tx)).await
+                action
+                    .run(&compose, engine.as_deref(), &stack, &svc, Some(progress_tx))
+                    .await
             }
         };
         // Give the drain task a moment to move the command's last lines
@@ -2029,10 +2039,9 @@ mod tests {
     /// Writes a fake `docker compose` shell script: logs every invocation to
     /// a baked-in path, strips the `--project-name X` / `-f F` pairs so
     /// dispatch sees the bare subcommand, then answers the subcommands
-    /// dockrs uses. `ps -q [--all]` (the restart and update probes) prints
-    /// container IDs only while the `qfile` marker exists; a bare `ps` now
-    /// exits 1 — status comes from the Engine API, so any `ps` call is a
-    /// regression and the failure makes it visible. `config --format json` answers
+    /// dockrs uses. `ps -q [--all]` is the restart/update probe's
+    /// *fallback* — the Engine API answers those natively — and prints
+    /// container IDs only while the `qfile` marker exists. `config --format json` answers
     /// with a fixed JSON document (web image-only, db buildable) and
     /// writes stderr noise around it — structured `time=…` log lines and a
     /// classic `WARN[…]` note — mimicking what real compose emits; dockrs
@@ -2299,6 +2308,10 @@ esac
                     "HTTP/1.1 500 Internal Server Error",
                     r#"{"message":"fake list failure"}"#.to_string(),
                 )
+            } else if dir.join("no-containers").exists() {
+                // A stack that has never been up: the Engine reports no
+                // containers at all.
+                ("HTTP/1.1 200 OK", "[]".to_string())
             } else if dir.join("stopped").exists() {
                 ("HTTP/1.1 200 OK", stopped_list_body())
             } else if dir.join("starting").exists() {
@@ -2595,9 +2608,9 @@ esac
         router: Router,
         stack_dir: PathBuf,
         log_path: PathBuf,
-        /// Marker file the fake's container probes (`ps -q [--all]` —
-        /// restart, update) check to decide whether the stack has
-        /// (running) containers.
+        /// Marker file the fake's compose `ps -q` probe *fallback* checks
+        /// (the Engine API answers the probes natively when it's there):
+        /// whether the stack has (running) containers.
         qfile: PathBuf,
         /// Marker file that makes the fake's stack actions exit 1.
         failfile: PathBuf,
@@ -2696,8 +2709,11 @@ esac
                 .unwrap_or_default()
         }
 
-        /// Creates the marker file that makes the fake's `ps -q --all`
-        /// probe report containers, as if the stack had been started.
+        /// Creates the marker file that makes the fake's compose `ps -q`
+        /// probe fallback report containers, as if the stack had been
+        /// started. Only the engine-less harness reaches it — with an
+        /// engine, the probes read the Engine API fixture instead (see
+        /// [`FakeDocker::mark`]: `no-containers`, `stopped`).
         fn mark_has_containers(&self) {
             std::fs::write(&self.qfile, "1").unwrap();
         }
@@ -3064,11 +3080,13 @@ esac
 
     /// `docker compose restart` exits 0 doing nothing when the project has
     /// no containers at all, so restart must probe first and `up -d` a
-    /// stack that has never been started.
+    /// stack that has never been started. The probe is native: one Engine
+    /// API list, no compose process.
     #[tokio::test]
     async fn restart_starts_a_stack_that_has_never_been_up() {
         let h = Harness::new();
-        // No marker file: the fake's `ps -q --all` probe prints nothing.
+        // The Engine reports no containers for the stack: never been up.
+        h.docker.mark("no-containers");
         let job = run_action_ok(&h, "restart").await;
         let output = job["output"].as_str().unwrap();
         assert!(
@@ -3079,8 +3097,16 @@ esac
 
         let invocations = h.invocations();
         assert!(
-            invocations.iter().any(|i| i.ends_with("ps -q --all")),
-            "expected a container probe, got {invocations:?}"
+            h.docker
+                .log()
+                .iter()
+                .any(|l| l.contains("/containers/json")),
+            "the probe should be a native Engine list: {:?}",
+            h.docker.log()
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains("ps -q")),
+            "the probe must not spawn compose: {invocations:?}"
         );
         assert!(
             invocations
@@ -3094,15 +3120,20 @@ esac
         );
     }
 
-    /// A stack that has containers takes the plain `restart` path.
+    /// A stack that has containers takes the plain `restart` path. The
+    /// default Engine fixture reports the stack's containers, so the
+    /// native probe answers without spawning compose.
     #[tokio::test]
     async fn restart_restarts_a_stack_with_containers() {
         let h = Harness::new();
-        h.mark_has_containers();
         let job = run_action_ok(&h, "restart").await;
         assert_eq!(job["output"].as_str().unwrap(), "ok");
 
         let invocations = h.invocations();
+        assert!(
+            !invocations.iter().any(|i| i.contains("ps -q")),
+            "the probe must not spawn compose: {invocations:?}"
+        );
         assert!(
             invocations.iter().any(|i| i.contains(" restart")),
             "expected a `restart` invocation, got {invocations:?}"
@@ -3144,14 +3175,15 @@ esac
     }
 
     /// Update on a stack with nothing running must pull the fresh images
-    /// but never start containers: the `ps -q` probe reports nothing up,
+    /// but never start containers: the native probe reports nothing up,
     /// so the action stops after the pull and says so — `up -d` would
     /// otherwise create and start the stack (the pre-fix behavior).
     #[tokio::test]
     async fn update_pulls_but_never_starts_a_stopped_stack() {
         let h = Harness::new();
-        // No marker file: the fake's `ps -q` probe prints nothing —
-        // nothing is running (stopped, or down entirely).
+        // The Engine reports the stack's containers exited: nothing is
+        // running.
+        h.docker.mark("stopped");
         let job = run_action_ok(&h, "update").await;
         let output = job["output"].as_str().unwrap();
         assert!(output.contains("pull:"), "unexpected output: {output}");
@@ -3162,8 +3194,8 @@ esac
 
         let invocations = h.invocations();
         assert!(
-            invocations.iter().any(|i| i.ends_with("ps -q")),
-            "expected a running-containers probe, got {invocations:?}"
+            !invocations.iter().any(|i| i.contains("ps -q")),
+            "the probe must not spawn compose: {invocations:?}"
         );
         assert!(
             invocations.iter().any(|i| i.ends_with("pull")),
@@ -3183,8 +3215,9 @@ esac
     #[tokio::test]
     async fn update_pull_only_note_streams_into_the_log_pane() {
         let h = Harness::new();
-        // No marker file: the probe cleanly reports nothing running, so the
-        // update takes the pull-only path.
+        // The Engine reports nothing running, so the update takes the
+        // pull-only path.
+        h.docker.mark("stopped");
         let (status, _, body) = open_logs(&h, "").await;
         assert_eq!(status, StatusCode::OK);
 
@@ -3225,7 +3258,7 @@ esac
     #[tokio::test]
     async fn update_applies_to_a_running_stack() {
         let h = Harness::new();
-        h.mark_has_containers();
+        // The default Engine fixture has the stack running.
         let job = run_action_ok(&h, "update").await;
         let output = job["output"].as_str().unwrap();
         assert!(
@@ -3235,8 +3268,8 @@ esac
 
         let invocations = h.invocations();
         assert!(
-            invocations.iter().any(|i| i.ends_with("ps -q")),
-            "expected a running-containers probe, got {invocations:?}"
+            !invocations.iter().any(|i| i.contains("ps -q")),
+            "the probe must not spawn compose: {invocations:?}"
         );
         assert!(
             invocations.iter().any(|i| i.ends_with("pull")),
@@ -3257,8 +3290,9 @@ esac
     async fn update_pull_only_path_reports_pull_failures() {
         let h = Harness::new();
         h.mark_action_fails();
-        // No marker file either: the probe cleanly reports nothing
-        // running, so the pull is the whole action.
+        // The Engine reports nothing running either, so the pull is the
+        // whole action.
+        h.docker.mark("stopped");
         let (status, _, body) = h
             .send(request(
                 Method::POST,
@@ -3353,13 +3387,13 @@ esac
         );
     }
 
-    /// Per-service restart on a service with containers probes first
-    /// (`ps -q --all <svc>`) and takes the plain `restart <svc>` path —
-    /// no `up` fallback.
+    /// Per-service restart on a service with containers probes first (a
+    /// native Engine list, filtered by the service label) and takes the
+    /// plain `restart <svc>` path — no `up` fallback.
     #[tokio::test]
     async fn service_restart_restarts_a_service_with_containers() {
         let h = Harness::new();
-        h.mark_has_containers();
+        // The default Engine fixture has the `web` service running.
         let (status, _, body) = h
             .send(request(
                 Method::POST,
@@ -3377,8 +3411,8 @@ esac
 
         let invocations = h.invocations();
         assert!(
-            invocations.iter().any(|i| i.ends_with("ps -q --all web")),
-            "expected a service container probe, got {invocations:?}"
+            !invocations.iter().any(|i| i.contains("ps -q")),
+            "the probe must not spawn compose: {invocations:?}"
         );
         assert!(
             invocations.iter().any(|i| i.ends_with("restart web")),
@@ -3397,7 +3431,8 @@ esac
     #[tokio::test]
     async fn service_restart_brings_up_a_service_that_has_never_been_up() {
         let h = Harness::new();
-        // No marker file: the fake's `ps -q --all web` probe prints nothing.
+        // The Engine reports no containers at all: never been up.
+        h.docker.mark("no-containers");
         let (status, _, body) = h
             .send(request(
                 Method::POST,
@@ -3420,8 +3455,8 @@ esac
 
         let invocations = h.invocations();
         assert!(
-            invocations.iter().any(|i| i.ends_with("ps -q --all web")),
-            "expected a service container probe, got {invocations:?}"
+            !invocations.iter().any(|i| i.contains("ps -q")),
+            "the probe must not spawn compose: {invocations:?}"
         );
         assert!(
             invocations
@@ -3432,6 +3467,32 @@ esac
         assert!(
             !invocations.iter().any(|i| i.contains(" restart")),
             "restart must not run for a service with no containers: {invocations:?}"
+        );
+    }
+
+    /// Without an engine the restart probe falls back to compose `ps -q
+    /// --all` — the pre-native behavior — so the branch decision still
+    /// works on an engine-less host (action output flows, there are just
+    /// no native probes to make).
+    #[tokio::test]
+    async fn restart_falls_back_to_the_compose_probe_without_an_engine() {
+        let h = Harness::without_engine();
+        h.mark_has_containers();
+        let job = run_action_ok(&h, "restart").await;
+        assert_eq!(job["output"].as_str().unwrap(), "ok");
+
+        let invocations = h.invocations();
+        assert!(
+            invocations.iter().any(|i| i.ends_with("ps -q --all")),
+            "the engine-less fallback must probe via compose, got {invocations:?}"
+        );
+        assert!(
+            invocations.iter().any(|i| i.contains(" restart")),
+            "expected a `restart` invocation, got {invocations:?}"
+        );
+        assert!(
+            !invocations.iter().any(|i| i.contains("up -d")),
+            "containers exist per the fallback probe: {invocations:?}"
         );
     }
 

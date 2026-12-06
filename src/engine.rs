@@ -11,8 +11,10 @@
 //! - a one-shot `GET /containers/{id}/stats` per running container for
 //!   usage, fetched with bounded parallelism.
 //!
-//! `docker compose` is still used for what only compose knows: mapping
-//! containers to stacks/services and performing real operations.
+//! `docker compose` is still used for what only compose knows: resolving
+//! compose files and performing the real operations (`up`, `down`,
+//! `build`, ...). Everything state-shaped — status, usage, logs, and the
+//! restart/update container probes — comes from the Engine API.
 //!
 //! CPU percentages are computed from the delta between successive one-shot
 //! stats samples — the same formula `docker stats` uses — so the very first

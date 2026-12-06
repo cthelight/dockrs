@@ -415,6 +415,83 @@ async fn run_cmd(
     })
 }
 
+/// The stack's containers per the Engine API — the native answer to
+/// compose's `ps -q` probes: one list call, filtered by the compose
+/// project label (plus service, when given) — the same label match the
+/// status UI and the log hub use. `None` when there's no engine or the
+/// list call failed, so the caller can fall back to the compose probe.
+async fn stack_containers(
+    engine: Option<&engine::Engine>,
+    stack: &Stack,
+    service: Option<&str>,
+) -> Option<Vec<engine::ContainerInfo>> {
+    let engine = engine?;
+    let all = engine.list_containers().await.ok()?;
+    Some(
+        all.into_iter()
+            .filter(|c| c.project.as_deref() == Some(stack.name.as_str()))
+            .filter(|c| service.is_none() || c.service.as_deref() == service)
+            .collect(),
+    )
+}
+
+/// "Does the stack (or service) have *any* containers?" — the restart
+/// probe's question, which decides between `restart` and the never-up
+/// `up -d` fallback. Three-state, mirroring the compose probe it
+/// replaces: `Some(false)` confirmed absent, `Some(true)` present, and
+/// `None` unknown (no engine, or a failed probe either way) — callers
+/// treat unknown as "present", letting the real command report what's
+/// actually wrong.
+async fn probe_all(
+    engine: Option<&engine::Engine>,
+    cmd: &ComposeCmd,
+    stack: &Stack,
+    service: Option<&str>,
+) -> Result<Option<bool>> {
+    if let Some(containers) = stack_containers(engine, stack, service).await {
+        return Ok(Some(!containers.is_empty()));
+    }
+    // Fallback: the compose probe. `--all` sees stopped containers too;
+    // a per-service probe narrows by name. stdout only — a stderr warning
+    // must not look like a container ID. A failed probe is unknown, not
+    // "absent": the real command reports what's actually wrong.
+    let mut args = vec!["ps".to_string(), "-q".to_string(), "--all".to_string()];
+    if let Some(service) = service {
+        args.push(service.to_string());
+    }
+    let probe = cmd.run(stack, &args, Duration::from_secs(15), None).await?;
+    Ok(probe.ok.then(|| !probe.stdout.trim().is_empty()))
+}
+
+/// "Is anything *running*?" — the update probe's question, which decides
+/// whether the update applies to running containers or stops after the
+/// pull. Same three-state contract as [`probe_all`]; only a clean,
+/// empty answer counts as confirmed-stopped, so a failed probe keeps the
+/// full path (a broken compose still surfaces from pull/up).
+async fn probe_running(
+    engine: Option<&engine::Engine>,
+    cmd: &ComposeCmd,
+    stack: &Stack,
+) -> Result<Option<bool>> {
+    if let Some(containers) = stack_containers(engine, stack, None).await {
+        return Ok(Some(!containers.iter().any(|c| c.running)));
+    }
+    let probe = cmd
+        .run(
+            stack,
+            &["ps".to_string(), "-q".to_string()],
+            Duration::from_secs(15),
+            None,
+        )
+        .await;
+    Ok(match probe {
+        // Only a clean answer is definitive; a failed probe is unknown,
+        // not "stopped": the caller keeps the full path.
+        Ok(o) if o.ok => Some(o.stdout.trim().is_empty()),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Start,
@@ -442,9 +519,15 @@ impl Action {
     /// they arrive (see [`ProgressSink`]). The container probes (restart,
     /// update) are excluded — their container-ID output would be noise in
     /// the stream.
+    ///
+    /// `engine`, when available, answers the restart/update container
+    /// probes natively (see [`probe_all`]/[`probe_running`]); the compose
+    /// `ps -q` probes are the fallback for an engine-less (or briefly
+    /// unreachable) daemon.
     pub async fn run(
         self,
         cmd: &ComposeCmd,
+        engine: Option<&engine::Engine>,
         stack: &Stack,
         progress: Option<ProgressSink>,
     ) -> Result<CommandOutput> {
@@ -471,21 +554,10 @@ impl Action {
                 // `docker compose restart` exits 0 having done nothing when
                 // the project has zero containers (never started), so the
                 // exit-code fallback below would never fire for such stacks.
-                // Probe for containers first (`ps -q --all` prints nothing
-                // and exits 0 when there are none); none → bring it up.
-                // The probe reads stdout only: a stderr warning would
-                // otherwise look like a container ID and skip the fallback.
-                let probe = cmd
-                    .run(
-                        stack,
-                        &["ps".to_string(), "-q".to_string(), "--all".to_string()],
-                        Duration::from_secs(15),
-                        // No progress sink: the probe prints container IDs,
-                        // which would be noise in the action's strip.
-                        None,
-                    )
-                    .await?;
-                if probe.ok && probe.stdout.trim().is_empty() {
+                // Probe for containers first; confirmed none → bring it up.
+                // Unknown (no clean answer either way) keeps the `restart`
+                // path, which reports whatever is actually wrong.
+                if matches!(probe_all(engine, cmd, stack, None).await?, Some(false)) {
                     let up = cmd
                         .run(stack, &up_args, Duration::from_secs(180), progress.clone())
                         .await?;
@@ -500,7 +572,7 @@ impl Action {
                         ),
                     });
                 }
-                // Containers exist (or the probe failed — let `restart`
+                // Containers exist (or the probe was inconclusive — let `restart`
                 // report whatever is actually wrong).
                 let r = cmd
                     .run(
@@ -531,24 +603,12 @@ impl Action {
             Self::Update => {
                 // Update refreshes images and applies them to what's
                 // running — it must never bring a stopped stack up. Probe
-                // first: `ps -q` prints the *running* containers' IDs and
-                // nothing when the stack is stopped or down (the restart
-                // probe's `--all` variant would also see stopped ones).
-                // Only a clean, empty answer counts as confirmed-stopped;
-                // a probe that errored keeps the full path below, so a
-                // broken compose still surfaces from pull/up. The probe
-                // reads stdout only and carries no progress sink: its
-                // container IDs would be noise.
-                let probe = cmd
-                    .run(
-                        stack,
-                        &["ps".to_string(), "-q".to_string()],
-                        Duration::from_secs(15),
-                        None,
-                    )
-                    .await;
-                let stopped = matches!(&probe, Ok(o) if o.ok && o.stdout.trim().is_empty());
-                if stopped {
+                // first; only a confirmed-empty running set takes the
+                // pull-only branch below (the restart probe's `--all`
+                // variant would also see stopped ones). Unknown keeps the
+                // full path, so a broken compose still surfaces from
+                // pull/up.
+                if matches!(probe_running(engine, cmd, stack).await?, Some(true)) {
                     // Nothing to apply: pull the fresh images and stop
                     // there — the next start uses them. The pull is the
                     // whole action now, so its failure fails the job.
@@ -670,9 +730,14 @@ impl ServiceAction {
     /// `progress`, when given, receives every command's output lines as
     /// they arrive (see [`ProgressSink`]). The restart container probe is
     /// excluded — its container-ID output would be noise in the stream.
+    ///
+    /// `engine`, when available, answers the restart probe natively (see
+    /// [`probe_all`]); the compose `ps -q --all <svc>` probe is the
+    /// fallback for an engine-less (or briefly unreachable) daemon.
     pub async fn run(
         self,
         cmd: &ComposeCmd,
+        engine: Option<&engine::Engine>,
         stack: &Stack,
         service: &str,
         progress: Option<ProgressSink>,
@@ -703,27 +768,13 @@ impl ServiceAction {
                 // Same trap as [`Action::Restart`]: `restart <svc>` exits 0
                 // having done nothing when the service has no containers
                 // (never created), so the exit-code fallback below would
-                // never fire. Probe for the service's containers first
-                // (`ps -q --all <svc>` prints nothing, exits 0, when there
-                // are none); none → bring it up. The probe reads stdout
-                // only: a stderr warning would otherwise look like a
-                // container ID and skip the fallback.
-                let probe = cmd
-                    .run(
-                        stack,
-                        &[
-                            "ps".to_string(),
-                            "-q".to_string(),
-                            "--all".to_string(),
-                            service.to_string(),
-                        ],
-                        Duration::from_secs(15),
-                        // No progress sink: the probe prints container IDs,
-                        // which would be noise in the action's strip.
-                        None,
-                    )
-                    .await?;
-                if probe.ok && probe.stdout.trim().is_empty() {
+                // never fire. Probe for the service's containers first;
+                // confirmed none → bring it up. Unknown keeps the
+                // `restart` path, which reports whatever is actually wrong.
+                if matches!(
+                    probe_all(engine, cmd, stack, Some(service)).await?,
+                    Some(false)
+                ) {
                     let up = cmd
                         .run(stack, &up_args, Duration::from_secs(180), progress.clone())
                         .await?;
@@ -738,7 +789,7 @@ impl ServiceAction {
                         ),
                     });
                 }
-                // Containers exist (or the probe failed — let `restart`
+                // Containers exist (or the probe was inconclusive — let `restart`
                 // report whatever is actually wrong).
                 let r = cmd
                     .run(
