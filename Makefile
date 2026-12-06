@@ -174,7 +174,13 @@ login:
 # Publish DOCKERHUB.md as the Docker Hub repo description. The Hub readme is
 # repo metadata, not image content, so `make push` never updates it. Reuses
 # the credential from `docker login` (~/.docker/config.json, or its
-# credsStore helper) — no extra configuration. Needs curl and jq.
+# credsStore helper) — no extra configuration. Needs curl and jq. The
+# credential goes to curl on stdin, never as an argument: argv is
+# world-visible via ps/proc, the environment is not (same-user caveat aside,
+# nothing else on the box can read it).
+# (No '#' comment lines inside the recipe: a line not ending in '\' splits
+# the recipe into separate shells and loses every variable — that broke this
+# target once.)
 .PHONY: push-docs
 push-docs:
 	@set -e; \
@@ -209,9 +215,6 @@ push-docs:
 		exit 1; \
 	fi; \
 	echo "authenticating to Docker Hub as '$$user' (from docker login)..."; \
-	# The credentials go in on stdin, never as curl arguments: argv is
-	# world-visible via ps/proc, the environment is not (same-user caveat
-	# aside, nothing else on the box can read it).
 	token=$$(jq -n --arg u "$$user" --arg p "$$pass" \
 		'{username: $$u, password: $$p}' \
 		| curl -sf -X POST https://hub.docker.com/v2/users/login \
