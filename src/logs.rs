@@ -276,8 +276,9 @@ struct HubState {
 }
 
 /// The per-stack log hub. Cheap to clone; all state is shared. One hub per
-/// stack lives in `AppState::hubs` for the app's lifetime — the ring bounds
-/// its memory, and an idle hub costs nothing but the map entry.
+/// stack lives in `AppState::hubs`, evicted there once the stack is gone
+/// and the hub is dormant (see [`LogHub::is_dormant`]) — the ring bounds
+/// its memory in the meantime.
 #[derive(Clone)]
 pub struct LogHub {
     inner: Arc<HubState>,
@@ -305,6 +306,23 @@ impl LogHub {
                 generation: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Whether the hub is fully dormant: no attached clients, no running
+    /// fetchers, and no supervisor — the registry entry (`AppState::hubs`)
+    /// is the only thing keeping its state alive. The registry evicts such
+    /// hubs (see `AppState::prune_caches`), so a stack that was deleted or
+    /// renamed doesn't leak its ring and buffers for the app's lifetime;
+    /// the same name used again simply starts a fresh generation.
+    pub fn is_dormant(&self) -> bool {
+        let inner = &self.inner;
+        inner.supervisor_dead.load(Ordering::Relaxed)
+            && inner.clients.load(Ordering::Relaxed) == 0
+            && inner
+                .fetchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 
     /// Push one container log line (stdout or stderr), labelled with the
@@ -1048,6 +1066,28 @@ mod tests {
             kept < fresh,
             "the kept line must stay ordered ahead: {payloads:?}"
         );
+    }
+
+    /// A fresh hub is dormant — the state that makes it safe for the
+    /// registry to evict it — and an attached client takes it out of that
+    /// state. Pushing lines is not activity: only clients and fetchers
+    /// keep a hub alive.
+    #[tokio::test]
+    async fn dormancy_tracks_clients_not_pushes() {
+        let hub = LogHub::new("dormanttest", None);
+        assert!(hub.is_dormant());
+        hub.push_container(Some("web"), false, "hello");
+        hub.push_action("compose output");
+        assert!(
+            hub.is_dormant(),
+            "a push alone must not keep a hub out of dormancy"
+        );
+        let stream = hub.serve(10, None, None);
+        assert!(
+            !hub.is_dormant(),
+            "an attached client makes the hub live (and spawns its supervisor)"
+        );
+        drop(stream);
     }
 
     /// An exact reconnect resumes: no reset frame, only the lines the

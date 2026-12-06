@@ -796,9 +796,9 @@ pub struct AppState {
     /// One shared log hub per stack (see [`crate::logs`]): the single
     /// place container logs are fetched and action output is merged, so
     /// every client watching a stack reads the same buffer and the Engine
-    /// is queried once per container, not once per client. Hubs live for
-    /// the app's lifetime; an idle one costs nothing but its (bounded)
-    /// ring.
+    /// is queried once per container, not once per client. `prune_caches`
+    /// evicts the hubs of stacks that are gone and dormant, so the map
+    /// tracks the discovered set rather than growing forever.
     hubs: Mutex<HashMap<String, LogHub>>,
     next_job_id: AtomicU64,
     /// Per-stack cache of `compose config --format json` results: stack
@@ -1120,9 +1120,10 @@ impl AppState {
     }
 
     /// Drops cache entries for stacks that are no longer discovered, from
-    /// the status, defined, and config-failure caches. Called with the full
-    /// discovered set (the list endpoint on every poll, the collector on
-    /// every tick) — partial sampling passes must not prune.
+    /// the status, defined, and config-failure caches, and evicts their
+    /// dormant log hubs. Called with the full discovered set (the list
+    /// endpoint on every poll, the collector on every tick) — partial
+    /// sampling passes must not prune.
     fn prune_caches(&self, found: &[stacks::Stack]) {
         let seen: std::collections::BTreeSet<String> =
             found.iter().map(|s| s.name.clone()).collect();
@@ -1139,6 +1140,12 @@ impl AppState {
         defined.retain(|name, _| seen.contains(name));
         let mut fails = self.config_fail.lock().expect("config_fail mutex poisoned");
         fails.retain(|name, _| seen.contains(name));
+        // Evict the hubs of stacks that are gone *and* fully dormant (no
+        // clients, fetchers, or supervisor). A vanished stack's hub whose
+        // clients are still streaming stays: the reaper retires it, and a
+        // later prune evicts it then.
+        let mut hubs = self.hubs.lock().expect("hubs mutex poisoned");
+        hubs.retain(|name, hub| seen.contains(name) || !hub.is_dormant());
     }
 }
 
@@ -4504,6 +4511,46 @@ esac
             !acc.contains("fake log line"),
             "a resume must not replay history the pane holds: {acc}"
         );
+    }
+
+    /// `prune_caches` evicts the hubs of stacks that are gone *and* dormant,
+    /// so rename/delete churn can't accumulate orphaned rings and buffers
+    /// for the app's lifetime. A hub with a live client stays even when its
+    /// stack is undiscovered — eviction waits for the reaper.
+    #[tokio::test]
+    async fn prune_evicts_orphaned_dormant_hubs_but_not_live_ones() {
+        let h = Harness::new();
+        // A hub for the discovered stack, and one for a stack that no
+        // longer exists — both dormant until proven otherwise.
+        let _live = h.state.hub("faketest");
+        let orphan = h.state.hub("ghost");
+        assert!(
+            orphan.is_dormant(),
+            "a fresh hub has no clients, fetchers, or supervisor"
+        );
+
+        // The discovered stack's hub stays; the dormant orphan goes.
+        let found = h.state.discover();
+        h.state.prune_caches(&found);
+        assert!(
+            h.state.hubs.lock().unwrap().contains_key("faketest"),
+            "a discovered stack's hub must survive"
+        );
+        assert!(
+            !h.state.hubs.lock().unwrap().contains_key("ghost"),
+            "an orphaned dormant hub must be evicted"
+        );
+
+        // With a client attached, the hub is no longer evictable — even
+        // with nothing discovered at all. (The stream body stays in scope:
+        // dropping it would detach the client.)
+        let (_status, _, body) = open_logs(&h, "").await;
+        h.state.prune_caches(&[]);
+        assert!(
+            h.state.hubs.lock().unwrap().contains_key("faketest"),
+            "a hub with a live client must not be evicted"
+        );
+        drop(body);
     }
 
     #[tokio::test]
