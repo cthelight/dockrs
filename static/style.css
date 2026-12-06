@@ -1654,6 +1654,14 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .file-item.binary { color: var(--text-faint); font-style: italic; }
 
+/* The "listing truncated" note: informational, not a row to click. */
+.file-item.file-truncated {
+  color: var(--text-faint);
+  font-style: italic;
+  cursor: default;
+}
+.file-item.file-truncated:hover { background: none; color: var(--text-faint); }
+
 .ficon {
   display: inline-flex;
   flex-shrink: 0;

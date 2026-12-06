@@ -130,24 +130,53 @@ pub enum FileRead {
     },
 }
 
+/// Result of [`list_files`]: the entries plus whether the walk was cut
+/// short by the depth or entry caps. The UI surfaces `truncated` so a
+/// partial tree is never read as the whole directory.
+#[derive(Debug)]
+pub struct FileList {
+    pub files: Vec<FileEntry>,
+    pub truncated: bool,
+}
+
 /// Lists all files and directories under `stack_dir` (recursively, sorted
 /// by path; a directory always precedes its contents). Hidden entries are
 /// skipped except `.env` / `.env.*` files, which compose reads for
 /// interpolation and users need to edit. Binary files are flagged, not
 /// omitted. Empty directories are included — the UI shows them as tree
-/// nodes.
-pub fn list_files(stack_dir: &Path) -> Result<Vec<FileEntry>> {
+/// nodes. Bounded by [`MAX_LIST_DEPTH`] and [`MAX_LIST_ENTRIES`]; when a
+/// bound cuts the walk short with more on disk, the result says so
+/// instead of failing silently.
+pub fn list_files(stack_dir: &Path) -> Result<FileList> {
     let root = stack_dir
         .canonicalize()
         .with_context(|| format!("stack directory {}", stack_dir.display()))?;
     let mut out = Vec::new();
-    walk(&root, &root, 0, &mut out)?;
+    let mut truncated = false;
+    walk(&root, &root, 0, &mut out, &mut truncated)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    Ok(FileList {
+        files: out,
+        truncated,
+    })
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> Result<()> {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<FileEntry>,
+    truncated: &mut bool,
+) -> Result<()> {
     if depth > MAX_LIST_DEPTH || out.len() >= MAX_LIST_ENTRIES {
+        // A bound stopped the walk here. Flag truncation only when there is
+        // actually something on disk being skipped — an empty directory at
+        // the limit is a complete listing, not a partial one.
+        if let Ok(mut entries) = fs::read_dir(dir)
+            && entries.next().is_some()
+        {
+            *truncated = true;
+        }
         return Ok(());
     }
     let entries = match fs::read_dir(dir) {
@@ -156,6 +185,13 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> Resu
     };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
+        // Entry cap: stop mid-directory rather than only at walk
+        // boundaries, so the flag is deterministic regardless of how the
+        // entries are spread across directories.
+        if out.len() >= MAX_LIST_ENTRIES {
+            *truncated = true;
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         // Skip hidden entries, except dotenv files (compose reads `.env` for
         // interpolation and the editor offers an `env` highlighting mode).
@@ -187,7 +223,7 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> Resu
         }
     }
     for s in subdirs {
-        walk(root, &s, depth + 1, out)?;
+        walk(root, &s, depth + 1, out, truncated)?;
     }
     Ok(())
 }
@@ -683,7 +719,9 @@ mod tests {
         fs::write(dir.join(".hidden"), "x").unwrap();
         fs::write(dir.join(".gitignore"), "x").unwrap();
 
-        let files = list_files(&dir).unwrap();
+        let listing = list_files(&dir).unwrap();
+        assert!(!listing.truncated, "a small tree is a complete listing");
+        let files = listing.files;
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         // `.env`/`.env.local` are listed; `.hidden`/`.gitignore` are not.
         // Directories are listed too — including the empty ones
@@ -705,6 +743,54 @@ mod tests {
         assert!(files[1].is_text && files[3].is_text && files[5].is_text);
         assert!(files[4].is_dir && files[6].is_dir && files[7].is_dir);
         assert!(!files[0].is_dir && !files[2].is_dir && !files[3].is_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A walk cut short by the depth or entry caps says so — the UI must be
+    /// able to tell "this is everything" from "this is all we list".
+    #[test]
+    fn lists_flag_truncation_at_the_caps() {
+        // Depth: MAX_LIST_DEPTH levels of directories list fully; one more
+        // level with content in it trips the cap.
+        let dir = tmpdir("list-depth");
+        let mut p = dir.clone();
+        for i in 0..MAX_LIST_DEPTH {
+            p = p.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("f.txt"), "x").unwrap();
+        let listing = list_files(&dir).unwrap();
+        assert!(
+            !listing.truncated,
+            "depth {MAX_LIST_DEPTH} is within the cap"
+        );
+
+        p = p.join("one-too-deep");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("f.txt"), "x").unwrap();
+        let listing = list_files(&dir).unwrap();
+        assert!(listing.truncated, "a level past the cap must flag");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Entries: one past MAX_LIST_ENTRIES, in a single directory (the
+        // cap is checked per entry, so this is deterministic).
+        let dir = tmpdir("list-entries");
+        for i in 0..=MAX_LIST_ENTRIES {
+            fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
+        }
+        let listing = list_files(&dir).unwrap();
+        assert!(listing.truncated);
+        assert_eq!(listing.files.len(), MAX_LIST_ENTRIES);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Exactly at the cap, with nothing left to skip: complete listing.
+        let dir = tmpdir("list-entries-exact");
+        for i in 0..MAX_LIST_ENTRIES {
+            fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
+        }
+        let listing = list_files(&dir).unwrap();
+        assert!(!listing.truncated);
+        assert_eq!(listing.files.len(), MAX_LIST_ENTRIES);
         let _ = fs::remove_dir_all(&dir);
     }
 

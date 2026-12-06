@@ -1676,7 +1676,11 @@ pub async fn list_files(State(state): State<Arc<AppState>>, Path(name): Path<Str
     };
     let dir = stack.dir;
     match blocking_files(move || files::list_files(&dir)).await {
-        Ok(list) => (StatusCode::OK, Json(json!({ "ok": true, "files": list }))).into_response(),
+        Ok(list) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "files": list.files, "truncated": list.truncated })),
+        )
+            .into_response(),
         Err(e) => files_error(e),
     }
 }

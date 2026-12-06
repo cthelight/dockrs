@@ -227,6 +227,7 @@ function resetEditor() {
   fileLoadSeq++;
   expandedDirs.clear();
   fileListData = null;
+  fileListTruncated = false;
   setEditing(false);
   setDirty(false);
   $("files-rename").disabled = true;
@@ -2612,6 +2613,7 @@ function fileIconHtml(name, isText) {
    anything shut or open), and clears on pane reset. */
 const expandedDirs = new Set();
 let fileListData = null; // last fetched entries (tree re-renders reuse it)
+let fileListTruncated = false; // the server's walk hit a cap; tree shows a note
 
 const DIR_CHEVRON_SVG =
   '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
@@ -2627,11 +2629,13 @@ async function loadFileList() {
   const d = r.data || {};
   if (!r.data || !d.ok || !Array.isArray(d.files)) {
     fileListData = null;
+    fileListTruncated = false;
     listEl.innerHTML = "";
     showNotice(d.error || `could not list files (HTTP ${r.status})`);
     return;
   }
   fileListData = d.files;
+  fileListTruncated = Boolean(d.truncated);
   if (!d.files.length) {
     listEl.innerHTML = "";
     showNotice("This stack directory is empty.");
@@ -2729,6 +2733,15 @@ function renderFileTree() {
   };
   append(buildFileTree(fileListData).children, 0);
   listEl.appendChild(frag);
+  // A walk cut short by the server's depth/entry caps says so, so a
+  // partial tree is never read as the whole directory.
+  if (fileListTruncated) {
+    const note = document.createElement("div");
+    note.className = "file-item file-truncated";
+    note.innerHTML =
+      '<span class="file-path">… listing truncated (limit reached)</span>';
+    listEl.appendChild(note);
+  }
 }
 
 function toggleDir(path) {
