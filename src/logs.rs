@@ -59,6 +59,7 @@ use bollard::query_parameters::LogsOptionsBuilder;
 use futures_util::{Stream, StreamExt, stream::unfold};
 use tokio::sync::{Notify, broadcast, watch};
 
+use crate::ansi;
 use crate::engine::Engine;
 use crate::stacks;
 
@@ -66,6 +67,15 @@ use crate::stacks;
 /// Past this the ring wraps (in bulk), and the webui's own 5000-line buffer
 /// takes over anyway.
 const RING_LINES: usize = 8000;
+
+/// Cap on the bytes a fetcher will accumulate for one not-yet-terminated
+/// line. A writer that never emits a newline — a CR-only progress bar, a
+/// giant single-line dump — must not grow the buffer without bound: past
+/// the cap the partial line is emitted truncated and the accumulation
+/// restarts (mirrors the action reader's pathological guard). 16 KiB is
+/// generous for real log lines (the container runtimes truncate at the
+/// same size).
+const MAX_PARTIAL_LINE: usize = 16 * 1024;
 
 /// How much action output a fresh client seeds, on top of the tail window.
 /// Action output has no source to re-tail from (the compose run is over and
@@ -156,6 +166,25 @@ impl HubLine {
         out.push_str(&self.text);
         out.push_str("\n\n");
         out
+    }
+}
+
+/// Make one line safe and sane for the shared buffer. The pane is plain
+/// text, so ANSI escapes (which only the terminal path honors, over its
+/// own WebSocket) are stripped; and a bare CR becomes a space — the SSE
+/// spec ends a `data:` line at CR, so a progress-style writer's
+/// `"10%\r20%\r"` would otherwise be silently truncated on the wire (the
+/// browser's parser reads the first CR as the frame's end). Clean lines
+/// pass through borrowed; only lines that need it allocate.
+fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\u{1b}') && !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let stripped = ansi::strip_ansi(text);
+    if stripped.contains('\r') {
+        std::borrow::Cow::Owned(stripped.replace('\r', " "))
+    } else {
+        std::borrow::Cow::Owned(stripped)
     }
 }
 
@@ -307,13 +336,20 @@ impl LogHub {
         if text.is_empty() {
             return;
         }
+        // One write path for every source, so the sanitization here covers
+        // container logs and action output alike (see [`sanitize_line`]).
+        let text = sanitize_line(text);
+        if text.is_empty() {
+            // Nothing but escapes: nothing to show.
+            return;
+        }
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
         let line = HubLine {
             seq: self.inner.seq.fetch_add(1, Ordering::Relaxed),
             service: service.map(str::to_string),
             stderr,
             action,
-            text: text.to_string(),
+            text: text.into_owned(),
         };
         if ring.len() == RING_LINES {
             // Make room in bulk, not per line.
@@ -745,6 +781,19 @@ impl LogHub {
                         let text = String::from_utf8_lossy(&line);
                         self.push_container(service, stderr, &text);
                     }
+                    // Pathological guard (mirrors the action reader's): a
+                    // "line" with no newline for longer than any real log
+                    // line is emitted truncated and the accumulation
+                    // restarts, so a CR-only progress writer or a giant
+                    // single-line dump cannot grow the buffer without
+                    // bound. The cut can land mid-character; the lossy
+                    // decode papers over it (display-only, cosmetic).
+                    if buf.len() > MAX_PARTIAL_LINE {
+                        let cut: Vec<u8> = buf.drain(..MAX_PARTIAL_LINE).collect();
+                        let mut text = String::from_utf8_lossy(&cut).into_owned();
+                        text.push_str("… [truncated]");
+                        self.push_container(service, stderr, &text);
+                    }
                 }
                 () = cancel.cancelled() => return TailOutcome::Stop,
             }
@@ -1055,5 +1104,31 @@ mod tests {
             "the reseed carries what the ring holds: {frames:?}"
         );
         assert!(!payloads.contains(&"one"), "{frames:?}");
+    }
+
+    /// Lines are sanitized on the one write path: ANSI escapes are stripped
+    /// (the pane is plain text), bare CRs become spaces (a CR would end the
+    /// SSE `data:` line early and silently truncate the frame), and a line
+    /// that is nothing but escapes is dropped. Action output goes through
+    /// the same path.
+    #[tokio::test]
+    async fn push_sanitizes_ansi_and_cr() {
+        let hub = LogHub::new("sanitizetest", None);
+        hub.push_container(Some("web"), false, "\u{1b}[31mred\u{1b}[0m");
+        hub.push_container(Some("web"), false, "before\rafter");
+        hub.push_container(Some("web"), false, "\u{1b}[0m");
+        hub.push_action("step \u{1b}[1;32mDONE\u{1b}[0m 50%\r100%");
+        let frames = seed_frames(&hub, 300, None).await;
+        // A fresh connect reseeds: the leading reset frame carries no line.
+        let payloads: Vec<&str> = frames.iter().skip(1).map(|f| payload(f)).collect();
+        assert_eq!(
+            payloads,
+            vec!["red", "before after", "step DONE 50% 100%"],
+            "sanitized lines seed in push order: {frames:?}"
+        );
+        for f in &frames {
+            assert!(!f.contains('\r'), "a bare CR would cut the frame: {f:?}");
+            assert!(!f.contains('\u{1b}'), "ESC must not reach the wire: {f:?}");
+        }
     }
 }
