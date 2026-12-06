@@ -1246,12 +1246,10 @@ pub async fn stack_stats_live(
     if state.find_stack(&name).is_none() {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     }
-    if state.compose().is_none() {
-        return json_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "docker compose not found on this host".into(),
-        );
-    }
+    // No compose-presence gate here: usage comes from the Engine API
+    // (the collector's container stats), which works regardless of whether
+    // the compose binary exists — only the actions and the status
+    // aggregation need it.
     let Some(view) = cached_usage(&state, &name, q.since) else {
         // Not sampled yet (the collector's first tick is in flight):
         // empty rather than an error — the client shows no data for a
