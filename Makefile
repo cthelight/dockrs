@@ -209,9 +209,14 @@ push-docs:
 		exit 1; \
 	fi; \
 	echo "authenticating to Docker Hub as '$$user' (from docker login)..."; \
-	token=$$(curl -sf -X POST https://hub.docker.com/v2/users/login \
-		-H 'Content-Type: application/json' \
-		-d "{\"username\": \"$$user\", \"password\": \"$$pass\"}" \
+	# The credentials go in on stdin, never as curl arguments: argv is
+	# world-visible via ps/proc, the environment is not (same-user caveat
+	# aside, nothing else on the box can read it).
+	token=$$(jq -n --arg u "$$user" --arg p "$$pass" \
+		'{username: $$u, password: $$p}' \
+		| curl -sf -X POST https://hub.docker.com/v2/users/login \
+			-H 'Content-Type: application/json' \
+			--data @- \
 		| jq -r '.token // empty'); \
 	if [ -z "$$token" ]; then \
 		echo "Docker Hub rejected the stored credential — re-run 'make login'" >&2; \
