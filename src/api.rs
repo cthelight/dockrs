@@ -1610,6 +1610,18 @@ pub(crate) fn json_err(status: StatusCode, msg: String) -> Response {
     (status, Json(json!({ "ok": false, "error": msg }))).into_response()
 }
 
+/// True when the error chain carries an `ENAMETOOLONG` from the OS: a name
+/// component past NAME_MAX or a full path past PATH_MAX. `std` reports it
+/// as `InvalidFilename`. The name came from the client, so this is client
+/// input the filesystem refuses, not a server fault.
+fn name_too_long(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .map(|io| io.kind() == std::io::ErrorKind::InvalidFilename)
+            .unwrap_or(false)
+    })
+}
+
 /// Maps a `files` error to a precise status via its marker type; anything
 /// untyped is an unexpected I/O failure and becomes a 500.
 fn files_error(e: anyhow::Error) -> Response {
@@ -1621,6 +1633,15 @@ fn files_error(e: anyhow::Error) -> Response {
             Json(json!({ "ok": false, "code": "mtime_conflict", "error": m.to_string() })),
         )
             .into_response();
+    }
+    // An over-long name is a 400, not a 500: the request itself is the
+    // problem (and the raw io message would bury it under the rejected
+    // name's full text).
+    if name_too_long(&e) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "the name is too long for the filesystem (255 bytes per path component)".to_string(),
+        );
     }
     let status = if e.downcast_ref::<files::FileNotFound>().is_some() {
         StatusCode::NOT_FOUND
@@ -5018,6 +5039,53 @@ esac
             ))
             .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// A name the filesystem refuses as too long (a component past NAME_MAX)
+    /// is client input, not a server fault: a clear 400, never a 500.
+    #[tokio::test]
+    async fn over_long_names_are_bad_requests_not_server_faults() {
+        let h = Harness::new();
+        let long = format!("{}.txt", "n".repeat(255)); // 259 > NAME_MAX
+        std::fs::write(h.stack_dir.join("keepme.txt"), "x").unwrap();
+
+        let body = json!({"name": long});
+        let (status, _, resp) = h
+            .send(post_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "create with an over-long name"
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("too long"),
+            "the error explains itself: {v:?}"
+        );
+
+        // Renaming onto an over-long name is the same story.
+        let body = json!({"from": "keepme.txt", "to": long});
+        let (status, _, resp) = h
+            .send(patch_json(
+                "/api/stacks/faketest/files",
+                &body.to_string(),
+                CSRF,
+            ))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "rename onto an over-long name"
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("too long"), "{v:?}");
+        // The source is untouched.
+        assert!(h.stack_dir.join("keepme.txt").is_file());
     }
 
     // -------------------------------------------------------------------------
