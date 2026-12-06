@@ -152,19 +152,12 @@
                 <button class="btn" id="logs-copy" title="Copy the visible log">Copy</button>
               </div>
             </div>
-            <!-- In-flight stack actions: live progress lines polled from
-                 /api/stacks/{name}/jobs while this page is open, so a long
-                 pull or build shows what it is doing instead of a silent
-                 spinner. The strip empties itself when the action finishes. -->
-            <div class="log-progress hidden" id="log-progress" aria-label="Running actions"></div>
-            <!-- Recent stack-action failures (replayed when the stream opens,
-                 pushed live while it runs). Kept out of #logs-view: the log
-                 body is one Text node that can't carry styled entries, and
-                 "Clear" wipes the view buffer, not these — they belong to
-                 the stream lifecycle, so a reconnect's replay refills them. -->
-            <div class="log-failures hidden" id="log-failures" aria-label="Recent action failures"></div>
             <div class="logs-scroll" id="logs-view" role="tabpanel" aria-labelledby="tab-logs">
-              <pre id="logs-body" class="logs-body"></pre>
+              <!-- One stream, two kinds of content: container log lines are
+                   plain text (a persistent Text node, appended incrementally),
+                   stack-action output (docker compose progress) interleaves
+                   inline as styled .log-action blocks — see app.js. -->
+              <div id="logs-body" class="logs-body"></div>
               <button id="logs-jump" class="logs-jump hidden" title="Scroll to the newest line">
                 <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="m6 14 6 6 6-6"/></svg>
                 <span id="logs-jump-label">Jump to latest</span>

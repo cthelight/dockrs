@@ -2,6 +2,7 @@ mod ansi;
 mod api;
 mod engine;
 mod files;
+mod logs;
 mod stacks;
 mod term;
 

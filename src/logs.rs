@@ -1,0 +1,763 @@
+//! The log hub: one live, shared tail per stack.
+//!
+//! dockrs renders compose output inline in a stack's log view (the way
+//! Dockge does) and merges the two streams a stack produces — the
+//! container logs, fetched natively from the Engine API, and the action
+//! output (`docker compose up/down/…`, which runs server-side and has no
+//! TTY to tee into) — into a single ordered stream:
+//!
+//! - **One fetch per stack.** A supervisor task owns the fetchers. When
+//!   the first client connects it (re)scans the stack's containers, and
+//!   each running container gets its own `GET /containers/{id}/logs`
+//!   follow-stream read into a shared buffer — no matter how many webui
+//!   clients watch the stack.
+//! - **Resilience.** Containers restart and get replaced mid-action, and
+//!   a daemon hiccup ends a follow-stream early. Fetchers retry errored
+//!   streams with a backoff, and the supervisor re-scans periodically (and
+//!   on demand, after an action) so replacements are picked up.
+//! - **One ring.** Every client sees the same buffer: a late joiner gets
+//!   the last lines and then live output. Action output is pushed straight
+//!   into the ring as it runs (the action layer holds a hub handle), so it
+//!   interleaves with container logs in order and is never lost between
+//!   fetchers.
+//! - **Retention.** When the last client leaves, the fetchers keep running
+//!   for `RETENTION` so a quick reopen resumes instead of re-tailing from
+//!   scratch; past that the hub shuts down and clears its ring, and the
+//!   next connection starts a fresh generation.
+//!
+//! Wire format stays the SSE the webui already speaks: container stdout as
+//! `data:` lines, container stderr as `event: stderr`, action output as
+//! `event: action` (see the log pane in `static/app.js`). The stream never
+//! ends on its own — a `: ping` comment every [`PING_EVERY`] of quiet
+//! keeps proxies (and the client's liveness check) honest.
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bollard::container::LogOutput;
+use bollard::errors::Error as DockerError;
+use bollard::query_parameters::LogsOptionsBuilder;
+use futures_util::{Stream, StreamExt, stream::unfold};
+use tokio::sync::{Notify, broadcast, watch};
+
+use crate::engine::Engine;
+use crate::stacks;
+
+/// Lines kept in the replay ring: what a client gets when it (re)connects.
+/// Past this the ring wraps (in bulk), and the webui's own 5000-line buffer
+/// takes over anyway.
+const RING_LINES: usize = 8000;
+
+/// How long a hub survives without clients before its fetchers are torn
+/// down and the ring cleared. Generous enough that a page reload or a view
+/// switch resumes the same streams; the next connect after that pays one
+/// fresh scan.
+const RETENTION: Duration = Duration::from_secs(120);
+
+/// How often the supervisor checks the retention clock.
+const REAP_TICK: Duration = Duration::from_secs(5);
+
+/// How often the supervisor re-lists the stack's containers, so a container
+/// replaced mid-action is picked up even if the action layer's notify raced
+/// a stream end.
+const RESCAN: Duration = Duration::from_secs(3);
+
+/// A fetcher's backoff after its stream *errored* (a dropped connection, a
+/// daemon hiccup). A stream that ended *cleanly* is not retried here — that
+/// means the container stopped, and re-tailing would replay its history
+/// into the ring as duplicates; the rescan reconciles instead.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// Initial tail for a fresh follow-stream. Bounded so a chatty container's
+/// history can't blow up the ring on join; the webui's tail request is the
+/// UX knob for "how much history do I want".
+const TAIL: &str = "500";
+
+/// Capacity of the live broadcast. Receivers that fall this far behind
+/// refill from the ring (which keeps far more) rather than showing a gap.
+const BROADCAST_CAP: usize = 1024;
+
+/// Idle keepalive: a `: ping` comment this often when nothing else flowed.
+const PING_EVERY: Duration = Duration::from_secs(15);
+
+/// One line in the hub's shared buffer. `seq` orders the whole stream;
+/// `service` is `None` for action output (and container lines whose labels
+/// are missing — the Engine's labels are advisory).
+#[derive(Clone, Debug)]
+struct HubLine {
+    seq: u64,
+    service: Option<String>,
+    stderr: bool,
+    /// True for action output (`docker compose` progress), false for
+    /// container logs. Drives both the wire event name and the pane's
+    /// styling.
+    action: bool,
+    text: String,
+}
+
+impl HubLine {
+    /// The wire representation: the SSE frame the webui parses. Container
+    /// stdout is a bare `data:` frame; container stderr and action output
+    /// are named events so the client can style them apart.
+    fn sse_frame(&self) -> String {
+        let mut out = String::with_capacity(self.text.len() + 32);
+        if self.action {
+            out.push_str("event: action\n");
+        } else if self.stderr {
+            out.push_str("event: stderr\n");
+        }
+        out.push_str("data: ");
+        out.push_str(&self.text);
+        out.push_str("\n\n");
+        out
+    }
+}
+
+/// A one-shot cancellation signal built on a `watch` channel: the value
+/// stays `true` once set, so a receiver that subscribes late still sees it
+/// (a bare `Notify` would lose the wakeup if it lands between polls).
+#[derive(Clone)]
+struct Cancel {
+    tx: watch::Sender<bool>,
+}
+
+impl Cancel {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self { tx }
+    }
+
+    fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Resolves once cancelled — or once every sender is gone (the fetcher
+    /// was dropped), which is treated as cancelled too.
+    async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// One running per-container fetch task, kept in the hub's map so a rescan
+/// can tell which containers already have one.
+struct Fetcher {
+    cancel: Cancel,
+    /// The task's handle: a rescan treats a *finished* task like a missing
+    /// fetcher (the container may have been restarted under the same id),
+    /// which avoids the fetcher having to remove its own entry — and the
+    /// race that would create with a rescan that replaced it.
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The shared per-stack state. Behind one `Arc` so every clone of the
+/// [LogHub] — fetchers, the supervisor, client streams — works on the same
+/// counters and buffers.
+struct HubState {
+    /// The normalized compose project name: containers are matched to this
+    /// hub by their `com.docker.compose.project` label.
+    project: String,
+    /// `None` only when the Engine connection could not be constructed at
+    /// all; the hub still works (action output flows), it just has no
+    /// container logs to fetch.
+    engine: Option<Arc<Engine>>,
+    /// The live fan-out. The ring carries replay; this carries live.
+    tx: broadcast::Sender<HubLine>,
+    /// The shared buffer. Lock order: `ring` before `fetchers` (only
+    /// [`HubState::shutdown`] holds both).
+    ring: Mutex<VecDeque<HubLine>>,
+    seq: AtomicU64,
+    /// Clients currently attached. Bumped by `LogHub::serve` before its
+    /// seed and dropped by the stream's `ClientGuard` — the retention
+    /// reaper's trigger.
+    clients: AtomicU64,
+    /// Last time a client attached — the retention clock's start.
+    last_client: Mutex<Option<Instant>>,
+    /// Wakes the supervisor for an immediate re-scan (after an action).
+    wake: Notify,
+    fetchers: Mutex<HashMap<String, Fetcher>>,
+    /// True when no supervisor is running. CAS'd dead→alive by
+    /// `LogHub::ensure_supervisor` so racing connects start exactly one.
+    supervisor_dead: AtomicBool,
+    /// Bumped every time a supervisor generation is spawned; the
+    /// generation guard only clears `supervisor_dead` if it's still the
+    /// newest generation, so a late old generation can't clobber a freshly
+    /// respawned one.
+    generation: AtomicU64,
+}
+
+/// The per-stack log hub. Cheap to clone; all state is shared. One hub per
+/// stack lives in `AppState::hubs` for the app's lifetime — the ring bounds
+/// its memory, and an idle hub costs nothing but the map entry.
+#[derive(Clone)]
+pub struct LogHub {
+    inner: Arc<HubState>,
+}
+
+impl LogHub {
+    /// A hub for the stack `name` (normalized to a compose project name for
+    /// label matching). `engine` may be `None` (no container logs, but
+    /// action output still flows).
+    pub fn new(name: &str, engine: Option<Arc<Engine>>) -> Self {
+        let (tx, _) = broadcast::channel(BROADCAST_CAP);
+        Self {
+            inner: Arc::new(HubState {
+                project: stacks::normalize_project_name(name),
+                engine,
+                tx,
+                ring: Mutex::new(VecDeque::with_capacity(RING_LINES)),
+                seq: AtomicU64::new(0),
+                clients: AtomicU64::new(0),
+                last_client: Mutex::new(None),
+                wake: Notify::new(),
+                fetchers: Mutex::new(HashMap::new()),
+                supervisor_dead: AtomicBool::new(true), // nothing running yet
+                generation: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Push one container log line (stdout or stderr), labelled with the
+    /// service it came from.
+    pub fn push_container(&self, service: Option<&str>, stderr: bool, text: &str) {
+        self.push(service, stderr, false, text);
+    }
+
+    /// Push one line of action output (`docker compose` progress). The
+    /// action layer calls this from its progress drain, so compose output
+    /// interleaves with the container logs in seq order.
+    pub fn push_action(&self, text: &str) {
+        self.push(None, false, true, text);
+    }
+
+    /// Append one line to the shared buffer and broadcast it. This is the
+    /// only write path — fetchers and action output both funnel through
+    /// here, so the ring and the live fan-out can never disagree.
+    ///
+    /// Seq assignment, the ring insert, and the broadcast all happen under
+    /// the one ring lock, giving the whole stream a single total order:
+    /// ring order == seq order == broadcast order. Without that, two
+    /// concurrent fetchers could interleave the three steps (ring order
+    /// diverging from seq order), and a client seeding from the ring would
+    /// then re-receive a line the broadcast delivers again. `send` is
+    /// non-blocking (bounded, lagged receivers skip), so holding the lock
+    /// across it is safe.
+    fn push(&self, service: Option<&str>, stderr: bool, action: bool, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let line = HubLine {
+            seq: self.inner.seq.fetch_add(1, Ordering::Relaxed),
+            service: service.map(str::to_string),
+            stderr,
+            action,
+            text: text.to_string(),
+        };
+        if ring.len() == RING_LINES {
+            // Make room in bulk, not per line.
+            ring.drain(0..RING_LINES / 8);
+        }
+        ring.push_back(line.clone());
+        // A receiver too slow to read simply misses lines — the ring keeps
+        // the copy, and the stream refills from it on `Lagged`.
+        let _ = self.inner.tx.send(line);
+    }
+
+    /// Tell the supervisor to re-scan the stack's containers now (after an
+    /// action changed what's running). Cheap: wakes the loop, which does
+    /// the (idempotent) listing.
+    pub fn notify_changed(&self) {
+        self.inner.wake.notify_one();
+    }
+
+    /// Attach a client: (re)start the supervisor if needed, seed the stream
+    /// from the ring (the last `tail` lines), and return the SSE body. The
+    /// stream lives until the client drops — its `ClientGuard` is what
+    /// takes this client back off the retention clock.
+    pub fn serve(&self, tail: usize, service: Option<&str>) -> LogStream {
+        let inner = &self.inner;
+        // Attach before anything else: two connects racing must both count.
+        inner.clients.fetch_add(1, Ordering::Relaxed);
+        *inner.last_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        // Subscribe *before* reading the ring: lines pushed in between are
+        // delivered by the receiver too, and the seq dedup below collapses
+        // the overlap (they're either already in the seed or skipped).
+        let rx = inner.tx.subscribe();
+        let mut pending: VecDeque<String> = VecDeque::new();
+        // `None` = nothing delivered yet (an empty ring): every live line
+        // must pass. Seeding sets it to the ring's newest seq so a later
+        // `Lagged` refill and the live feed don't re-send what the seed
+        // already carried.
+        let mut last_sent: Option<u64> = None;
+        {
+            // Seeding and the supervisor check happen under the ring lock:
+            // `shutdown` clears the ring under the same lock, so a client
+            // can never seed an already-reaped hub and then stream from a
+            // dead supervisor.
+            let ring = inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_supervisor();
+            if let Some(last) = ring.back() {
+                last_sent = Some(last.seq);
+            }
+            for line in ring.iter().skip(ring.len().saturating_sub(tail)) {
+                if service_matches(line, service) {
+                    pending.push_back(line.sse_frame());
+                }
+            }
+        }
+        LogStream {
+            hub: self.clone(),
+            live: Box::pin(live_feed(rx)),
+            service: service.map(str::to_string),
+            last_sent,
+            pending,
+            ping: Box::pin(tokio::time::sleep(PING_EVERY)),
+            _client: ClientGuard(self.clone()),
+        }
+    }
+
+    /// Everything in the ring after `after` (exclusive), in order — the
+    /// refill source for a lagged stream. `None` (nothing delivered yet)
+    /// refills the whole ring.
+    fn ring_since(&self, after: Option<u64>) -> Vec<HubLine> {
+        let ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        ring.iter()
+            .filter(|l| match after {
+                Some(a) => l.seq > a,
+                None => true,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /* ---------- supervisor ---------- */
+
+    /// Start the supervisor if none is running (idempotent: the CAS makes
+    /// it a no-op while one is alive). Called on every connect.
+    fn ensure_supervisor(&self) {
+        let inner = &self.inner;
+        if !inner.supervisor_dead.load(Ordering::Acquire) {
+            return;
+        }
+        if inner
+            .supervisor_dead
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let generation = inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let hub = self.clone();
+        tokio::spawn(async move {
+            // Generation guard: only the newest generation may mark the hub
+            // dead again, so a late old generation can't clobber a freshly
+            // respawned one. Runs on panic (unwind) too, so a panicking
+            // supervisor can't wedge the hub "alive" forever.
+            struct GenGuard<'a> {
+                dead: &'a AtomicBool,
+                generation: &'a AtomicU64,
+                id: u64,
+            }
+            impl Drop for GenGuard<'_> {
+                fn drop(&mut self) {
+                    if self.generation.load(Ordering::Acquire) == self.id {
+                        self.dead.store(true, Ordering::Release);
+                    }
+                }
+            }
+            let _guard = GenGuard {
+                dead: &hub.inner.supervisor_dead,
+                generation: &hub.inner.generation,
+                id: generation,
+            };
+            hub.supervise().await;
+        });
+    }
+
+    /// The supervisor loop: keep the fetchers in sync with what's running,
+    /// and shut down (fetchers included) once the hub has been idle past
+    /// retention.
+    async fn supervise(&self) {
+        let mut rescan = tokio::time::interval(RESCAN);
+        rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reap = tokio::time::interval(REAP_TICK);
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Each interval's first tick fires immediately: the supervisor
+        // re-scans as soon as it starts (so a fresh client doesn't wait a
+        // full RESCAN for its first lines), and checks retention right away
+        // too — a no-op unless the hub is already past it, which it can't
+        // be: a client just attached to spawn this generation.
+        loop {
+            tokio::select! {
+                _ = rescan.tick() => self.rescan().await,
+                _ = self.inner.wake.notified() => self.rescan().await,
+                _ = reap.tick() => {
+                    // `shutdown` re-checks the client count under the ring
+                    // lock; a false means a client attached in the meantime
+                    // and the supervisor stays.
+                    if self.reap_due() && self.shutdown() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the hub has been clientless long enough to reap.
+    fn reap_due(&self) -> bool {
+        let inner = &self.inner;
+        inner.clients.load(Ordering::Relaxed) == 0
+            && inner
+                .last_client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= RETENTION)
+                .unwrap_or(true)
+    }
+
+    /// Tear the generation down: cancel every fetcher and clear the ring
+    /// (and the sequence counter) so the next client starts a fresh
+    /// generation. Returns false — and changes nothing — if a client
+    /// attached since the reap check (its counter bump happens before its
+    /// seed, so a nonzero count here means the hub is in use).
+    ///
+    /// Runs under the ring lock, which is what makes reaping and connecting
+    /// atomic with respect to each other (see `serve`): the supervisor is
+    /// marked dead *before* the ring is cleared, so a connect that grabs
+    /// the lock right after sees the supervisor gone and respawns it.
+    fn shutdown(&self) -> bool {
+        let inner = &self.inner;
+        let mut ring = inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.clients.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        inner.supervisor_dead.store(true, Ordering::Release);
+        let mut fetchers = inner.fetchers.lock().unwrap_or_else(|e| e.into_inner());
+        for f in fetchers.values() {
+            f.cancel.cancel();
+        }
+        fetchers.clear();
+        drop(fetchers);
+        ring.clear();
+        inner.seq.store(0, Ordering::Relaxed);
+        true
+    }
+
+    /// Re-list the stack's containers and reconcile the fetchers: start one
+    /// for each running container that lacks a live one, cancel the others.
+    /// Containers are matched by their `com.docker.compose.project` label
+    /// against this hub's normalized project name.
+    async fn rescan(&self) {
+        let Some(engine) = self.inner.engine.as_ref() else {
+            return; // no engine: nothing to reconcile (action output still flows)
+        };
+        let containers = match engine.list_containers().await {
+            Ok(list) => list,
+            Err(_) => return, // engine unreachable: keep the old fetchers
+        };
+        let want: HashMap<String, Option<String>> = containers
+            .iter()
+            .filter(|c| c.project.as_deref() == Some(self.inner.project.as_str()))
+            .filter(|c| c.running)
+            .map(|c| (c.id.clone(), c.service.clone()))
+            .collect();
+        // Cancel fetchers whose container stopped or vanished, and drop the
+        // entries of tasks that ended on their own (a clean stream end
+        // means the container stopped; a rescan restarts it only if it's
+        // somehow still running).
+        {
+            let mut fetchers = self
+                .inner
+                .fetchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fetchers.retain(|id, f| {
+                let keep = want.contains_key(id) && !f.task.is_finished();
+                if !keep {
+                    f.cancel.cancel();
+                }
+                keep
+            });
+        }
+        // Start fetchers for running containers that don't have one.
+        for (id, service) in want {
+            let mut fetchers = self
+                .inner
+                .fetchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if fetchers.contains_key(&id) {
+                continue;
+            }
+            let cancel = Cancel::new();
+            let hub = self.clone();
+            let fid = id.clone();
+            // The task owns the original `cancel` (to await cancellation);
+            // the map keeps a clone — both drive the same watch channel,
+            // so a rescan cancel reaches the running fetcher.
+            let fetcher_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                hub.follow(&fid, service.as_deref(), &cancel).await;
+            });
+            fetchers.insert(
+                id,
+                Fetcher {
+                    cancel: fetcher_cancel,
+                    task,
+                },
+            );
+        }
+    }
+
+    /// Follow one container's log stream into the hub until it ends or is
+    /// cancelled, retrying errored streams with a backoff.
+    async fn follow(&self, id: &str, service: Option<&str>, cancel: &Cancel) {
+        loop {
+            match self.tail_one(id, service, cancel).await {
+                TailOutcome::Retry => {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(RETRY) => {}
+                    }
+                }
+                TailOutcome::Stop => return,
+            }
+        }
+    }
+
+    /// Read one container's log stream into the hub.
+    async fn tail_one(&self, id: &str, service: Option<&str>, cancel: &Cancel) -> TailOutcome {
+        let Some(engine) = self.inner.engine.as_ref() else {
+            return TailOutcome::Stop;
+        };
+        let opts = LogsOptionsBuilder::default()
+            .follow(true)
+            .stdout(true)
+            .stderr(true)
+            .timestamps(false)
+            .tail(TAIL)
+            .build();
+        let mut stream = engine.docker().logs(id, Some(opts));
+        // Log writes can split a line across chunks (or pack several into
+        // one), and a chunk can split a UTF-8 sequence — so bytes are
+        // buffered per stream (stdout/stderr separately: a stderr chunk
+        // must not join a half-read stdout line) and only decoded once a
+        // newline completes the line. A trailing partial line at stream end
+        // is dropped, not flushed: the retry path re-tails from history,
+        // and flushing here would duplicate it when the re-tail delivers
+        // the completed line.
+        let mut stdout_buf: Vec<u8> = Vec::new();
+        let mut stderr_buf: Vec<u8> = Vec::new();
+        loop {
+            tokio::select! {
+                item = stream.next() => {
+                    let Some(item) = item else {
+                        // Clean end: the container stopped (a follow stream
+                        // ends after the history when it exits) or the
+                        // daemon closed the connection. Don't re-tail
+                        // blindly — the rescan decides.
+                        return TailOutcome::Stop;
+                    };
+                    let (stderr, bytes) = match item {
+                        Ok(out) => match out {
+                            LogOutput::StdOut { message } => (false, message),
+                            LogOutput::StdErr { message } => (true, message),
+                            LogOutput::StdIn { message } => (false, message),
+                            LogOutput::Console { message } => (false, message),
+                        },
+                        Err(e) => {
+                            // A 404 means the container is gone for good;
+                            // anything else (a stream reset) is retryable.
+                            let gone = matches!(
+                                e,
+                                DockerError::DockerResponseServerError { status_code: 404, .. }
+                            );
+                            return if gone {
+                                TailOutcome::Stop
+                            } else {
+                                TailOutcome::Retry
+                            };
+                        }
+                    };
+                    let buf = if stderr { &mut stderr_buf } else { &mut stdout_buf };
+                    buf.extend_from_slice(&bytes);
+                    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                        let mut line: Vec<u8> = buf.drain(..=nl).collect();
+                        // Strip the newline (and a preceding CR, for \r\n
+                        // writers).
+                        line.truncate(nl);
+                        if line.last() == Some(&b'\r') {
+                            line.pop();
+                        }
+                        let text = String::from_utf8_lossy(&line);
+                        self.push_container(service, stderr, &text);
+                    }
+                }
+                () = cancel.cancelled() => return TailOutcome::Stop,
+            }
+        }
+    }
+}
+
+enum TailOutcome {
+    /// The stream errored unexpectedly: retry after a backoff.
+    Retry,
+    /// The stream ended cleanly, the container is gone, or the fetcher was
+    /// cancelled: stop (the rescan decides whether a replacement is
+    /// needed).
+    Stop,
+}
+
+/// One client's SSE body: seeded from the ring, then follows the hub's live
+/// broadcast, refilling from the ring if it ever falls behind. The
+/// [ClientGuard] takes the client back off the hub's count when the stream
+/// is dropped (the client went away) — that count is what the retention
+/// reaper watches.
+pub struct LogStream {
+    hub: LogHub,
+    /// The hub's live feed, bridged onto a pollable stream (it owns the
+    /// broadcast receiver — see [`live_feed`]).
+    live: Pin<Box<dyn Stream<Item = Feed> + Send>>,
+    /// The `?service=` filter: `None` passes everything; a filter passes
+    /// only lines labelled with it — action output (no service) always
+    /// passes, being the stack's own output.
+    service: Option<String>,
+    /// The highest seq delivered to this client; lines at or below it were
+    /// already sent (dedupes the ring seed against the live feed). `None`
+    /// until the first line goes out.
+    last_sent: Option<u64>,
+    /// Encoded frames waiting to be written (the ring seed, live lines,
+    /// and lag refills all queue here).
+    pending: VecDeque<String>,
+    /// Idle keepalive: fires a `: ping` comment after PING_EVERY of quiet.
+    /// Boxed+pinned because [`tokio::time::Sleep`] is not `Unpin`.
+    ping: Pin<Box<tokio::time::Sleep>>,
+    _client: ClientGuard,
+}
+
+/// One event from the hub's live broadcast. `Lagged` tells the stream this
+/// client fell behind the broadcast buffer and must refill from the ring;
+/// the feed ending (the stream yielding nothing more) means the hub's
+/// sender closed — app shutdown.
+enum Feed {
+    Line(HubLine),
+    Lagged,
+}
+
+/// Bridges the hub's broadcast receiver onto a pollable [`Stream`].
+///
+/// A bare [`broadcast::Receiver`] has no public poll interface — only
+/// `recv().await`, which registers the waker that wakes it on the next
+/// line (`try_recv` never registers one, so a manual `poll_next` over it
+/// would never be woken). `unfold` owns the receiver and awaits `recv()`
+/// internally, so polling the returned stream does the registration; each
+/// poll yields at most one event, which [`LogStream::poll_next`] fans out.
+fn live_feed(rx: broadcast::Receiver<HubLine>) -> impl Stream<Item = Feed> + Send {
+    unfold(rx, |mut rx| async move {
+        match rx.recv().await {
+            Ok(line) => Some((Feed::Line(line), rx)),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some((Feed::Lagged, rx)),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    })
+}
+
+impl Stream for LogStream {
+    type Item = Result<String, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        // Drain anything already queued (the seed, or frames a live line
+        // just produced) before touching the feed.
+        if let Some(frame) = this.pending.pop_front() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        loop {
+            // Poll the feed into an owned value first: the borrow of
+            // `this.live` must end before the match body mutates the rest
+            // of the stream (`accept`, the ping timer, …).
+            let event = this.live.as_mut().poll_next(cx);
+            match event {
+                Poll::Ready(Some(Feed::Line(line))) => {
+                    this.ping = Box::pin(tokio::time::sleep(PING_EVERY));
+                    this.accept(line);
+                }
+                Poll::Ready(Some(Feed::Lagged)) => {
+                    // Fell behind the broadcast buffer: refill from the
+                    // ring (which keeps far more) instead of showing a gap.
+                    this.ping = Box::pin(tokio::time::sleep(PING_EVERY));
+                    let missed = this.hub.ring_since(this.last_sent);
+                    for line in missed {
+                        this.accept(line);
+                    }
+                }
+                // The sender lives as long as the hub (which lives as long
+                // as the app): a closed feed means shutdown — end.
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => break,
+            }
+            if let Some(frame) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(frame)));
+            }
+        }
+        // Quiet: arm the keepalive. A fired timer sends a `: ping` comment
+        // (and resets); otherwise pend until the feed or the timer wakes us.
+        if this.ping.as_mut().poll(cx).is_ready() {
+            this.ping = Box::pin(tokio::time::sleep(PING_EVERY));
+            return Poll::Ready(Some(Ok(": ping\n\n".to_string())));
+        }
+        Poll::Pending
+    }
+}
+
+impl LogStream {
+    /// Deliver one live line: skip anything already sent (the seed and the
+    /// feed overlap by design), advance the cursor, and queue the frame
+    /// when it passes the service filter.
+    fn accept(&mut self, line: HubLine) {
+        if self.last_sent.is_some_and(|sent| line.seq <= sent) {
+            return;
+        }
+        self.last_sent = Some(line.seq);
+        if service_matches(&line, self.service.as_deref()) {
+            self.pending.push_back(line.sse_frame());
+        }
+    }
+}
+
+/// Decrements the hub's client count when dropped: the stream (and its
+/// guard) lives as long as the client's connection, so the count hits zero
+/// exactly when the last client goes away.
+struct ClientGuard(LogHub);
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.inner.clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The per-connection service filter. Action output has no service and
+/// always passes (filtering it out would hide action results); container
+/// lines without a service label can't be placed on one and are filtered
+/// out like a mismatch.
+fn service_matches(line: &HubLine, service: Option<&str>) -> bool {
+    match service {
+        None => true,
+        Some(_) if line.action => true,
+        Some(svc) => line.service.as_deref() == Some(svc),
+    }
+}

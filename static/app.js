@@ -70,33 +70,25 @@ const busy = new Set(); // "name|action"
 let logsStack = null;
 let logsService = null;
 let logsEs = null;
-let logLines = [];      // received log lines, capped (source for filter/re-render)
+// Received log entries, capped (source for filter/re-render). Each is
+// { action, text }: action true marks a line of stack-action output
+// (docker compose progress) rendered as a styled inline entry, false a
+// container log line. Both kinds share one stream, interleaved in
+// arrival order — the action's output reads where it happened.
+let logEntries = [];
 let logFollow = true;   // auto-scroll to the newest line
 let logPendingNew = 0;  // lines received while not following
-// idle | waiting | streaming | ended — see startLogStream / renderDetail.
+// idle | waiting | streaming — see startLogStream / renderDetail.
 // "waiting" means the hash names a stack that isn't in the poll data yet;
 // the stream starts once it appears (and never spins against a 404).
-// "ended" means the server-side `logs -f` exited (the stack was downs or
-// stopped); renderDetail resumes the stream once the stack is running
-// containers again — e.g. after down → start.
+// The stream never ends server-side (action output flows even with no
+// containers running), so there is no "ended" phase.
 let logsPhase = "idle";
 // Manual reconnect backoff for when the EventSource reaches CLOSED — a
 // terminal failure the browser will not retry on its own (see startLogStream).
 // logRetryTimer is null while no retry is pending.
 let logRetryTimer = null;
 let logRetryDelay = 1000;
-// When the stream last ended (epoch ms, 0 = never). The ended → resume path
-// waits this long after the end before respawning, so a `logs -f` that keeps
-// dying while containers are up can't respawn on every poll tick.
-let logEndedAt = 0;
-const LOG_END_RESUME_MS = 3000;
-// Recent failed stack actions, shown in the #log-failures strip above the
-// log body: replayed when the stream opens, pushed live while it runs.
-// Newest first, deduped by job id — a reconnect's replay must not
-// duplicate entries already on screen.
-let actionFailures = [];
-const seenFailures = new Set();
-const MAX_FAILURES_SHOWN = 5;
 
 const $ = (id) => document.getElementById(id);
 
@@ -191,22 +183,12 @@ function enterDetail(name, svc) {
   sel.dataset.names = "";
   stopLogStream();
   // Fresh log view for the new stack — never mix two stacks' output.
-  logLines = [];
+  logEntries = [];
   logQueue = [];
   logPendingNew = 0;
   clearLogsDom();
   updateLogsCount();
   updateJumpBtn();
-  // Fresh failure strip for the new stack — the stream's replay refills
-  // it. (startLogStream deliberately does NOT clear the strip: a
-  // reconnect replays the same jobs, and they dedupe by id — clearing
-  // there would flicker the strip empty on every reconnect.)
-  resetActionFailures();
-  // Fresh progress strip + poller for the new stack. The poller gates
-  // itself on the stack appearing in the poll data (like the log stream's
-  // "waiting" phase), so starting it before the stack is known is safe.
-  resetActionProgress();
-  startJobsPolling();
   resetEditor();
   // Fresh detail page: back to the logs tab, no usage samples from another
   // stack (colors are assigned per stack, so they reset too).
@@ -227,8 +209,6 @@ function enterDetail(name, svc) {
 function leaveDetail() {
   stopLogStream();
   stopUsagePolling();
-  stopJobsPolling();
-  resetActionProgress();
   logsStack = null;
   logsPhase = "idle";
   filesStack = null;
@@ -796,7 +776,7 @@ function syncLogsServiceOptions(s) {
 /* Same stack, different deep-linked service (back/forward between
    #/stack/x and #/stack/x?svc=y): retarget the log filter without
    rebuilding the page. A running stream restarts on the new filter; the
-   waiting/ended paths pick it up whenever they respawn. */
+   waiting path picks it up when the stream respawns. */
 function retargetLogService(svc) {
   const sel = $("logs-service");
   logsService = svc || null;
@@ -880,14 +860,6 @@ function renderDetail() {
     syncLogsServiceOptions(s);
     // The stream may have been waiting for this stack to show up in polls.
     if (logsPhase === "waiting") startLogStream();
-    // Or it ended when the stack went down: resume once containers are
-    // up again (gated, so a dying `logs -f` can't respawn every tick).
-    else if (
-      logsPhase === "ended" &&
-      s.up > 0 &&
-      Date.now() - logEndedAt >= LOG_END_RESUME_MS
-    )
-      startLogStream();
     // Same for usage polling stopped while the stack was unknown.
     if (detailTab === "usage" && !usageTimer) startUsagePolling();
     if (filesPending) {
@@ -906,9 +878,6 @@ function renderDetail() {
   stopLogStream();
   logsPhase = "waiting";
   stopUsagePolling();
-  // The strip empties; the poller's gate keeps it empty until the stack
-  // returns (the timer itself stays — see pollStackJobs).
-  resetActionProgress();
   filesPending = true;
   const waiting = !loadedOnce || apiFailed;
   $("detail-note-back").classList.toggle("hidden", waiting);
@@ -920,14 +889,6 @@ function renderDetail() {
       ? "Can't reach the dockrs server — retrying automatically."
       : "Fetching the stack list."
     : "It may have been removed, or its directory has no compose file.";
-}
-
-/* Strip titles (progress and failure): "Restart web" for a per-service
-   job, "Restart" for a stack-level one — the service is part of the name
-   so a per-service job is distinguishable at a glance. */
-function actionLabel(act, svc) {
-  const base = ACTION_LABELS[act] || act || "Action";
-  return svc ? `${base} ${svc}` : base;
 }
 
 async function onAction(name, act, svc) {
@@ -964,15 +925,18 @@ async function onAction(name, act, svc) {
     if (r.status !== 202 || !d.id) {
       throw new Error(d.output || d.error || `HTTP ${r.status}`);
     }
+    // The action's output streamed into the log pane as it ran — the toast
+    // only reports the outcome (a failure's detail is a couple of clicks
+    // away in the stream, not worth a second copy in a toast).
     const job = await waitForJob(d.id);
     if (job.status === "ok") {
-      // Successes carry the job output too: a build log is just as useful
-      // to read (and copy) after a clean build as after a broken one.
-      toast(`${label} “${subject}” — ok`, "ok", job.output || "");
+      toast(`${label} “${subject}” — ok`, "ok");
     } else {
-      toast(`${label} “${subject}” failed`, "error", job.output || "action failed");
+      toast(`${label} “${subject}” failed`, "error");
     }
   } catch (e) {
+    // The request itself failed (transport, not the action): its message
+    // exists nowhere else, so it rides along.
     toast(`${label} “${subject}” failed`, "error", String(e.message || e));
   } finally {
     busy.delete(key);
@@ -1000,10 +964,10 @@ async function waitForJob(id) {
   }
 }
 
-/* Copy button for compose output inside a <summary> (toasts, the failure
-   strip) — build logs are meant to be copied out for debugging. The label
-   swap is the feedback (a toast would compete with the output being
-   read), and preventDefault keeps the click from toggling the details.
+/* Copy button for compose output inside a toast's <summary> — build logs
+   are meant to be copied out for debugging. The label swap is the feedback
+   (a toast would compete with the output being read), and preventDefault
+   keeps the click from toggling the details.
    Browsers without the async clipboard API (plain-http origins other than
    localhost) report the failure through the same label swap. */
 function outputCopyButton(text) {
@@ -2005,218 +1969,11 @@ function teardownTermSession() {
 
 const MAX_LOG_LINES = 5000; // client-side cap; oldest lines are dropped
 
-/* ---------- action-failure strip ----------
- * Failed stack actions surface above the log body: what broke, and what
- * compose said about it. The server sends each failure as an `event:
- * action` frame — replayed when the stream opens, pushed live while it
- * runs — and both arrive here through the same handler. */
-
-function resetActionFailures() {
-  actionFailures = [];
-  seenFailures.clear();
-  renderActionFailures();
-}
-
-/* One failure frame (a job's JSON). Deduped by id: the replay at the top
-   of a (re)connected stream repeats entries already on screen. */
-function addLogFailure(f) {
-  if (!f || typeof f.id !== "number" || seenFailures.has(f.id)) return;
-  seenFailures.add(f.id);
-  actionFailures.unshift(f);
-  if (actionFailures.length > MAX_FAILURES_SHOWN) {
-    actionFailures.length = MAX_FAILURES_SHOWN;
-  }
-  renderActionFailures();
-}
-
-/* Rebuilt from scratch on change — entries are few (capped), and a full
-   re-render keeps the newest-first order and the single expanded entry
-   trivial. Built with textContent: the output is arbitrary compose
-   output and must never be parsed as markup. */
-function renderActionFailures() {
-  const strip = $("log-failures");
-  strip.textContent = "";
-  strip.classList.toggle("hidden", actionFailures.length === 0);
-  actionFailures.forEach((f, i) => {
-    // Newest first; only the newest starts expanded — the rest are one
-    // click away, and the strip never dominates the log body.
-    const det = document.createElement("details");
-    if (i === 0) det.open = true;
-    const sum = document.createElement("summary");
-    const badge = document.createElement("span");
-    badge.className = "log-failure-badge";
-    badge.textContent = "failed";
-    const title = document.createElement("span");
-    // The badge carries the "failed" meaning; the title names the action.
-    title.textContent = actionLabel(f.action, f.service);
-    const when = document.createElement("span");
-    when.className = "log-failure-when";
-    when.textContent = ago(new Date(f.finished_ms || f.created_ms || Date.now()));
-    sum.append(badge, title, when);
-    // With output to read, a copy button rides along — the whole point of
-    // the strip is debugging, and the output is arbitrary compose text.
-    if (f.output) sum.append(outputCopyButton(f.output));
-    const pre = document.createElement("pre");
-    pre.textContent = f.output || "no output captured";
-    det.append(sum, pre);
-    strip.appendChild(det);
-  });
-}
-
-/* ---------- action-progress strip ----------
- * In-flight stack actions, above the log body: while an action runs (a big
- * image pull can take minutes), its recent compose output lines are polled
- * from GET /api/stacks/{name}/jobs — the failure strip shows what broke,
- * this shows what is happening. The strip empties itself when the action
- * finishes; the job's full output is then in the toast (ok) or the failure
- * strip (failed). */
-
-const JOBS_POLL_MS = 1000;
-
-let actionJobs = [];      // in-flight jobs from the last poll, oldest first
-let jobsTimer = null;     // setInterval handle while the detail page is open
-let jobsFetching = false; // a poll is in flight — don't pile up requests
-let jobsSig = "";         // render signature of the last rebuild
-
-/* "12s" / "2m 05s" / "1h 03m" — the strip's elapsed readout. */
-function fmtElapsed(ms) {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
-  return `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, "0")}m`;
-}
-
-function startJobsPolling() {
-  stopJobsPolling();
-  pollStackJobs(); // first fetch without waiting a full interval
-  jobsTimer = setInterval(() => {
-    // Hidden tabs are throttled by browsers anyway; don't pile up requests.
-    if (!document.hidden) pollStackJobs();
-  }, JOBS_POLL_MS);
-}
-
-function stopJobsPolling() {
-  if (jobsTimer) {
-    clearInterval(jobsTimer);
-    jobsTimer = null;
-  }
-}
-
-/* New stack (or leaving the detail page): drop every trace of the old one.
-   The timer itself is stopped by the caller — renderDetail's stack-gone
-   branch keeps it running so the strip refills when the stack returns. */
-function resetActionProgress() {
-  actionJobs = [];
-  jobsSig = "";
-  renderActionProgress();
-}
-
-async function pollStackJobs() {
-  const stack = route.view === "detail" ? route.stack : null;
-  if (!stack || jobsFetching) return;
-  // Not in the poll data (yet): like the log stream's "waiting" phase, the
-  // timer keeps running but the request waits for the stack to appear —
-  // hammering a 404 every second would be pointless.
-  if (!stacks.some((s) => s.name === stack)) return;
-  jobsFetching = true;
-  try {
-    const r = await api(`/api/stacks/${encodeURIComponent(stack)}/jobs`);
-    // Navigated to another stack (or back to the overview) while in flight.
-    if (stack !== route.stack || route.view !== "detail") return;
-    if (r.status === 200 && Array.isArray(r.data)) {
-      actionJobs = r.data;
-      renderActionProgress();
-      updateJobElapsed();
-    }
-  } catch {
-    // Transient failure: the next tick retries; the last render stands.
-  } finally {
-    jobsFetching = false;
-  }
-}
-
-/* Elapsed ticks every second even when the output hasn't changed — an
-   in-place text update keeps that off the rebuild path (elapsed is
-   deliberately not part of the signature). */
-function updateJobElapsed() {
-  const now = Date.now();
-  document.querySelectorAll("#log-progress .jprogress-elapsed").forEach((el) => {
-    el.textContent = fmtElapsed(now - Number(el.dataset.created));
-  });
-}
-
-/* Rebuilt when the job set, statuses, or output change (signature); the
-   elapsed readouts update in place. Which entries are expanded — and which
-   outputs are scrolled to the bottom — survive the rebuild. Built with
-   textContent: the output is arbitrary compose output and must never be
-   parsed as markup. */
-function renderActionProgress() {
-  const strip = $("log-progress");
-  const sig = actionJobs
-    .map((j) => {
-      const lines = j.progress || [];
-      return `${j.id}:${j.status}:${lines.length}:${lines[lines.length - 1] || ""}`;
-    })
-    .join("|");
-  if (sig === jobsSig) return;
-  jobsSig = sig;
-  const openIds = new Set();
-  const atBottom = new Set();
-  strip.querySelectorAll("details[data-job]").forEach((d) => {
-    if (d.open) openIds.add(d.dataset.job);
-    const pre = d.querySelector("pre");
-    if (pre && pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20) {
-      atBottom.add(d.dataset.job);
-    }
-  });
-  strip.textContent = "";
-  strip.classList.toggle("hidden", actionJobs.length === 0);
-  actionJobs.forEach((j) => {
-    const lines = j.progress || [];
-    const det = document.createElement("details");
-    det.dataset.job = String(j.id);
-    det.open = openIds.has(String(j.id));
-    const sum = document.createElement("summary");
-    if (j.status === "running") {
-      const sp = document.createElement("span");
-      sp.className = "spin";
-      sp.setAttribute("aria-hidden", "true");
-      sum.appendChild(sp);
-    } else {
-      // Queued behind another action on the same stack (per-stack lock).
-      const badge = document.createElement("span");
-      badge.className = "jprogress-badge";
-      badge.textContent = "queued";
-      sum.appendChild(badge);
-    }
-    const title = document.createElement("span");
-    title.className = "jprogress-action";
-    // The badge/spinner carries the state meaning; the title names the action.
-    title.textContent = actionLabel(j.action, j.service);
-    const elapsed = document.createElement("span");
-    elapsed.className = "jprogress-elapsed";
-    elapsed.dataset.created = String(j.created_ms);
-    elapsed.textContent = fmtElapsed(Date.now() - j.created_ms);
-    sum.append(title, elapsed);
-    // The newest output line, full width under the header — the one thing
-    // worth seeing without expanding.
-    const latest = document.createElement("span");
-    latest.className = "jprogress-latest";
-    latest.textContent = lines.length ? lines[lines.length - 1] : "starting…";
-    sum.appendChild(latest);
-    const pre = document.createElement("pre");
-    pre.textContent = lines.join("\n");
-    det.append(sum, pre);
-    strip.appendChild(det);
-    if (atBottom.has(String(j.id))) pre.scrollTop = pre.scrollHeight;
-  });
-}
-
 function startLogStream() {
   stopLogStream();
   if (!logsStack) return;
   // A fresh stream tails from the start: don't mix old and new output.
-  logLines = [];
+  logEntries = [];
   logFollow = true;
   logPendingNew = 0;
   clearLogsDom();
@@ -2229,10 +1986,10 @@ function startLogStream() {
   logsPhase = "streaming";
   let opened = false;
   es.onopen = () => {
-    // A reconnect re-tails from the start: drop the old lines first so the
-    // resent tail doesn't duplicate output already on screen.
+    // A reconnect re-seeds from the hub's ring: drop the old lines first so
+    // the resent tail doesn't duplicate output already on screen.
     if (opened) {
-      logLines = [];
+      logEntries = [];
       logPendingNew = 0;
       clearLogsDom();
       updateLogsCount();
@@ -2241,37 +1998,20 @@ function startLogStream() {
     logRetryDelay = 1000;
     setLive(true);
   };
+  // Container stdout: a bare `data:` frame.
   es.onmessage = (e) => appendLog(e.data);
-  // compose's own diagnostics (warnings, fatal errors) arrive as named
-  // events — `onmessage` never fires for those. Prefixed so they read as
-  // compose output, not container output.
+  // Container stderr arrives as a named event — `onmessage` never fires for
+  // those. Prefixed so it reads as container output, not stdout.
   es.addEventListener("stderr", (e) => appendLog("[stderr] " + e.data));
-  // Failed stack actions (replayed on open, pushed live while open): a
-  // named event with the job's JSON — the strip renders it, the log body
-  // never sees it.
+  // Stack-action output (docker compose progress) interleaves with the
+  // container logs in stream order: a named event carrying the raw line,
+  // rendered inline as a styled entry — not a popup or a separate strip.
   es.addEventListener("action", (e) => {
     if (logsEs !== es) return; // superseded stream; ignore its late events
-    let f;
-    try {
-      f = JSON.parse(e.data);
-    } catch {
-      return; // a malformed frame isn't worth surfacing
-    }
-    addLogFailure(f);
+    appendAction(e.data);
   });
-  es.addEventListener("done", () => {
-    if (logsEs !== es) return; // superseded stream; ignore its late events
-    // The server-side `logs -f` exited (e.g. stopped project). Close
-    // explicitly, or EventSource would reconnect and respawn it forever.
-    es.close();
-    logsEs = null;
-    logsPhase = "ended";
-    logEndedAt = Date.now();
-    setLive(false);
-    // Say what happens next: the poll resumes the stream by itself once
-    // the stack's containers are running again (see renderDetail).
-    $("logs-status").textContent = "stream ended — resumes when the stack runs";
-  });
+  // The stream never ends server-side (the hub keeps action output flowing
+  // even with no containers up), so there is no `done` event to handle.
   es.onerror = () => {
     if (logsEs !== es) return; // superseded stream; ignore its late events
     setLive(false);
@@ -2307,31 +2047,24 @@ function stopLogStream() {
   setLive(false);
 }
 
-// Log lines are queued and flushed once per animation frame: a chatty service
-// would otherwise force a full textContent re-layout per line.
+// Log entries are queued and flushed once per animation frame: a chatty
+// service would otherwise force a DOM write per line.
 let logQueue = [];
 let logFlushPending = false;
 
-/* The log body is one persistent Text node. New lines are appended with
-   appendData — O(new lines) — instead of `textContent +=`, which re-reads
-   and rewrites the whole body on every flush. The DOM copy is bounded like
-   the line buffer: once it grows past the cap plus a headroom, it is
-   rebuilt from the (trimmed) buffer, so a long session's DOM stays small
-   instead of growing forever. */
-let logDomText = null; // the Text node inside #logs-body
+/* The log body mixes two kinds of content. Container log lines are plain
+   text appended to a persistent Text node with appendData — O(new lines) —
+   instead of `textContent +=`, which rewrites the whole body per flush.
+   Stack-action output (docker compose progress) interleaves inline as
+   styled .log-action block divs. Consecutive container lines share one Text
+   node; an action line closes the run and appends a styled div, and the
+   next container line opens a fresh run. The DOM copy is bounded like the
+   entry buffer: once it grows past the cap plus a headroom, it is rebuilt
+   from the (trimmed) buffer, so a long session's DOM stays small instead of
+   growing forever. */
+let logDomText = null; // the current Text run inside #logs-body; null when
+                       // the last rendered entry was an action line
 let logDomLines = 0;   // lines currently in the DOM
-
-/* The log body element, with the persistent Text node (re)armed. */
-function logsBody() {
-  const body = $("logs-body");
-  if (!logDomText || !logDomText.isConnected) {
-    body.textContent = "";
-    logDomText = document.createTextNode("");
-    body.appendChild(logDomText);
-    logDomLines = 0;
-  }
-  return body;
-}
 
 function clearLogsDom() {
   $("logs-body").textContent = "";
@@ -2339,65 +2072,106 @@ function clearLogsDom() {
   logDomLines = 0;
 }
 
-function appendLog(line) {
-  logQueue.push(line);
+function pushLogEntry(en) {
+  logQueue.push(en);
   if (logFlushPending) return;
   logFlushPending = true;
   requestAnimationFrame(flushLogs);
 }
 
+/* A container log line (stdout, or stderr with its prefix). */
+function appendLog(text) {
+  pushLogEntry({ action: false, text });
+}
+
+/* A line of stack-action output — rendered inline, styled apart from
+   container output so the two read as distinct textures of one stream. */
+function appendAction(text) {
+  pushLogEntry({ action: true, text });
+}
+
 function flushLogs() {
   logFlushPending = false;
   if (!logQueue.length) return;
-  const lines = logQueue;
+  const entries = logQueue;
   logQueue = [];
-  for (const ln of lines) logLines.push(ln);
-  if (logLines.length > MAX_LOG_LINES) {
-    logLines.splice(0, logLines.length - MAX_LOG_LINES);
+  for (const en of entries) logEntries.push(en);
+  if (logEntries.length > MAX_LOG_LINES) {
+    logEntries.splice(0, logEntries.length - MAX_LOG_LINES);
   }
-  const visible = lines.filter(matchesLogFilter);
-  if (visible.length) {
-    const body = logsBody();
-    if (logFollow) {
-      logDomText.appendData(visible.join("\n") + "\n");
-      logDomLines += visible.length;
+  if (logFollow) {
+    const body = $("logs-body");
+    let rendered = 0;
+    for (const en of entries) {
+      if (!matchesLogEntry(en)) continue;
+      renderLogEntry(body, en);
+      rendered++;
+    }
+    if (rendered) {
       if (logDomLines > MAX_LOG_LINES + 500) {
         rerenderLogs(); // bound the DOM: rebuild from the trimmed buffer
       } else {
         body.scrollTop = body.scrollHeight;
       }
-    } else {
-      // Paused: keep the DOM untouched so the reading position never jumps;
-      // the jump button offers the accumulated count instead.
-      logPendingNew += visible.length;
     }
+  } else {
+    // Paused: keep the DOM untouched so the reading position never jumps;
+    // the jump button offers the accumulated count instead.
+    for (const en of entries) if (matchesLogEntry(en)) logPendingNew++;
   }
   updateLogsCount();
   updateJumpBtn();
+}
+
+/* Render one entry into the body. A container line extends the current Text
+   run — a leading \n separates it from the run's previous line; runs carry
+   no trailing newline, so an action div that follows never doubles up a
+   blank line. An action line closes the run and appends a styled block div. */
+function renderLogEntry(body, en) {
+  if (en.action) {
+    logDomText = null;
+    const div = document.createElement("div");
+    div.className = "log-action";
+    div.textContent = en.text;
+    body.appendChild(div);
+  } else {
+    if (!logDomText) {
+      logDomText = document.createTextNode("");
+      body.appendChild(logDomText);
+    } else {
+      logDomText.appendData("\n");
+    }
+    logDomText.appendData(en.text);
+  }
+  logDomLines++;
 }
 
 /* ----- log line filter ----- */
 
 let logFilterText = "";
 
-function matchesLogFilter(line) {
-  return !logFilterText || line.toLowerCase().includes(logFilterText);
+function matchesLogEntry(en) {
+  return !logFilterText || en.text.toLowerCase().includes(logFilterText);
 }
 
-/* Rebuild the visible text from the line buffer (filter change, or resuming
+/* Rebuild the visible DOM from the entry buffer (filter change, or resuming
    the follow after a pause buffered new lines out of sight). Also the trim
    path: rebuilding from the capped buffer keeps the DOM bounded. */
 function rerenderLogs() {
-  const visible = logLines.filter(matchesLogFilter);
-  const body = logsBody();
-  logDomText.data = visible.length ? visible.join("\n") + "\n" : "";
-  logDomLines = visible.length;
+  const body = $("logs-body");
+  body.textContent = "";
+  logDomText = null;
+  logDomLines = 0;
+  for (const en of logEntries) {
+    if (!matchesLogEntry(en)) continue;
+    renderLogEntry(body, en);
+  }
   if (logFollow) body.scrollTop = body.scrollHeight;
   updateLogsCount();
 }
 
 function updateLogsCount() {
-  const n = logLines.length;
+  const n = logEntries.length;
   if (!n) {
     $("logs-count").textContent = "";
     return;
@@ -2406,7 +2180,7 @@ function updateLogsCount() {
   // the buffer total reads like a dead stream, not an empty result.
   if (logFilterText) {
     let m = 0;
-    for (const ln of logLines) if (matchesLogFilter(ln)) m++;
+    for (const en of logEntries) if (matchesLogEntry(en)) m++;
     $("logs-count").textContent =
       `${m.toLocaleString()} / ${n.toLocaleString()} line${n === 1 ? "" : "s"} match`;
     return;
@@ -3699,7 +3473,7 @@ $("add-name").addEventListener("keydown", (e) => {
 });
 
 $("logs-clear").addEventListener("click", () => {
-  logLines = [];
+  logEntries = [];
   logQueue = [];
   logPendingNew = 0;
   clearLogsDom();
@@ -3707,8 +3481,15 @@ $("logs-clear").addEventListener("click", () => {
   updateJumpBtn();
 });
 $("logs-copy").addEventListener("click", () => {
+  // Copy the filtered buffer — what the pane shows — rather than the DOM:
+  // container lines and action lines are separate nodes, and the buffer is
+  // the single source of truth for the visible set (one line per entry).
+  const text = logEntries
+    .filter(matchesLogEntry)
+    .map((en) => en.text)
+    .join("\n");
   navigator.clipboard
-    .writeText($("logs-body").textContent)
+    .writeText(text)
     .then(
       () => toast("Log copied to clipboard", "ok"),
       (err) => toast("Copy failed", "error", String((err && err.message) || err))
