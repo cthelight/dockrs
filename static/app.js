@@ -1669,6 +1669,23 @@ function openTermFlow(stack) {
   openTermSvcPicker(stack);
 }
 
+/* The one dispatch for every action button in the UI (grid cards, service
+   rows' hover icons, the row menu, the detail header and chips). `term`
+   is not an action: with a service named it opens that service's terminal
+   directly; without one it opens the flow that decides (picker when the
+   stack has a choice, the dialog when it has exactly one). Everything
+   else runs through onAction — stack-level when `svc` is null,
+   per-service when it names one. */
+function dispatchAction(stack, act, svc) {
+  if (!stack || !act) return;
+  if (act === "term") {
+    if (svc) openTermDialog(stack, svc);
+    else openTermFlow(stack);
+    return;
+  }
+  onAction(stack, act, svc || null);
+}
+
 function openTermSvcPicker(stack) {
   const svc = attachableServices(stacks.find((x) => x.name === stack));
   // The state may have moved between the render and the click: re-check
@@ -3311,7 +3328,7 @@ $("grid").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
   if (btn) {
     const card = btn.closest(".card");
-    if (card && card.dataset.stack) onAction(card.dataset.stack, btn.dataset.act);
+    if (card && card.dataset.stack) dispatchAction(card.dataset.stack, btn.dataset.act, null);
     return;
   }
   // The service row's hover icons: the same per-service actions the detail
@@ -3320,10 +3337,7 @@ $("grid").addEventListener("click", (e) => {
   if (sact) {
     const card = sact.closest(".card");
     if (!card || !card.dataset.stack) return;
-    const stack = card.dataset.stack;
-    const svc = sact.dataset.svc;
-    if (sact.dataset.sact === "term") openTermDialog(stack, svc);
-    else onAction(stack, sact.dataset.sact, svc);
+    dispatchAction(card.dataset.stack, sact.dataset.sact, sact.dataset.svc);
     return;
   }
   // Clicking the rest of a service row opens its menu — the row used to
@@ -3369,8 +3383,7 @@ $("svc-menu").addEventListener("click", (e) => {
   // Keep the keyboard's place: the row regains focus (when it survived
   // the poll) before the action runs.
   if (anchor && anchor.isConnected) anchor.focus();
-  if (act === "term") openTermDialog(stack, svc);
-  else onAction(stack, act, svc);
+  dispatchAction(stack, act, svc);
 });
 
 // Arrows walk the menu's items (Home/End jump); focus lands on the first
@@ -3411,10 +3424,7 @@ $("stack-list").addEventListener("click", async (e) => {
 $("detail-actions").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
   if (!btn) return;
-  // The terminal is not an action: it opens the flow (picker when the
-  // stack has a choice, straight into the dialog when it doesn't).
-  if (btn.dataset.act === "term") return openTermFlow(route.stack);
-  onAction(route.stack, btn.dataset.act);
+  dispatchAction(route.stack, btn.dataset.act, null);
 });
 /* Per-service action buttons live in the detail page's service chips.
    Delegated like every polled region: the chips are rewritten in place
@@ -3422,9 +3432,7 @@ $("detail-actions").addEventListener("click", (e) => {
 $("detail-services").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-sact]");
   if (!btn) return;
-  // The terminal is not an action: it opens the two-stage dialog.
-  if (btn.dataset.sact === "term") return openTermDialog(route.stack, btn.dataset.svc);
-  onAction(route.stack, btn.dataset.sact, btn.dataset.svc);
+  dispatchAction(route.stack, btn.dataset.sact, btn.dataset.svc);
 });
 $("theme-toggle").addEventListener("click", () => {
   applyTheme(currentTheme() === "light" ? "dark" : "light", true);
