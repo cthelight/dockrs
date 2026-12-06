@@ -1549,6 +1549,7 @@ pub async fn stack_logs_live(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(q): Query<LogsQuery>,
+    headers: HeaderMap,
 ) -> Response {
     // The stack must exist: the hub is keyed by stack name, and a typo'd
     // name would otherwise spin up a hub (and a client-counted stream) for
@@ -1578,8 +1579,21 @@ pub async fn stack_logs_live(
             .into_response();
     }
 
+    // The client's SSE cursor — the `id` (seq) of the last line it saw,
+    // sent back as `Last-Event-ID` on reconnect. When the ring can prove
+    // contiguity from it the stream resumes from there instead of
+    // re-seeding under the client's buffer; a malformed value just reads
+    // as a fresh connect.
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok());
     let hub = state.hub(&name);
-    let body = axum::body::Body::from_stream(hub.serve(tail as usize, q.service.as_deref()));
+    let body = axum::body::Body::from_stream(hub.serve(
+        tail as usize,
+        q.service.as_deref(),
+        last_event_id,
+    ));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
     headers.insert(
@@ -2621,11 +2635,21 @@ esac
     /// buffering the body: the stream never ends on its own, so
     /// [`Harness::send`] (which collects the whole body) would hang on it.
     async fn open_logs(h: &Harness, query: &str) -> (StatusCode, HeaderMap, Body) {
+        open_logs_with(h, query, &[]).await
+    }
+
+    /// [`open_logs`] with extra request headers — the reconnect test sends
+    /// `Last-Event-ID` the way a browser's `EventSource` does.
+    async fn open_logs_with(
+        h: &Harness,
+        query: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Body) {
         let uri = format!("/api/stacks/faketest/logs{query}");
         let res = h
             .router
             .clone()
-            .oneshot(request(Method::GET, &uri, "", &[]))
+            .oneshot(request(Method::GET, &uri, "", extra))
             .await
             .expect("router call");
         let status = res.status();
@@ -2633,18 +2657,34 @@ esac
         (status, headers, res.into_body())
     }
 
+    /// The accumulated stream text without its `id:` lines: tests match on
+    /// the event/data frames, and the ids get their own exercises (the hub's
+    /// unit tests, the reconnect flow).
+    fn strip_id_lines(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for line in s.lines() {
+            if line.starts_with("id: ") {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
     /// Reads a streaming SSE body chunk by chunk until `done` sees the
-    /// accumulated text return true, then returns it. Panics if the stream
-    /// ends or stays quiet for 10 s before `done` fires — either means the
-    /// awaited frame never arrived.
+    /// accumulated text (minus the `id:` lines — see [`strip_id_lines`])
+    /// return true, then returns it. Panics if the stream ends or stays
+    /// quiet for 10 s before `done` fires — either means the awaited frame
+    /// never arrived.
     async fn read_sse_until(body: Body, done: impl Fn(&str) -> bool) -> String {
         let mut stream = body.into_data_stream();
         let mut acc = String::new();
         let deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
         tokio::pin!(deadline);
         loop {
-            if done(&acc) {
-                return acc;
+            if done(&strip_id_lines(&acc)) {
+                return strip_id_lines(&acc);
             }
             tokio::select! {
                 chunk = stream.next() => {
@@ -4155,6 +4195,82 @@ esac
             acc.matches("fake stderr note").count(),
             1,
             "neither may the stderr history: {acc}"
+        );
+    }
+
+    /// The reconnect flow at the wire, end to end: a fresh connect reseeds
+    /// behind a `reset` frame; a reconnect carrying the `Last-Event-ID` of
+    /// the last frame it saw resumes — no reset, no replay of what the pane
+    /// already holds, and a line pushed while "disconnected" arrives.
+    #[tokio::test]
+    async fn reconnect_resumes_from_last_event_id_without_resetting() {
+        let h = Harness::new();
+        let (status, _, body) = open_logs(&h, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+
+        // Fresh connect: the seed leads with `reset`, then the history.
+        let mut acc = String::new();
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            if acc.contains("fake split line two") {
+                break;
+            }
+            tokio::select! {
+                chunk = stream.next() => match chunk {
+                    Some(Ok(bytes)) => acc.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Err(e)) => panic!("log stream errored: {e}"),
+                    None => panic!("log stream ended early; got: {acc}"),
+                },
+                () = &mut deadline => panic!("the history never arrived; got: {acc}"),
+            }
+        }
+        assert!(
+            acc.contains("event: reset\n"),
+            "a fresh connect reseeds: {acc}"
+        );
+        // The cursor the client would send back: the id of its last frame.
+        let last_id: String = acc
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("id: "))
+            .expect("frames carry their id")
+            .trim()
+            .to_string();
+        drop(stream); // the client goes away
+
+        // Reconnect with the cursor, and push a line while "disconnected":
+        // the resume must carry it — and nothing the pane already had.
+        let (status, _, body) = open_logs_with(&h, "", &[("Last-Event-ID", &last_id)]).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+        h.state
+            .hub("faketest")
+            .push_action("resumed after the blip");
+        let mut acc = String::new();
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            if acc.contains("resumed after the blip") {
+                break;
+            }
+            tokio::select! {
+                chunk = stream.next() => match chunk {
+                    Some(Ok(bytes)) => acc.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Err(e)) => panic!("log stream errored: {e}"),
+                    None => panic!("log stream ended early; got: {acc}"),
+                },
+                () = &mut deadline => panic!("the resumed line never arrived; got: {acc}"),
+            }
+        }
+        assert!(
+            !acc.contains("event: reset"),
+            "an exact resume must not reset the pane: {acc}"
+        );
+        assert!(
+            !acc.contains("fake log line"),
+            "a resume must not replay history the pane holds: {acc}"
         );
     }
 

@@ -35,9 +35,14 @@
 //!
 //! Wire format stays the SSE the webui already speaks: container stdout as
 //! `data:` lines, container stderr as `event: stderr`, action output as
-//! `event: action` (see the log pane in `static/app.js`). The stream never
-//! ends on its own — a `: ping` comment every [`PING_EVERY`] of quiet
-//! keeps proxies (and the client's liveness check) honest.
+//! `event: action` (see the log pane in `static/app.js`). Every frame
+//! carries its `seq` as the SSE `id`, so a reconnecting client sends it
+//! back as `Last-Event-ID` and the hub resumes from there — the pane keeps
+//! its buffer and the reconnect is invisible. A connect the ring can't
+//! resume (fresh, or a gap it lost: wrap, reap, a restarted seq space)
+//! leads with `event: reset` before the full seed. The stream never ends
+//! on its own — a `: ping` comment every [`PING_EVERY`] of quiet keeps
+//! proxies (and the client's liveness check) honest.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -109,6 +114,12 @@ const BROADCAST_CAP: usize = 1024;
 /// Idle keepalive: a `: ping` comment this often when nothing else flowed.
 const PING_EVERY: Duration = Duration::from_secs(15);
 
+/// The first frame of a fresh or gap-reseeded stream: tells the client to
+/// drop its buffer, because the seed that follows is the whole story
+/// again. (SSE never dispatches an event with empty data, so the payload
+/// is a non-empty placeholder.)
+const RESET_FRAME: &str = "event: reset\ndata: reseed\n\n";
+
 /// One line in the hub's shared buffer. `seq` orders the whole stream;
 /// `service` is `None` for action output (and container lines whose labels
 /// are missing — the Engine's labels are advisory).
@@ -127,14 +138,20 @@ struct HubLine {
 impl HubLine {
     /// The wire representation: the SSE frame the webui parses. Container
     /// stdout is a bare `data:` frame; container stderr and action output
-    /// are named events so the client can style them apart.
+    /// are named events so the client can style them apart. Every frame
+    /// carries the line's `seq` as its SSE `id`: a reconnecting client
+    /// sends it back as `Last-Event-ID` and the hub resumes exactly where
+    /// it left off instead of re-seeding under the client's buffer.
     fn sse_frame(&self) -> String {
-        let mut out = String::with_capacity(self.text.len() + 32);
+        let mut out = String::with_capacity(self.text.len() + 48);
         if self.action {
             out.push_str("event: action\n");
         } else if self.stderr {
             out.push_str("event: stderr\n");
         }
+        out.push_str("id: ");
+        out.push_str(&self.seq.to_string());
+        out.push('\n');
         out.push_str("data: ");
         out.push_str(&self.text);
         out.push_str("\n\n");
@@ -315,11 +332,25 @@ impl LogHub {
         self.inner.wake.notify_one();
     }
 
-    /// Attach a client: (re)start the supervisor if needed, seed the stream
-    /// from the ring (the last `tail` lines), and return the SSE body. The
-    /// stream lives until the client drops — its `ClientGuard` is what
-    /// takes this client back off the retention clock.
-    pub fn serve(&self, tail: usize, service: Option<&str>) -> LogStream {
+    /// Attach a client: (re)start the supervisor if needed, seed the stream,
+    /// and return the SSE body. The stream lives until the client drops —
+    /// its `ClientGuard` is what takes this client back off the retention
+    /// clock.
+    ///
+    /// `last_event_id` is the client's `Last-Event-ID` (the `seq` of the
+    /// last line it saw, or `None` on a fresh connect). When the ring can
+    /// prove contiguity from it, the stream *resumes*: only the missed
+    /// lines are sent and the client keeps its buffer — a reconnect that
+    /// the pane never notices. Otherwise (fresh connect, or a gap the ring
+    /// can't cover: wrap, reap, or a seq space that restarted with the
+    /// app) the stream reseeds — a leading `event: reset` tells the client
+    /// to drop its buffer first.
+    pub fn serve(
+        &self,
+        tail: usize,
+        service: Option<&str>,
+        last_event_id: Option<u64>,
+    ) -> LogStream {
         let inner = &self.inner;
         // Attach before anything else: two connects racing must both count.
         inner.clients.fetch_add(1, Ordering::Relaxed);
@@ -332,7 +363,8 @@ impl LogHub {
         // `None` = nothing delivered yet (an empty ring): every live line
         // must pass. Seeding sets it to the ring's newest seq so a later
         // `Lagged` refill and the live feed don't re-send what the seed
-        // already carried.
+        // already carried — in resume mode too, where it also dedups the
+        // missed lines against the receiver's copy.
         let mut last_sent: Option<u64> = None;
         {
             // Seeding and the supervisor check happen under the ring lock:
@@ -344,25 +376,51 @@ impl LogHub {
             if let Some(last) = ring.back() {
                 last_sent = Some(last.seq);
             }
-            // The seed is the last `tail` lines plus the most recent action
-            // output, wherever it sits in the ring: action output has no
-            // source to re-tail from, so the window sliding past it (or a
-            // reap dropping the container lines around it) must not lose it
-            // from the pane — see `shutdown` and `ACTION_SEED_LINES`.
-            let window = ring.len().saturating_sub(tail);
-            let actions = ring.iter().filter(|l| l.action).count();
-            let skip_actions = actions.saturating_sub(ACTION_SEED_LINES);
-            let mut seen_actions = 0usize;
-            for (i, line) in ring.iter().enumerate() {
-                let keep = if line.action {
-                    let keep = seen_actions >= skip_actions;
-                    seen_actions += 1;
-                    keep
-                } else {
-                    i >= window
-                };
-                if keep && service_matches(line, service) {
-                    pending.push_back(line.sse_frame());
+            // Resume iff the client is current (nothing missed) or the ring
+            // still holds the line right after the one it saw. An id ahead
+            // of the ring (the seq space restarted with the app, or the
+            // client died long enough for the ring to wrap past it) is a
+            // gap: reseeding re-syncs the pane instead of filtering the
+            // new lines against a stale cursor.
+            let resumes = match last_event_id {
+                Some(id) => {
+                    ring.is_empty() // nothing to miss; keep the client's pane
+                        || ring.back().is_some_and(|last| id == last.seq) // current
+                        || ring.iter().any(|l| l.seq == id + 1) // contiguous resume
+                }
+                None => false,
+            };
+            if resumes {
+                // Just the missed lines, in order; no `reset` — the
+                // client's buffer is the story so far and stays.
+                for line in ring.iter().filter(|l| l.seq > last_event_id.unwrap_or(0)) {
+                    if service_matches(line, service) {
+                        pending.push_back(line.sse_frame());
+                    }
+                }
+            } else {
+                pending.push_back(RESET_FRAME.to_string());
+                // The seed is the last `tail` lines plus the most recent
+                // action output, wherever it sits in the ring: action
+                // output has no source to re-tail from, so the window
+                // sliding past it (or a reap dropping the container lines
+                // around it) must not lose it from the pane — see
+                // `shutdown` and `ACTION_SEED_LINES`.
+                let window = ring.len().saturating_sub(tail);
+                let actions = ring.iter().filter(|l| l.action).count();
+                let skip_actions = actions.saturating_sub(ACTION_SEED_LINES);
+                let mut seen_actions = 0usize;
+                for (i, line) in ring.iter().enumerate() {
+                    let keep = if line.action {
+                        let keep = seen_actions >= skip_actions;
+                        seen_actions += 1;
+                        keep
+                    } else {
+                        i >= window
+                    };
+                    if keep && service_matches(line, service) {
+                        pending.push_back(line.sse_frame());
+                    }
                 }
             }
         }
@@ -847,12 +905,12 @@ fn service_matches(line: &HubLine, service: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
-    /// Collect the seed frames a fresh stream yields: everything the ring
-    /// hands over before going quiet. The live feed pends once the seed is
+    /// Collect the seed frames a stream yields: everything the ring hands
+    /// over before going quiet. The live feed pends once the seed is
     /// drained (the keepalive is `PING_EVERY` away), so the timeout ends
     /// the drain deterministically.
-    async fn seed_frames(hub: &LogHub, tail: usize) -> Vec<String> {
-        let mut stream = hub.serve(tail, None);
+    async fn seed_frames(hub: &LogHub, tail: usize, last_event_id: Option<u64>) -> Vec<String> {
+        let mut stream = hub.serve(tail, None, last_event_id);
         let mut frames = Vec::new();
         while let Ok(Some(Ok(frame))) =
             tokio::time::timeout(Duration::from_millis(150), stream.next()).await
@@ -882,7 +940,7 @@ mod tests {
         for i in 0..100 {
             hub.push_container(Some("web"), false, &format!("container line {i}"));
         }
-        let frames = seed_frames(&hub, 10).await;
+        let frames = seed_frames(&hub, 10, None).await;
         let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
         assert!(
             payloads.contains(&"old compose output"),
@@ -914,7 +972,7 @@ mod tests {
         hub.push_action("compose output survives a reap");
         hub.push_container(Some("web"), false, "container line does not");
         assert!(hub.shutdown(), "no clients attached: the reap may proceed");
-        let frames = seed_frames(&hub, 300).await;
+        let frames = seed_frames(&hub, 300, None).await;
         let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
         assert!(
             payloads.contains(&"compose output survives a reap"),
@@ -927,7 +985,7 @@ mod tests {
         // New lines keep flowing after the teardown, ordered after the kept
         // ones (the seq counter was not reset).
         hub.push_action("new action after the reap");
-        let frames = seed_frames(&hub, 300).await;
+        let frames = seed_frames(&hub, 300, None).await;
         let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
         let kept = payloads
             .iter()
@@ -941,5 +999,61 @@ mod tests {
             kept < fresh,
             "the kept line must stay ordered ahead: {payloads:?}"
         );
+    }
+
+    /// An exact reconnect resumes: no reset frame, only the lines the
+    /// client missed — its buffer is the story so far and stays. The
+    /// missed frames carry their seq as the SSE id, so the next reconnect
+    /// can resume from them in turn.
+    #[tokio::test]
+    async fn serve_resumes_an_exact_reconnect_without_reset() {
+        let hub = LogHub::new("resumetest", None);
+        hub.push_container(Some("web"), false, "seen before");
+        hub.push_container(Some("web"), false, "missed one");
+        // The cursor is the first line's seq: everything after it was
+        // missed.
+        let frames = seed_frames(&hub, 300, Some(0)).await;
+        assert!(
+            !frames.iter().any(|f| f.starts_with("event: reset")),
+            "an exact resume must not reset the pane: {frames:?}"
+        );
+        let payloads: Vec<&str> = frames.iter().map(|f| payload(f)).collect();
+        assert!(payloads.contains(&"missed one"), "{frames:?}");
+        assert!(!payloads.contains(&"seen before"), "{frames:?}");
+        let missed = frames
+            .iter()
+            .find(|f| f.contains("data: missed one"))
+            .unwrap();
+        assert!(
+            missed.contains("id: 1\n"),
+            "frames carry their seq as the id: {missed:?}"
+        );
+    }
+
+    /// A reconnect the ring can't resume — the line after the client's
+    /// cursor fell out (a wrap, a reap) — reseeds: the leading `reset`
+    /// frame tells the client to drop its buffer, and the seed is the full
+    /// window again.
+    #[tokio::test]
+    async fn serve_reseeds_when_the_cursor_has_a_gap() {
+        let hub = LogHub::new("gaptest", None);
+        hub.push_container(Some("web"), false, "one");
+        hub.push_container(Some("web"), false, "two");
+        hub.push_container(Some("web"), false, "three");
+        // Drop the ring's first two lines, as a wrap would: a client whose
+        // cursor was the first line now has a gap (its `id + 1` is gone),
+        // and a resume would silently lose the dropped lines.
+        hub.inner.ring.lock().unwrap().drain(0..2);
+        let frames = seed_frames(&hub, 300, Some(0)).await;
+        assert!(
+            frames[0].starts_with("event: reset\n"),
+            "a gap must lead with the reset frame: {frames:?}"
+        );
+        let payloads: Vec<&str> = frames.iter().skip(1).map(|f| payload(f)).collect();
+        assert!(
+            payloads.contains(&"three") && !payloads.contains(&"two"),
+            "the reseed carries what the ring holds: {frames:?}"
+        );
+        assert!(!payloads.contains(&"one"), "{frames:?}");
     }
 }

@@ -230,6 +230,11 @@ rather than let a long-running stream scroll an action's output out of
 reach. Each container's history is injected once per hub generation —
 a fetcher re-attaching after a restart follows only fresh lines — so a
 restart can't flood every pane with a wall of stale duplicates.
+Reconnects resume instead of resetting: every frame carries its sequence
+number as the SSE id, the browser sends it back as `Last-Event-ID`, and
+the hub sends only the missed lines — the pane keeps its buffer and the
+blip is invisible. A client whose gap fell out of the ring (wrap, reap,
+or a server restart) is told so with a `reset` frame and re-seeded.
 `?service=` narrows the stream to one service; action output
 always passes, being the stack's own output.
 

@@ -1984,20 +1984,27 @@ function startLogStream() {
   const es = new EventSource(`/api/stacks/${encodeURIComponent(logsStack)}/logs?${params.toString()}`);
   logsEs = es;
   logsPhase = "streaming";
-  let opened = false;
   es.onopen = () => {
-    // A reconnect re-seeds from the hub's ring: drop the old lines first so
-    // the resent tail doesn't duplicate output already on screen.
-    if (opened) {
-      logEntries = [];
-      logPendingNew = 0;
-      clearLogsDom();
-      updateLogsCount();
-    }
-    opened = true;
+    // A reconnect no longer touches the buffer: every frame carries its
+    // seq as the SSE id, the browser sends it back as `Last-Event-ID`, and
+    // the hub resumes from there — the missed lines just arrive. The one
+    // thing that may still follow a reconnect is a `reset` frame (a gap the
+    // ring can't cover: wrap, reap, or a seq space that restarted); see the
+    // listener below.
     logRetryDelay = 1000;
     setLive(true);
   };
+  // A fresh seed — a new view, or a reconnect whose gap fell out of the
+  // ring — arrives behind a `reset` frame: drop the buffer so the seed that
+  // follows is the whole story, not an append to a stale pane. An exact
+  // resume sends no reset, and the pane keeps what it had.
+  es.addEventListener("reset", () => {
+    if (logsEs !== es) return; // superseded stream; ignore its late frames
+    logEntries = [];
+    logPendingNew = 0;
+    clearLogsDom();
+    updateLogsCount();
+  });
   // Container stdout: a bare `data:` frame.
   es.onmessage = (e) => appendLog(e.data);
   // Container stderr arrives as a named event — `onmessage` never fires for
