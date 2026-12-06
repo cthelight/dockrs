@@ -3573,6 +3573,13 @@ $("logs-copy").addEventListener("click", () => {
     toast("No lines to copy", "ok");
     return;
   }
+  // The Clipboard API only exists in secure contexts (HTTPS or localhost).
+  // On a plain-HTTP LAN deploy (`http://192.168.x.x:8080`) it is simply
+  // undefined — say so instead of throwing a TypeError into the void.
+  if (!navigator.clipboard) {
+    toast("Copy unavailable", "error", "The browser only allows clipboard access over HTTPS or localhost.");
+    return;
+  }
   navigator.clipboard
     .writeText(text)
     .then(
