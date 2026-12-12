@@ -212,18 +212,19 @@ entirely; the first request resumes full-rate sampling within a tick.
 | Start   | `docker compose up -d --remove-orphans`             |
 | Stop    | `docker compose stop`                               |
 | Restart | `docker compose restart` (falls back to `up -d`)    |
-| Update  | `docker compose pull`, then `up -d --build --remove-orphans`; pull-only when nothing is running (never starts a stopped stack) |
+| Update  | `docker compose pull`, then `up -d --build --remove-orphans`; pull-only when nothing is running (never starts a stopped stack). The stack dockrs itself runs in updates through a [chaperone](#self-update) instead |
 | Build   | `docker compose build` (detail page, buildable stacks only) |
 | Down    | `docker compose down --remove-orphans` (volumes kept; UI confirms first) |
 
 Actions run as background jobs: `POST` returns `202 Accepted` with a job
 object, and the UI polls `GET /api/jobs/{id}` until it finishes (compose
 commands can take minutes). Job status is one of `queued`, `running`, `ok`,
-`failed`, and the finished job carries the command output — but the output
-doesn't ride in the toast: it streams into the stack's log pane while the
-action runs (see below), so a big pull or build is visible, and copyable
-with the pane's Copy button, exactly where it happened. The toast only
-reports the outcome.
+`failed`, or `detached` (the [self-update](#self-update) handoff — the work
+deliberately left the process), and the finished job carries the command
+output — but the output doesn't ride in the toast: it streams into the
+stack's log pane while the action runs (see below), so a big pull or build
+is visible, and copyable with the pane's Copy button, exactly where it
+happened. The toast only reports the outcome.
 
 Every service also has its own **start / stop / restart** controls on the
 detail page (small icons on its chip):
@@ -281,6 +282,71 @@ or a server restart) is told so with a `reset` frame and re-seeded.
 `?service=` narrows the stream to one service; action output
 always passes, being the stack's own output.
 
+## Self-update
+
+dockrs can update **itself** from its own UI — but only when it runs as a
+stack it maintains (its own directory under the stacks dir, managed by
+itself), because updating a stack normally recreates the container that is
+running the update: the compose subprocess lives *inside* that container
+and dies before the replacement is created. Everything else about the
+Update action stays exactly the same.
+
+When the Update action targets the stack dockrs is running in, it splits
+in two:
+
+1. **Pull, in-process** — `docker compose pull` runs like any action's,
+   with its output streaming into the log pane.
+2. **Chaperone** — a short-lived container (`dockrs-selfupdate-<id>`) is
+   started from dockrs's own image (by image id, so it is guaranteed to be
+   present) with dockrs's own env, socket mount, and stacks-directory
+   mount. It runs the same `docker compose up -d --build
+   --remove-orphans` from *outside* the container being recreated, so the
+   recreate survives dockrs's death. The job goes `detached`; the UI then
+   polls `/api/health` — which the old instance answers with **503** while
+   the update is in flight — until the new instance responds.
+
+The chaperone then health-gates the new container (the daemon's
+`HEALTHCHECK` verdict when the service has an active health check, or
+"stays running" when it defines none or has disabled it) and **rolls back
+automatically** if it never comes up healthy: it re-tags the old image back
+onto its original reference, recreates with `--force-recreate`, and gates
+again. The chaperone's exit code records the outcome — `0` success or
+no-op, `1` rolled back, `2` aborted untouched, `3` manual intervention
+needed — and its logs (`docker logs dockrs-selfupdate-*`) keep the whole
+story; it is never auto-removed.
+
+The chaperone's name is scoped to this dockrs instance's container id, so a
+second **Update** while one is still in flight is refused ("a self-update is
+already in progress") instead of racing it — let the first finish, or
+`docker rm -f dockrs-selfupdate-<id>` to clear it.
+
+While a self-update is in flight, **any** action on any stack is refused
+too ("dockrs is restarting to apply an update — this action was not
+started"): the update is about to replace the very process that would run
+the action's compose command, so starting it would only get it killed
+mid-flight — possibly half-applying the action's stack. Retry once dockrs
+is back.
+
+The UI's part ends when dockrs answers again ("dockrs is back") — that
+moment is deliberately before the chaperone's final verdict, which can
+still land (a rollback recreates dockrs once more). The **definitive
+record of an update's outcome is the chaperone's logs**; when dockrs never
+went away (no-op, or a failure before the recreate), the verdict is pushed
+into the stack's log pane instead.
+
+Self-detection is best-effort: the container id from `/proc/self/cgroup`
+first, the hostname only inside a container (gated on `/.dockerenv`, so a
+bare-metal host whose name coincidentally matches a container never
+matches), id matches ranking over name matches. When nothing matches —
+bare metal, a runtime without a recognizable identity — the feature stays
+inert and updates behave like any other stack's.
+
+Because dockrs can take itself offline, actions that would do so ask
+before running (only when dockrs is known to run in that stack): stack
+**Stop**/**Restart**, **Down**, and per-service **Stop**/**Restart** on
+dockrs's own service. **Update** deliberately doesn't warn — restarting
+dockrs is its whole point, and the handoff above survives it.
+
 ## File editor
 
 The **files** pane on a stack's detail page is a browser for everything in
@@ -328,7 +394,14 @@ opens, so the rest of the page never pays for them.
 ## API
 
 ```
-GET  /api/health
+GET  /api/health                                     (compose availability +
+                                                      self-placement: which
+                                                      stack/service dockrs
+                                                      itself runs in, for the
+                                                      UI's offline-action
+                                                      warnings; 503 while a
+                                                      self-update is in
+                                                      flight)
 GET  /api/stacks
 POST /api/stacks                              (create; body {name}; 201, or 400
                                               on an invalid name, 409 on a
@@ -420,3 +493,6 @@ upgrades check the `Origin` header against the `Host` when one is present
       WebSocket exec bridge)
 - [ ] Scale controls (`docker compose up -d --scale svc=N`)
 - [x] File manager operations: create, rename, delete files in a stack dir
+- [x] Self-update: the stack dockrs runs in updates through a chaperone
+      container with automatic rollback, plus confirmations for actions
+      that would take dockrs offline
