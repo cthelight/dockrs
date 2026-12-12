@@ -1542,6 +1542,7 @@ let term = null;            // xterm Terminal while the run stage is live
 let termFit = null;         // its FitAddon
 let termWs = null;          // the exec bridge's WebSocket
 let termRO = null;          // keeps the terminal fitted to its host
+let termVV = null;          // visualViewport refit handler (on-screen keyboard)
 let termExited = false;     // exit seen → stdin is dead, scrollback stays
 let termConnecting = false; // session start in flight (assets loading)
 
@@ -1914,6 +1915,14 @@ function startTermSession(shell) {
   fitTerm();
   if (!termRO) termRO = new ResizeObserver(fitTerm);
   termRO.observe(host);
+  // The on-screen keyboard changes the visual viewport without every
+  // browser firing a window resize — refit when it does (rAF coalesces
+  // the burst). interactive-widget=resizes-content handles the layout
+  // side; this catches the rest.
+  if (!termVV && window.visualViewport) {
+    termVV = () => requestAnimationFrame(fitTerm);
+    window.visualViewport.addEventListener("resize", termVV);
+  }
 
   const enc = new TextEncoder();
   term.onData((d) => {
@@ -2011,6 +2020,10 @@ function teardownTermSession() {
   if (termRO) {
     termRO.disconnect();
     termRO = null;
+  }
+  if (termVV && window.visualViewport) {
+    window.visualViewport.removeEventListener("resize", termVV);
+    termVV = null;
   }
   if (termWs) {
     // Detach the handlers first: a deliberate close must not report
