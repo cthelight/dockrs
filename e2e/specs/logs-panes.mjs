@@ -7,7 +7,8 @@
  * matches nothing must say so in the pane — and keep saying so across a
  * Clear or a stream reset), the accordion's exclusive toggling and ARIA
  * sync, the collapsible head/service sections (including edit mode
- * folding them to make room for the on-screen keyboard), and Edit
+ * folding them to make room for the on-screen keyboard), the chip
+ * strip's log filter (tap a chip, the stream narrows to it), and Edit
  * opening the editor (the collapsed pane head stays slim — its toolbar
  * steps aside).
  *
@@ -154,6 +155,36 @@ export async function run({ browser, base, suite }) {
     })
   );
 
+  // --- tapping a chip filters the log stream ---------------------------------
+  // The strip is the filter's shortcut surface: tapping a service narrows
+  // the stream to it (the chip lights up, the head's dropdown follows),
+  // tapping it again clears the filter.
+  await page.tap('.svc-chip-hit[data-svc="hello"]');
+  await page.waitForTimeout(500);
+  suite.check(
+    "chip tap filters the log stream",
+    await page.evaluate(() => {
+      const hit = document.querySelector('.svc-chip-hit[data-svc="hello"]');
+      return (
+        hit.closest(".svc-chip").classList.contains("on") &&
+        hit.getAttribute("aria-pressed") === "true" &&
+        document.getElementById("logs-service").value === "hello"
+      );
+    })
+  );
+  await page.tap('.svc-chip-hit[data-svc="hello"]');
+  await page.waitForTimeout(500);
+  suite.check(
+    "second chip tap clears the filter",
+    await page.evaluate(() => {
+      const hit = document.querySelector('.svc-chip-hit[data-svc="hello"]');
+      return (
+        !hit.closest(".svc-chip").classList.contains("on") &&
+        document.getElementById("logs-service").value === ""
+      );
+    })
+  );
+
   // --- a tab click opens a collapsed logs pane -------------------------------
   // The tabs live in the logs head, which stays (slim) while the pane is
   // shut — switching to a hidden view would be a silent no-op, so the
@@ -185,6 +216,16 @@ export async function run({ browser, base, suite }) {
     "collapsed files head hides its toolbar",
     await page.evaluate(() => document.getElementById("files-edit").offsetParent === null)
   );
+  // A chip tap from the both-shut state brings the logs back to the front —
+  // filtering logs nobody can see would be a silent no-op.
+  await page.tap('.svc-chip-hit[data-svc="hello"]');
+  await page.waitForTimeout(500);
+  suite.check(
+    "chip tap reopens the logs pane",
+    (await expanded("logs-toggle")) && !(await collapsed("logs-pane"))
+  );
+  await page.tap('.svc-chip-hit[data-svc="hello"]'); // clear the filter again
+  await page.waitForTimeout(300);
   await page.tap("#files-toggle"); // reopen — editing starts from the open pane
   await page.waitForTimeout(350);
   await page.tap("#files-edit");
@@ -284,4 +325,37 @@ export async function run({ browser, base, suite }) {
   );
 
   await ctx.close();
+
+  // --- desktop: the chips are the filter surface there too ------------------
+  const dctx = await newContext(browser, suite, {
+    viewport: { width: 1440, height: 900 },
+    hasTouch: false,
+    isMobile: false,
+  });
+  const dp = await dctx.newPage();
+  await openDetail(dp, base);
+  await dp.click('.svc-chip-hit[data-svc="hello"]');
+  await dp.waitForTimeout(500);
+  suite.check(
+    "desktop: chip tap filters the log stream",
+    await dp.evaluate(() => {
+      const hit = document.querySelector('.svc-chip-hit[data-svc="hello"]');
+      return (
+        hit.closest(".svc-chip").classList.contains("on") &&
+        document.getElementById("logs-service").value === "hello"
+      );
+    })
+  );
+  await dp.click('.svc-chip-hit[data-svc="hello"]');
+  await dp.waitForTimeout(400);
+  suite.check(
+    "desktop: second tap clears the filter",
+    await dp.evaluate(() =>
+      !document
+        .querySelector('.svc-chip-hit[data-svc="hello"]')
+        .closest(".svc-chip")
+        .classList.contains("on")
+    )
+  );
+  await dctx.close();
 }

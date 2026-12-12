@@ -831,13 +831,21 @@ function closeSvcMenu(restore) {
 
 /* Service chip for the detail page's strip above the panes: the card's row
    condensed, plus the per-service action buttons (the same set the card's
-   hover icons carry — the chips keep them always visible). */
+   hover icons carry — the chips keep them always visible). The name/state
+   area is a button: clicking it filters the log stream to (or off) this
+   service — the strip doubles as the log filter's shortcut surface. */
 function renderDetailService(s, sv) {
   const inner = serviceInner(sv);
   const acts =
     SVC_ACTIONS.map((a) => svcActBtn(s, sv, a)).join("") + svcTermBtn(s, sv);
+  const on = logsService === sv.name;
+  const tip = on
+    ? "clear the log filter"
+    : `filter the logs to ${sv.name}`;
   return (
-    `<span class="svc-chip" title="${inner.title}">${inner.html}` +
+    `<span class="svc-chip${on ? " on" : ""}" title="${inner.title}">` +
+    `<button type="button" class="svc-chip-hit" data-svc="${esc(sv.name)}" ` +
+    `aria-pressed="${on}" title="${esc(tip)}">${inner.html}</button>` +
     `<span class="svc-acts">${acts}</span></span>`
   );
 }
@@ -894,6 +902,19 @@ function retargetLogService(svc) {
   }
   sel.value = built ? logsService || "" : "";
   if (logsEs) startLogStream();
+}
+
+/* The one entry point for changing the log service filter from the
+   page itself (chip tap, the head's dropdown). retargetLogService owns
+   the dropdown and the stream; the chip strip is redrawn so its .on /
+   aria-pressed state follows — the sig is cleared first because the
+   markup now carries the filter state. */
+function setLogsServiceFilter(svc) {
+  retargetLogService(svc);
+  const s = stacks.find((x) => x.name === route.stack);
+  if (!s || route.view !== "detail") return;
+  detailServicesSig = null; // force the rebuild that paints the new .on state
+  renderDetailServices(s);
 }
 
 /* The detail page's left sidebar: status dot + name per stack. The list is
@@ -4447,13 +4468,26 @@ $("detail-actions").addEventListener("click", (e) => {
   if (!btn) return;
   dispatchAction(route.stack, btn.dataset.act, null);
 });
-/* Per-service action buttons live in the detail page's service chips.
-   Delegated like every polled region: the chips are rewritten in place
-   when their markup changes, and this listener survives every rewrite. */
+/* Per-service action buttons live in the detail page's service chips,
+   and the chip's name/state area doubles as the log filter's shortcut:
+   tapping it filters the stream to (or off) that service. Delegated like
+   every polled region: the chips are rewritten in place when their
+   markup changes, and this listener survives every rewrite. */
 $("detail-services").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-sact]");
-  if (!btn) return;
-  dispatchAction(route.stack, btn.dataset.sact, btn.dataset.svc);
+  if (btn) {
+    dispatchAction(route.stack, btn.dataset.sact, btn.dataset.svc);
+    return;
+  }
+  const hit = e.target.closest(".svc-chip-hit");
+  if (!hit) return;
+  const sel = window.getSelection ? String(window.getSelection()) : "";
+  if (sel) return; // selecting a service name shouldn't toggle the filter
+  const svc = hit.dataset.svc;
+  setLogsServiceFilter(logsService === svc ? null : svc);
+  // Filtering logs nobody can see would be a silent no-op — bring the
+  // logs tab to the front the same way the head's tabs do.
+  if (PANE_MQ.matches) onDetailTabClick("logs");
 });
 $("theme-toggle").addEventListener("click", () => {
   applyTheme(currentTheme() === "light" ? "dark" : "light", true);
@@ -4682,7 +4716,10 @@ $("logs-body").addEventListener("scroll", () => {
   }
 });
 $("logs-tail").addEventListener("change", startLogStream);
-$("logs-service").addEventListener("change", (e) => { logsService = e.target.value || null; startLogStream(); });
+/* The dropdown and the chip strip are two surfaces of one filter: both
+   go through setLogsServiceFilter, so whichever one moves, the other
+   follows (and the stream restarts on the new service). */
+$("logs-service").addEventListener("change", (e) => setLogsServiceFilter(e.target.value || null));
 
 /* ----- usage tab ----- */
 

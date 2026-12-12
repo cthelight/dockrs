@@ -1176,6 +1176,32 @@ body.detail-mode main {
 
 .svc-chip:hover { border-color: var(--card-hover-border); background: var(--card-hover); }
 
+/* The chip's name/state area is a button: tapping it filters the log
+   stream to this service (the chip strip is the filter's shortcut
+   surface). It carries the chip's inner layout so the chip looks the
+   same whether or not the name is clickable. */
+.svc-chip-hit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* The service the log stream is filtered to: the chip wears the accent
+   so the filter's source is visible even when the pane is collapsed. */
+.svc-chip.on {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.svc-chip.on .svc-name { color: var(--accent); }
+
 .svc-chip .svc-name { flex: none; }
 
 /* Per-service action buttons inside the detail page's chips: ghost
