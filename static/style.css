@@ -2311,14 +2311,23 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .pane-collapsed .usage-view,
   .pane-collapsed .files-main { display: none; }
 
-  /* Logs toolbar: pack it down — a tighter head, the filter absorbs the
-     leftover width of its row instead of forcing wraps, and the line
-     count (the least actionable of the meta spans) steps aside. */
+  /* Logs toolbar: pack it down. The controls become one swipeable row
+     (mirroring .detail-actions) instead of wrapping across two or three
+     40 px rows and eating a third of the pane; the filter absorbs the
+     row's leftover width, and the line count — the least actionable of
+     the meta spans — steps aside. */
   .logs-head { padding: 8px 12px; gap: 8px; }
   .logs-title-wrap { flex-wrap: wrap; gap: 8px; }
-  .logs-actions { gap: 6px; }
+  .logs-actions {
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .logs-actions::-webkit-scrollbar { display: none; }
+  .logs-actions > * { flex-shrink: 0; }
   .logs-count { display: none; }
-  #logs-filter { flex: 1 1 80px; width: auto; min-width: 0; }
+  #logs-filter { flex: 1 0 100px; width: auto; min-width: 0; }
   #logs-filter:focus { width: auto; }
 
   /* Terminal: fill the screen while running. The floating panel's margins
@@ -2390,6 +2399,7 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .tab { min-height: 32px; }
   .file-item { min-height: 36px; }
   .stack-item { min-height: 38px; }
+  .logs-jump { min-height: 36px; }
 
   /* Tap polish: these are controls, not text to inspect — no grey flash
      on tap (buttons already give :active feedback), and no double-tap
