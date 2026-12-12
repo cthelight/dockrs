@@ -6,7 +6,8 @@
  * filter note (phones hide the head's match count, so a filter that
  * matches nothing must say so in the pane — and keep saying so across a
  * Clear or a stream reset), the accordion's exclusive toggling and ARIA
- * sync, and Edit expanding a collapsed files pane.
+ * sync, the collapsible head/service sections, and Edit opening the
+ * editor (the collapsed pane head stays slim — its toolbar steps aside).
  *
  * Needs the example stack on disk; the scroll-position checks additionally
  * need a scrollable log buffer (a running container for a while) and skip
@@ -96,7 +97,79 @@ export async function run({ browser, base, suite }) {
     !(await collapsed("logs-pane")) && (await collapsed("files-pane"))
   );
 
-  // --- Edit expands a collapsed files pane --------------------------------
+  // --- collapsible head + service sections ---------------------------------
+  // The detail head's action bar and the service chip row collapse the
+  // same way the panes do: a chevron, a class, and ARIA in sync.
+  await page.tap("#head-toggle");
+  await page.waitForTimeout(300);
+  suite.check(
+    "head toggle collapses the action bar",
+    await page.evaluate(() => {
+      const head = document.getElementById("detail-head");
+      return (
+        head.classList.contains("head-collapsed") &&
+        document.getElementById("detail-actions").offsetParent === null &&
+        document.getElementById("head-toggle").getAttribute("aria-expanded") === "false"
+      );
+    })
+  );
+  await page.tap("#head-toggle");
+  await page.waitForTimeout(300);
+  suite.check(
+    "head toggle re-expands the action bar",
+    await page.evaluate(
+      () => !document.getElementById("detail-head").classList.contains("head-collapsed")
+    )
+  );
+
+  await page.tap("#svc-toggle");
+  await page.waitForTimeout(300);
+  suite.check(
+    "svc toggle hides the chip row",
+    await page.evaluate(() => {
+      const bar = document.getElementById("svc-bar");
+      return (
+        bar.classList.contains("svc-collapsed") &&
+        document.getElementById("detail-services").offsetParent === null &&
+        document.getElementById("svc-toggle").getAttribute("aria-expanded") === "false"
+      );
+    })
+  );
+  await page.tap("#svc-toggle");
+  await page.waitForTimeout(300);
+  suite.check(
+    "service chips sit on one swipeable row",
+    await page.evaluate(() => {
+      const chips = [...document.querySelectorAll(".svc-chip")];
+      const strip = document.getElementById("detail-services");
+      const rows = new Set(chips.map((c) => Math.round(c.getBoundingClientRect().top)));
+      return (
+        chips.length > 0 &&
+        rows.size === 1 &&
+        getComputedStyle(strip).flexWrap === "nowrap" &&
+        !document.getElementById("svc-bar").classList.contains("svc-collapsed")
+      );
+    })
+  );
+
+  // --- a tab click opens a collapsed logs pane -------------------------------
+  // The tabs live in the logs head, which stays (slim) while the pane is
+  // shut — switching to a hidden view would be a silent no-op, so the
+  // click reopens the pane instead.
+  await page.tap("#logs-toggle"); // shut the logs pane (both panes now shut)
+  await page.waitForTimeout(350);
+  await page.tap("#tab-usage");
+  await page.waitForTimeout(400);
+  suite.check(
+    "usage tab click reopens the logs pane",
+    (await expanded("logs-toggle")) &&
+      !(await collapsed("logs-pane")) &&
+      (await page.evaluate(() => document.getElementById("tab-usage").classList.contains("on")))
+  );
+  await page.tap("#tab-logs"); // back to the log view for the checks below
+  await page.waitForTimeout(300);
+
+  // --- Edit opens the editor; the collapsed head stays slim ------------------
   await page.tap("#files-toggle"); // open files (collapses logs)
   await page.waitForTimeout(350);
   await page.evaluate(() => {
@@ -104,12 +177,18 @@ export async function run({ browser, base, suite }) {
     if (fi) fi.click();
   });
   await page.waitForTimeout(500);
-  await page.tap("#files-toggle"); // collapse files again — the head stays
+  await page.tap("#files-toggle"); // collapse files again — the slim head stays
   await page.waitForTimeout(350);
-  await page.tap("#files-edit"); // Edit from the collapsed head
+  suite.check(
+    "collapsed files head hides its toolbar",
+    await page.evaluate(() => document.getElementById("files-edit").offsetParent === null)
+  );
+  await page.tap("#files-toggle"); // reopen — editing starts from the open pane
+  await page.waitForTimeout(350);
+  await page.tap("#files-edit");
   await page.waitForTimeout(400);
   suite.check(
-    "edit from the collapsed head expands the pane",
+    "edit opens the editor",
     !(await collapsed("files-pane")) &&
       (await collapsed("logs-pane")) &&
       (await page.evaluate(() => !!document.getElementById("editor-ta").offsetParent))

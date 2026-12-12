@@ -143,11 +143,17 @@ export async function openRunningTerminal(page, base, shell = "/bin/sh") {
 
 /* The editor with unsaved changes: open the files pane, pick the compose
    file, enter edit mode, type one character. Works on both layouts — the
-   mobile accordion's toggle only exists on narrow/short screens. */
+   mobile accordion's toggle only exists on narrow/short screens, and the
+   click happens only when the pane is actually collapsed (a previous
+   phase may have left it open; the collapsed head's toolbar stays hidden,
+   so Edit is only reachable from the open pane). */
 export async function makeDirty(page) {
-  const toggle = page.locator("#files-toggle");
-  if (await toggle.isVisible()) {
-    await toggle.click();
+  const collapsed = await page.evaluate(() => {
+    const pane = document.getElementById("files-pane");
+    return Boolean(pane) && pane.classList.contains("pane-collapsed");
+  });
+  if (collapsed) {
+    await page.click("#files-toggle");
     await page.waitForTimeout(350);
   }
   await page.evaluate(() => {

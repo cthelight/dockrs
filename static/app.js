@@ -3743,24 +3743,35 @@ function setPaneCollapsed(paneId, toggleId, collapsed) {
   }
 }
 
+/* Opens one pane and collapses the other (the accordion's exclusive
+   rule), re-pins a following log stream, and redraws the charts. The
+   toggle handlers and the logs/usage tabs (which may sit in a collapsed
+   head) both go through here, so the two paths can't drift. */
+function openPane(paneId, toggleId) {
+  setPaneCollapsed(paneId, toggleId, false);
+  for (const other of PANE_TOGGLES) {
+    if (other.pane !== paneId) setPaneCollapsed(other.pane, other.toggle, true);
+  }
+  if (paneId === "logs-pane" && logFollow) {
+    // While collapsed the pane is display:none, which resets the
+    // scroller — re-pin to the newest line when following.
+    const body = $("logs-body");
+    body.scrollTop = body.scrollHeight;
+  }
+  redrawUsage(); // the charts' box just changed size (usage tab)
+}
+
 for (const { pane, toggle } of PANE_TOGGLES) {
   $(toggle).addEventListener("click", () => {
     if (!PANE_MQ.matches) return;
     const wasCollapsed = $(pane).classList.contains("pane-collapsed");
-    setPaneCollapsed(pane, toggle, !wasCollapsed);
     if (wasCollapsed) {
       // Opening a pane gives it the room the other one leaves.
-      for (const other of PANE_TOGGLES) {
-        if (other.pane !== pane) setPaneCollapsed(other.pane, other.toggle, true);
-      }
-      if (pane === "logs-pane" && logFollow) {
-        // While collapsed the pane is display:none, which resets the
-        // scroller — re-pin to the newest line when following.
-        const body = $("logs-body");
-        body.scrollTop = body.scrollHeight;
-      }
+      openPane(pane, toggle);
+    } else {
+      setPaneCollapsed(pane, toggle, true);
+      redrawUsage(); // the charts' box just changed size (usage tab)
     }
-    redrawUsage(); // the charts' box just changed size (usage tab)
   });
 }
 
@@ -3779,24 +3790,53 @@ function applyPaneMode() {
 PANE_MQ.addEventListener("change", applyPaneMode);
 applyPaneMode();
 
-/* Editing from the collapsed head: on narrow/short screens the files pane
-   starts collapsed, and its head — Edit included — stays visible, so an
-   edit would open onto a hidden editor. Expand the pane first (the
-   accordion's exclusive rule collapses the logs pane in turn). Desktop
-   and an already-open pane are no-ops. */
-function ensureFilesPaneOpen() {
-  if (!PANE_MQ.matches || !$("files-pane").classList.contains("pane-collapsed")) return;
-  setPaneCollapsed("files-pane", "files-toggle", false);
-  setPaneCollapsed("logs-pane", "logs-toggle", true);
+/* ---------- mobile collapsible sections ----------
+
+   The detail page's two remaining always-on blocks — the action bar
+   under the stack name, and the service chip row — get the same
+   collapse treatment as the panes: a chevron in a stable spot (the
+   title row, and beside the strip's scroller) hides the block while
+   the header itself stays. Unlike the panes these are independent of
+   each other and of the accordion, and their state is the user's to
+   keep: crossing the breakpoint neither resets nor hides it (the
+   classes are inert on desktop, where the toggles are display:none
+   and the guards below keep the state clean). */
+
+const SECTION_TOGGLES = [
+  { toggle: "head-toggle", box: "detail-head", cls: "head-collapsed" },
+  { toggle: "svc-toggle", box: "svc-bar", cls: "svc-collapsed" },
+];
+
+for (const { toggle, box, cls } of SECTION_TOGGLES) {
+  $(toggle).addEventListener("click", () => {
+    if (!PANE_MQ.matches) return;
+    const el = $(box);
+    const collapsed = !el.classList.contains(cls);
+    el.classList.toggle(cls, collapsed);
+    $(toggle).setAttribute("aria-expanded", String(!collapsed));
+    redrawUsage(); // the panes just changed height (usage tab)
+  });
 }
 
-/* Swipeable rows (mobile): a trailing-edge fade while buttons hide
-   off-screen, so the row's scroll is discoverable. The class tracks the
-   real overflow — a static mask would fade the last button even when the
-   row is scrolled to its end. Scroll, viewport resize, and every render
-   (the detail bar is rewritten when its buttons change) re-measure; on
-   desktop the rows wrap instead of scrolling, so the class stays off. */
-const SWIPE_ROWS = ["detail-actions", "logs-actions"];
+/* Safety net for the files editor: on narrow/short screens the pane
+   starts collapsed, and the collapsed head hides its toolbar — but
+   should an edit ever be triggered while the pane is shut (a future
+   shortcut, a deep link), expand first instead of opening onto a
+   hidden editor. The accordion's exclusive rule collapses the logs
+   pane in turn. Desktop and an already-open pane are no-ops. */
+function ensureFilesPaneOpen() {
+  if (!PANE_MQ.matches || !$("files-pane").classList.contains("pane-collapsed")) return;
+  openPane("files-pane", "files-toggle");
+}
+
+/* Swipeable rows (mobile): a trailing-edge fade while buttons or chips
+   hide off-screen, so the row's scroll is discoverable. The class tracks
+   the real overflow — a static mask would fade the last button even when
+   the row is scrolled to its end. Scroll, viewport resize, and every
+   render (the detail bar and the service chips are rewritten when they
+   change) re-measure; on desktop the rows wrap or list vertically
+   instead of scrolling, so the class stays off. */
+const SWIPE_ROWS = ["detail-actions", "logs-actions", "detail-services", "files-list"];
 
 function updateSwipeFades() {
   for (const id of SWIPE_ROWS) {
@@ -4601,8 +4641,18 @@ $("logs-service").addEventListener("change", (e) => { logsService = e.target.val
 
 /* ----- usage tab ----- */
 
-$("tab-logs").addEventListener("click", () => setDetailTab("logs"));
-$("tab-usage").addEventListener("click", () => setDetailTab("usage"));
+/* Tab clicks also open a collapsed logs pane: the tabs live in that
+   pane's head, and switching to a view the accordion has hidden would
+   be a silent no-op. setDetailTab runs first so openPane's redraw
+   paints the charts against an already-visible usage view. */
+function onDetailTabClick(tab) {
+  setDetailTab(tab);
+  if (PANE_MQ.matches && $("logs-pane").classList.contains("pane-collapsed")) {
+    openPane("logs-pane", "logs-toggle");
+  }
+}
+$("tab-logs").addEventListener("click", () => onDetailTabClick("logs"));
+$("tab-usage").addEventListener("click", () => onDetailTabClick("usage"));
 
 // The canvases don't reflow on their own: repaint (at most once per frame)
 // whenever the viewport changes size.

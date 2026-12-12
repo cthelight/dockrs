@@ -144,15 +144,31 @@
       </div>
 
       <div id="detail-content" class="detail-content hidden">
-        <div class="detail-head">
+        <div class="detail-head" id="detail-head">
           <div class="detail-title">
+            <!-- Mobile-only collapse toggle (see .pane-toggle): hides the
+                 action bar below, keeping the name and status pill — the
+                 head's chrome steps aside while reading or editing. -->
+            <button class="pane-toggle" id="head-toggle" aria-expanded="true" aria-controls="detail-actions" title="Collapse or expand the stack actions">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
             <h2 id="detail-name" class="detail-name"></h2>
             <span id="detail-pill" class="pill pill-unknown"></span>
           </div>
           <div id="detail-actions" class="detail-actions"></div>
         </div>
 
-        <div id="detail-services" class="svc-strip" aria-label="Services"></div>
+        <!-- The service chips, wrapped with their mobile-only collapse
+             toggle. The wrapper is display:contents on desktop (the strip
+             behaves as a direct child of .detail-content); on narrow/short
+             screens it becomes a flex row: the toggle pinned beside the
+             one-row swipeable strip, so it never scrolls out of reach. -->
+        <div class="svc-bar" id="svc-bar">
+          <button class="pane-toggle" id="svc-toggle" aria-expanded="true" aria-controls="detail-services" title="Collapse or expand the services">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="detail-services" class="svc-strip" aria-label="Services"></div>
+        </div>
 
         <div class="panes" id="panes">
           <!-- Live logs / usage charts (tabbed) -->

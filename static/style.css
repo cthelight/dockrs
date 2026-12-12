@@ -1149,7 +1149,12 @@ body.detail-mode main {
 
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
-/* Service chips: the card's service rows condensed into pills. */
+/* Service chips: the card's service rows condensed into pills. The
+   .svc-bar wrapper (index.html) carries the mobile collapse toggle; on
+   desktop it is display:contents, so the strip lays out exactly as a
+   direct child of .detail-content. */
+.svc-bar { display: contents; }
+
 .svc-strip {
   display: flex;
   flex-wrap: wrap;
@@ -2305,6 +2310,13 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .header-right { gap: 8px; }
   .btn-label { display: none; }
 
+  /* Detail mode on a phone: the filter input belongs to the overview
+     grid — here it (besides the brand) pushes the header onto a second
+     row, a hundred pixels of a viewport-locked page. The stack strip
+     below navigates; a filter set on the overview keeps filtering the
+     strip, and clearing it is one tap away on the overview. */
+  body.detail-mode #search-wrap { display: none; }
+
   .detail { flex-direction: column; }
   .detail-side {
     width: auto;
@@ -2332,28 +2344,79 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   }
   .detail-actions::-webkit-scrollbar { display: none; }
 
-  /* Swipeable rows (.detail-actions, .logs-actions): fade the trailing
-     edge while buttons hide off-screen, so the scroll is discoverable.
-     The class is toggled by updateSwipeFades (app.js) against the real
-     overflow — a static mask would fade the last button even at the
-     row's end. */
+  /* The head's toggle (wired in app.js) collapses the action bar,
+     keeping the name and status pill: while reading logs or editing a
+     file the bar is dead weight, and the stack actions live one tap
+     away when needed. */
+  .detail-head.head-collapsed #detail-actions { display: none; }
+  .detail-head.head-collapsed #head-toggle svg { transform: rotate(0deg); }
+
+  /* Services: ONE swipeable row of chips. Wrapped, a five-service
+     stack spent a quarter of the screen on the strip alone (a chip per
+     row); nowrap + horizontal scroll keeps it a single 50 px band at
+     any service count, and the toggle — pinned beside the strip, outside
+     the scroller — hides it entirely when the per-service controls are
+     not the point. Collapsing trims the band to just the toggle. */
+  .svc-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 12px 12px;
+  }
+  .svc-bar.svc-collapsed { padding-bottom: 6px; }
+  .svc-bar.svc-collapsed #svc-toggle svg { transform: rotate(0deg); }
+  .svc-bar.svc-collapsed .svc-strip { display: none; }
+  .svc-strip {
+    flex: 1;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 0;
+  }
+  .svc-strip::-webkit-scrollbar { display: none; }
+  .svc-chip { flex-shrink: 0; }
+
+  /* Swipeable rows (.detail-actions, .logs-actions, .svc-strip,
+     .files-list): fade the trailing edge while buttons or chips hide
+     off-screen, so the scroll is discoverable. The class is toggled by
+     updateSwipeFades (app.js) against the real overflow — a static mask
+     would fade the last button even at the row's end. */
   .detail-actions.fade-end,
-  .logs-actions.fade-end {
+  .logs-actions.fade-end,
+  .svc-strip.fade-end,
+  .files-list.fade-end {
     mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
     -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
 
   /* Files pane: stack the list above the editor. Side by side, the fixed
      260 px sidebar would leave the editor — the point of the pane — a
-     ~130 px sliver on a phone. The capped list scrolls; the editor takes
-     the rest of the pane's width. */
+     ~130 px sliver on a phone. The list itself becomes one horizontal
+     row of chips (new-file button first): as a column it would eat the
+     pane's height and nest a second scroller inside the first. */
   .files-main { flex-direction: column; }
   .files-side {
     width: auto;
-    max-height: 40%;
+    flex-direction: row;
+    align-items: center;
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
+  .files-side-head { padding: 4px 2px 4px 8px; }
+  .files-list {
+    flex: 1;
+    min-width: 0;
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    padding: 6px 8px 6px 0;
+  }
+  .files-list::-webkit-scrollbar { display: none; }
+  .file-item { width: auto; flex-shrink: 0; }
+  .file-path { flex: none; max-width: 42vw; }
 
   .panes-resizer { display: none; }
   .usage-charts { flex-direction: column; }
@@ -2372,6 +2435,19 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .pane-collapsed .logs-scroll,
   .pane-collapsed .usage-view,
   .pane-collapsed .files-main { display: none; }
+
+  /* Collapsed heads go slim: the toolbar inside a shut pane acts on
+     hidden content, so it steps aside and the head is toggle + title
+     alone — one ~50 px row instead of two. (Edit lives behind the
+     toggle: reopening the pane is how editing starts.) */
+  .pane-collapsed .logs-actions,
+  .pane-collapsed .live,
+  .pane-collapsed .logs-status,
+  .pane-collapsed .logs-count,
+  .pane-collapsed .files-actions { display: none; }
+
+  /* Files toolbar: pack it down like the logs head's. */
+  .files-head { padding: 8px 12px; gap: 8px; }
 
   /* Logs toolbar: pack it down. The controls become one swipeable row
      (mirroring .detail-actions) instead of wrapping across two or three
