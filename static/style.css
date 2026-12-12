@@ -2208,6 +2208,19 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   body.detail-mode { height: auto; min-height: 100vh; overflow: auto; }
   body.detail-mode main { overflow: visible; }
   .detail { flex-direction: column; }
+
+  /* Files pane: stack the list above the editor. Side by side, the fixed
+     260 px sidebar would leave the editor — the point of the pane — a
+     ~130 px sliver on a phone. The capped list scrolls; the editor takes
+     the rest of the pane's width. */
+  .files-main { flex-direction: column; }
+  .files-side {
+    width: auto;
+    max-height: 40%;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
   .detail-side {
     width: auto;
     border-right: none;
