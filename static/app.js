@@ -3282,11 +3282,16 @@ function setEditing(on) {
     $("files-edit").classList.add("hidden");
     $("files-save").classList.remove("hidden");
     $("files-cancel").classList.remove("hidden");
+    // Fold the chrome away before the textarea takes focus: the
+    // on-screen keyboard shrinks the viewport the moment it opens, and
+    // the editor should claim the room first (see the fold's note).
+    foldSectionsForEdit();
     setTimeout(() => {
       $("editor-ta").focus();
       updateCurrentLine();
     }, 0);
   } else {
+    unfoldSectionsAfterEdit();
     setViewMode();
   }
 }
@@ -3810,12 +3815,52 @@ const SECTION_TOGGLES = [
 for (const { toggle, box, cls } of SECTION_TOGGLES) {
   $(toggle).addEventListener("click", () => {
     if (!PANE_MQ.matches) return;
-    const el = $(box);
-    const collapsed = !el.classList.contains(cls);
-    el.classList.toggle(cls, collapsed);
-    $(toggle).setAttribute("aria-expanded", String(!collapsed));
+    const collapsed = !$(box).classList.contains(cls);
+    setSectionFold(box, cls, collapsed, toggle);
+    // A fold toggled by hand mid-edit is the user's new baseline: the
+    // edit-end restore must not undo it.
+    if (sectionsBeforeEdit) sectionsBeforeEdit.set(box, collapsed);
     redrawUsage(); // the panes just changed height (usage tab)
   });
+}
+
+/* ---------- edit mode folds the sections ----------
+
+   The on-screen keyboard shrinks the layout viewport (see the
+   interactive-widget note in index.html), so on a phone every pixel of
+   chrome steals from the textarea. Entering edit mode on a narrow or
+   short screen therefore folds the action bar and the service chips
+   away — the files head stays, because Save / Cancel and the file name
+   live there. The folds are remembered and restored when editing ends,
+   so the page comes back the way the user left it; a fold toggled by
+   hand mid-edit becomes the new baseline instead of being undone on
+   the way out. Desktop keeps both sections (the guards below). */
+
+let sectionsBeforeEdit = null; // box id → collapsed state, set while editing
+
+function setSectionFold(boxId, cls, collapsed, toggleId) {
+  $(boxId).classList.toggle(cls, collapsed);
+  $(toggleId).setAttribute("aria-expanded", String(!collapsed));
+}
+
+function foldSectionsForEdit() {
+  if (!PANE_MQ.matches || sectionsBeforeEdit) return; // already folded for this edit
+  sectionsBeforeEdit = new Map(
+    SECTION_TOGGLES.map(({ box, cls }) => [box, $(box).classList.contains(cls)])
+  );
+  for (const { toggle, box, cls } of SECTION_TOGGLES) setSectionFold(box, cls, true, toggle);
+  redrawUsage(); // the panes just gained the room (usage tab)
+}
+
+function unfoldSectionsAfterEdit() {
+  if (!sectionsBeforeEdit) return;
+  const before = sectionsBeforeEdit;
+  sectionsBeforeEdit = null;
+  if (!PANE_MQ.matches) return; // desktop: the classes are inert anyway
+  for (const { toggle, box, cls } of SECTION_TOGGLES) {
+    setSectionFold(box, cls, before.get(box), toggle);
+  }
+  redrawUsage();
 }
 
 /* Safety net for the files editor: on narrow/short screens the pane

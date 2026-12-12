@@ -6,8 +6,10 @@
  * filter note (phones hide the head's match count, so a filter that
  * matches nothing must say so in the pane — and keep saying so across a
  * Clear or a stream reset), the accordion's exclusive toggling and ARIA
- * sync, the collapsible head/service sections, and Edit opening the
- * editor (the collapsed pane head stays slim — its toolbar steps aside).
+ * sync, the collapsible head/service sections (including edit mode
+ * folding them to make room for the on-screen keyboard), and Edit
+ * opening the editor (the collapsed pane head stays slim — its toolbar
+ * steps aside).
  *
  * Needs the example stack on disk; the scroll-position checks additionally
  * need a scrollable log buffer (a running container for a while) and skip
@@ -193,8 +195,25 @@ export async function run({ browser, base, suite }) {
       (await collapsed("logs-pane")) &&
       (await page.evaluate(() => !!document.getElementById("editor-ta").offsetParent))
   );
+  // The on-screen keyboard shrinks the viewport, so edit mode folds the
+  // action bar and service chips away — the files head (Save/Cancel) stays.
+  const folded = () =>
+    page.evaluate(
+      () =>
+        document.getElementById("detail-head").classList.contains("head-collapsed") &&
+        document.getElementById("svc-bar").classList.contains("svc-collapsed")
+    );
+  suite.check("edit mode folds the head + services", await folded());
   await page.tap("#files-cancel"); // nothing typed — exits without a prompt
   await page.waitForTimeout(300);
+  suite.check(
+    "leaving edit restores the sections",
+    await page.evaluate(
+      () =>
+        !document.getElementById("detail-head").classList.contains("head-collapsed") &&
+        !document.getElementById("svc-bar").classList.contains("svc-collapsed")
+    )
+  );
 
   // --- reading position across a collapse (paused reader) -----------------
   // The edit test left the files pane open; the scroll checks need logs.
