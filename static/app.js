@@ -3050,6 +3050,7 @@ async function saveCurrent() {
   });
 
   $("files-edit").addEventListener("click", () => {
+    ensureFilesPaneOpen(); // the pane may be collapsed (mobile default)
     if (currentFile && currentFile.isText) {
       ta.value = currentFile.content;
       setDirty(false);
@@ -3419,6 +3420,17 @@ function applyPaneMode() {
 }
 PANE_MQ.addEventListener("change", applyPaneMode);
 applyPaneMode();
+
+/* Editing from the collapsed head: on narrow/short screens the files pane
+   starts collapsed, and its head — Edit included — stays visible, so an
+   edit would open onto a hidden editor. Expand the pane first (the
+   accordion's exclusive rule collapses the logs pane in turn). Desktop
+   and an already-open pane are no-ops. */
+function ensureFilesPaneOpen() {
+  if (!PANE_MQ.matches || !$("files-pane").classList.contains("pane-collapsed")) return;
+  setPaneCollapsed("files-pane", "files-toggle", false);
+  setPaneCollapsed("logs-pane", "logs-toggle", true);
+}
 
 /* ---------- cleanup page (#/disk) ----------
 
