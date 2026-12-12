@@ -220,8 +220,9 @@ impl ComposeCmd {
 
     /// `progress`, when given, receives the command's output lines as they
     /// arrive (see [`ProgressSink`]) — used for stack actions, which the UI
-    /// shows live progress for. Probes and parsed calls pass `None`.
-    async fn run(
+    /// shows live progress for, and by the self-update chaperone, which
+    /// streams them to its own stdout. Probes and parsed calls pass `None`.
+    pub async fn run(
         &self,
         stack: &Stack,
         args: &[String],

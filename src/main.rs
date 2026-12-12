@@ -4,6 +4,7 @@ mod disk;
 mod engine;
 mod files;
 mod logs;
+mod selfupdate;
 mod stacks;
 mod term;
 
@@ -24,6 +25,16 @@ fn main() -> anyhow::Result<()> {
     // works with zero setup.
     if std::env::args().nth(1).as_deref() == Some("health") {
         std::process::exit(probe_health());
+    }
+    // `dockrs chaperone` is the self-update's outside-in updater: started
+    // from dockrs's own image, it recreates the dockrs container (which is
+    // what kills the process that started it), health-gates the new
+    // container, and rolls back to the old image if it never comes up
+    // healthy. Dispatched here like `health`; the exit code is the chaperone's
+    // verdict (see selfupdate::EXIT_*).
+    if std::env::args().nth(1).as_deref() == Some("chaperone") {
+        let argv: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(selfupdate::chaperone_main(&argv));
     }
     server()
 }

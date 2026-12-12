@@ -18,6 +18,7 @@ use crate::disk;
 use crate::engine;
 use crate::files::{self, FileRead};
 use crate::logs::LogHub;
+use crate::selfupdate;
 use crate::stacks;
 use crate::term;
 
@@ -698,6 +699,18 @@ pub enum JobStatus {
     Ok,
     /// Finished with a non-zero exit or a spawn error.
     Failed,
+    /// A self-update of the stack dockrs is running in: the images were
+    /// pulled and the recreate handed to a chaperone container, which
+    /// restarts dockrs itself. Terminal like `Ok`/`Failed` — the client
+    /// stops polling this job and waits for dockrs to come back instead.
+    Detached,
+}
+
+/// The in-flight self-update of dockrs's own stack (see [`spawn_self_update_watcher`]).
+#[derive(Debug, Clone)]
+struct SelfUpdateState {
+    /// Name of the chaperone container doing the recreate.
+    chaperone: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -870,6 +883,16 @@ pub struct AppState {
     /// (background collector or an inline sample from a poll). The idle
     /// gate spaces background passes against this.
     last_status_sample: AtomicU64,
+    /// Best-effort identity of the container dockrs is running in (see
+    /// [`selfupdate`]): empty when dockrs runs outside a container, in
+    /// which case self-update stays inert and every update behaves like
+    /// any other stack's.
+    self_identity: selfupdate::SelfIdentity,
+    /// Set while a self-update is in flight: `/api/health` answers 503 so
+    /// the client keeps waiting for dockrs to come back, and the watcher
+    /// clears it when the chaperone finishes without recreating dockrs
+    /// (the no-op case — the update found nothing to change).
+    self_update: Mutex<Option<SelfUpdateState>>,
 }
 
 impl AppState {
@@ -897,6 +920,10 @@ impl AppState {
             // first ticks warm the caches even before the first request.
             last_activity: AtomicU64::new(now_ms()),
             last_status_sample: AtomicU64::new(0),
+            // Detected once: the cgroup path doesn't change while the
+            // process lives.
+            self_identity: selfupdate::detect_identity(),
+            self_update: Mutex::new(None),
         }
     }
 
@@ -1022,6 +1049,51 @@ impl AppState {
             job.status = if ok { JobStatus::Ok } else { JobStatus::Failed };
             job.output = output;
             job.finished_ms = Some(now_ms());
+        }
+    }
+
+    /// Ends a job as `Detached`: the work left this process on purpose (a
+    /// self-update handed its recreate to a chaperone), so the client must
+    /// stop polling and wait for dockrs to come back instead.
+    fn finish_job_detached(&self, id: u64, output: String) {
+        let mut jobs = self.jobs.lock().expect("jobs mutex poisoned");
+        if let Some(job) = jobs.get_mut(&id) {
+            job.status = JobStatus::Detached;
+            job.output = output;
+            job.finished_ms = Some(now_ms());
+        }
+    }
+
+    /// The identity candidates for dockrs's own container (see
+    /// [`selfupdate::SelfIdentity`]).
+    fn self_identity(&self) -> &selfupdate::SelfIdentity {
+        &self.self_identity
+    }
+
+    /// Whether a self-update is in flight — `/api/health` answers 503 while
+    /// this is true, so a client waiting for dockrs to come back ignores
+    /// the old instance.
+    fn self_update_active(&self) -> bool {
+        self.self_update
+            .lock()
+            .expect("self_update mutex poisoned")
+            .is_some()
+    }
+
+    /// Marks a self-update in flight (the chaperone is running). Replaces
+    /// any previous state: a second handoff supersedes the first.
+    fn begin_self_update(&self, chaperone: String) {
+        *self.self_update.lock().expect("self_update mutex poisoned") =
+            Some(SelfUpdateState { chaperone });
+    }
+
+    /// Clears the in-flight self-update — only when it is still the given
+    /// chaperone's, so a stale watcher can never clear a newer update's
+    /// state.
+    fn end_self_update(&self, chaperone: &str) {
+        let mut cur = self.self_update.lock().expect("self_update mutex poisoned");
+        if cur.as_ref().is_some_and(|s| s.chaperone == chaperone) {
+            *cur = None;
         }
     }
 
@@ -1190,12 +1262,80 @@ struct ActionResponse {
 #[derive(Serialize)]
 pub struct Health {
     compose: Option<String>,
+    /// The stack dockrs is running in (the one whose Update action takes
+    /// the self-update path), or `null` when dockrs runs outside a
+    /// container or no container matches its identity. The client uses it
+    /// to warn before actions that would take dockrs offline.
+    self_stack: Option<String>,
+    /// The service within that stack dockrs runs as (from the container's
+    /// compose labels), or `null` when unknown.
+    self_service: Option<String>,
 }
 
-pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
-    Json(Health {
-        compose: state.compose().map(|c| c.version().to_string()),
-    })
+/// GET /api/health — liveness and the bits of self-awareness the client
+/// needs. Two things make it more than a ping:
+///
+/// - While a self-update is in flight it answers **503**: the instance
+///   serving the answer is the one about to be replaced, and a client
+///   waiting for dockrs to come back must ignore it (the new instance
+///   answers 200 with a fresh state).
+/// - It reports which stack (and service) dockrs itself runs in, so the
+///   client can warn before actions that would take dockrs offline and
+///   recognize the self-update flow. Resolving that costs one Engine API
+///   list, and only when dockrs actually runs in a container.
+pub async fn health(State(state): State<Arc<AppState>>) -> Response {
+    if state.self_update_active() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "self-update in progress" })),
+        )
+            .into_response();
+    }
+    let (self_stack, self_service) = match self_placement(&state).await {
+        Some((stack, service)) => (Some(stack), service),
+        None => (None, None),
+    };
+    (
+        StatusCode::OK,
+        Json(Health {
+            compose: state.compose().map(|c| c.version().to_string()),
+            self_stack,
+            self_service,
+        }),
+    )
+        .into_response()
+}
+
+/// Cap for the self-awareness lookups (the health handler's placement
+/// fields and the Update action's self-detection). The lookup is one
+/// Engine API list, normally milliseconds — but the health endpoint is
+/// also what the container's healthcheck probes, on a 5 s budget, and it
+/// was pure in-memory before self-awareness: a sick daemon must not be
+/// able to hang it (or starve the UI's fetch pool with pending requests).
+/// A timeout degrades like any other resolution failure — health reports
+/// a null placement, an Update takes the regular path.
+const SELF_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`selfupdate::find_own`], bounded by [`SELF_LOOKUP_TIMEOUT`].
+async fn find_own_bounded(state: &Arc<AppState>) -> Option<engine::ContainerInfo> {
+    let identity = state.self_identity();
+    if identity.is_empty() {
+        return None;
+    }
+    let engine = state.engine()?;
+    tokio::time::timeout(SELF_LOOKUP_TIMEOUT, selfupdate::find_own(&engine, identity))
+        .await
+        .ok()?
+}
+
+/// Resolves dockrs's own container to its compose placement: the stack
+/// (project name) and, when labeled, the service. `None` when dockrs runs
+/// outside a container, the engine cannot be reached (or is too slow to
+/// answer within [`SELF_LOOKUP_TIMEOUT`]), or no container matches — all
+/// of which just mean "no self-awareness right now".
+async fn self_placement(state: &Arc<AppState>) -> Option<(String, Option<String>)> {
+    let own = find_own_bounded(state).await?;
+    Some((own.project?, own.service))
 }
 
 pub async fn list_stacks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1401,12 +1541,18 @@ pub async fn stack_stats_live(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// What a spawned job task runs: a stack-level action, or an action on a
-/// single service. Both share the job/lock/progress machinery; only the
-/// compose invocation differs.
+/// What a spawned job task runs: a stack-level action, an action on a
+/// single service, or a self-update. All three share the job/lock/progress
+/// machinery; only the compose invocation differs — and the self-update
+/// additionally hands its dangerous half to a chaperone container (see
+/// [`self_update_phase`]).
 enum JobWork {
     Stack(stacks::Action),
     Service(stacks::ServiceAction, String),
+    /// Self-update of the stack dockrs is running in: pull in-process,
+    /// then hand the recreate to a chaperone. The payload is the id of
+    /// dockrs's own container.
+    SelfUpdate(String),
 }
 
 /// Registers an action job and spawns the task that runs it — the shared
@@ -1464,6 +1610,32 @@ fn spawn_action_job(
         // when there is one (see `stacks::probe_all`); bound so the borrow
         // outlives the call.
         let engine = jobs_state.engine();
+
+        // The self-update path diverges from the generic tail below: it
+        // finishes the job as `Detached` (the work deliberately left this
+        // process — a chaperone is about to recreate the container this
+        // one runs in) and skips the status resample (the containers are
+        // about to change under it, and the new instance resamples for
+        // itself).
+        if let JobWork::SelfUpdate(self_id) = &work {
+            let outcome = self_update_phase(
+                &jobs_state,
+                &stack,
+                &compose,
+                engine.as_deref(),
+                self_id,
+                progress_tx,
+            )
+            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+            hub.notify_changed();
+            match outcome {
+                Ok(output) => jobs_state.finish_job_detached(id, output),
+                Err(e) => jobs_state.finish_job(id, false, e.to_string()),
+            }
+            return;
+        }
+
         let result = match work {
             JobWork::Stack(action) => {
                 action
@@ -1475,6 +1647,7 @@ fn spawn_action_job(
                     .run(&compose, engine.as_deref(), &stack, &svc, Some(progress_tx))
                     .await
             }
+            JobWork::SelfUpdate(_) => unreachable!("handled above"),
         };
         // Give the drain task a moment to move the command's last lines
         // into the hub before the job goes terminal — and before the
@@ -1502,6 +1675,237 @@ fn spawn_action_job(
     });
 
     job
+}
+
+/// The self-update job's work, in two halves:
+///
+/// 1. **Pull, in-process** — the fresh images stream into the log hub like
+///    any action's output, and the pull is best-effort exactly like the
+///    normal Update action (build-only services have nothing to pull);
+///    the chaperone's `up -d` is the source of truth for what runs.
+/// 2. **Handoff** — start the chaperone container (dockrs's own image, by
+///    id; see [`selfupdate::chaperone_create_body`]) and confirm it is
+///    running. That is the last irreversible step: everything before it
+///    can fail with the old instance untouched, and everything after it
+///    belongs to the chaperone — it recreates the container (which kills
+///    this process), health-gates the new one, and rolls back to the old
+///    image if it never comes up healthy.
+///
+/// On success the caller finishes the job as `Detached`; the watcher
+/// ([`spawn_self_update_watcher`]) keeps an eye on the chaperone for the
+/// case where it finishes *without* recreating dockrs.
+async fn self_update_phase(
+    state: &Arc<AppState>,
+    stack: &stacks::Stack,
+    compose: &stacks::ComposeCmd,
+    engine: Option<&engine::Engine>,
+    self_id: &str,
+    progress: stacks::ProgressSink,
+) -> Result<String, String> {
+    // 1. Pull (best-effort; live lines already streamed via `progress`).
+    let pull = compose
+        .run(
+            stack,
+            &["pull".to_string()],
+            std::time::Duration::from_secs(600),
+            Some(progress),
+        )
+        .await;
+    match &pull {
+        Ok(o) if o.ok => {}
+        Ok(o) => tracing::warn!("self-update: pull exited {} — continuing anyway", o.code),
+        Err(e) => tracing::warn!("self-update: pull failed: {e} — continuing anyway"),
+    }
+
+    // 2. Handoff.
+    let Some(engine) = engine else {
+        return Err("no docker engine — cannot start the self-update chaperone".into());
+    };
+    let docker = engine.docker();
+    let name = selfupdate::chaperone_name(self_id);
+
+    // The old container's inspect drives the chaperone's spec: its image
+    // id (what the chaperone runs from), its env (DOCKER_HOST, the stacks
+    // dir), and its binds (the Docker socket, the stacks directory).
+    let old = docker
+        .inspect_container(self_id, None)
+        .await
+        .map_err(|e| format!("cannot inspect dockrs's own container {self_id}: {e}"))?;
+
+    // A chaperone of a previous run (a crash, or a manual invocation) sits
+    // under this name — the name is scoped to this dockrs instance's
+    // container id, so the only thing it can collide with is an earlier
+    // version of itself. A *running* one means an update is genuinely in
+    // flight (a second Update clicked while the first chaperone works):
+    // refuse rather than kill it mid-`up -d`. An *exited* one is debris to
+    // clean up before reusing the name.
+    if let Ok(existing) = docker.inspect_container(&name, None).await {
+        if existing
+            .state
+            .as_ref()
+            .and_then(|s| s.running)
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "a self-update is already in progress — chaperone `{name}` is running; \
+                 let it finish (or remove it with `docker rm -f {name}`) first"
+            ));
+        }
+        docker
+            .remove_container(
+                &name,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .build(),
+                ),
+            )
+            .await
+            .map_err(|e| format!("a stale `{name}` container exists and cannot be removed: {e}"))?;
+    }
+
+    let body = selfupdate::chaperone_create_body(&old, &stack.name, self_id)
+        .map_err(|e| format!("cannot build the chaperone spec: {e}"))?;
+    let opts = bollard::query_parameters::CreateContainerOptionsBuilder::default()
+        .name(&name)
+        .build();
+    docker
+        .create_container(Some(opts), body)
+        .await
+        .map_err(|e| format!("cannot create the chaperone container: {e}"))?;
+
+    // Flag /api/health as "under maintenance" *before* starting: the
+    // chaperone may recreate this container within seconds, and a client
+    // waiting for dockrs to come back must not mistake this instance for
+    // the post-update one.
+    state.begin_self_update(name.clone());
+    if let Err(e) = docker.start_container(&name, None).await {
+        state.end_self_update(&name);
+        return Err(format!("cannot start the chaperone container: {e}"));
+    }
+
+    // Confirm it is actually running before letting go: an immediately
+    // exited chaperone means the handoff failed (bad args, missing image),
+    // and the old instance is still alive to report it.
+    match docker.inspect_container(&name, None).await {
+        Ok(insp) => {
+            let st = insp.state.as_ref();
+            if !st.and_then(|s| s.running).unwrap_or(false) {
+                let code = st.and_then(|s| s.exit_code);
+                state.end_self_update(&name);
+                return Err(format!(
+                    "the chaperone exited immediately (exit code {}) — see `docker logs {name}`",
+                    code.map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                ));
+            }
+        }
+        Err(e) => {
+            state.end_self_update(&name);
+            return Err(format!("cannot inspect the chaperone after start: {e}"));
+        }
+    }
+
+    // The handoff is complete. The chaperone now owns the recreate, the
+    // health gate, and the rollback; this process lives exactly as long as
+    // the chaperone lets it.
+    spawn_self_update_watcher(state.clone(), stack.name.clone(), name.clone());
+    Ok(format!(
+        "pulled; handed the recreate to chaperone `{name}` — dockrs will restart itself. \
+         If the new version fails to come up healthy, the chaperone rolls back to the old image."
+    ))
+}
+
+/// Watches the chaperone while dockrs is still alive. It only ever
+/// *reports*: the recreate itself is the chaperone's job (and this task
+/// dies with the container when that happens — exactly right). The one
+/// thing it must do is clear the health flag when the chaperone finishes
+/// *without* recreating dockrs — the no-op case, where this instance lives
+/// on and `/api/health` would otherwise stay 503 forever.
+fn spawn_self_update_watcher(state: Arc<AppState>, stack_name: String, chaperone: String) {
+    const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+    // The chaperone bounds its own work: a 900 s `up -d`, a 180 s health
+    // gate, and — if the new version fails — a full rollback (another 900 s
+    // `up -d` plus a 180 s gate), ~38 min worst case. This is only the
+    // give-up cap, set past that so a legitimately working chaperone can
+    // never have the flag cleared under it; it only catches a wedged one.
+    const WATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+    tokio::spawn(async move {
+        let hub = state.hub(&stack_name);
+        let deadline = tokio::time::Instant::now() + WATCH_TIMEOUT;
+        loop {
+            tokio::time::sleep(WATCH_INTERVAL).await;
+            let Some(engine) = state.engine() else {
+                // Engine unreachable: nothing can be learned — wait it out.
+                if tokio::time::Instant::now() >= deadline {
+                    hub.push_action(
+                        "self-update: the engine stayed unreachable for the whole watch — \
+                         giving up (health flag cleared)",
+                    );
+                    state.end_self_update(&chaperone);
+                    return;
+                }
+                continue;
+            };
+            match engine.docker().inspect_container(&chaperone, None).await {
+                Ok(insp) => {
+                    let st = insp.state.as_ref();
+                    if st.and_then(|s| s.running).unwrap_or(false) {
+                        if tokio::time::Instant::now() >= deadline {
+                            hub.push_action(&format!(
+                                "self-update: `{chaperone}` is still running after {} min — \
+                                 giving up on the watch (health flag cleared)",
+                                WATCH_TIMEOUT.as_secs() / 60
+                            ));
+                            state.end_self_update(&chaperone);
+                            return;
+                        }
+                        continue;
+                    }
+                    // The chaperone exited while dockrs lives: the recreate
+                    // never happened (nothing to update, or a failure before
+                    // it). Report the verdict — the detail lives in the
+                    // chaperone's own logs.
+                    let code = st.and_then(|s| s.exit_code).unwrap_or(-1);
+                    let msg = if code == i64::from(selfupdate::EXIT_OK) {
+                        "self-update: finished — nothing to recreate (dockrs is already up to date)"
+                            .to_string()
+                    } else {
+                        format!(
+                            "self-update: `{chaperone}` exited with code {code} — \
+                             see `docker logs {chaperone}` for details"
+                        )
+                    };
+                    hub.push_action(&msg);
+                    state.end_self_update(&chaperone);
+                    return;
+                }
+                Err(e) => {
+                    // Gone (removed by hand, or never persisted): clear and
+                    // stop. Any other error (a daemon hiccup) keeps watching
+                    // until the deadline.
+                    let gone = matches!(
+                        e,
+                        bollard::errors::Error::DockerResponseServerError {
+                            status_code: 404,
+                            ..
+                        }
+                    );
+                    if gone {
+                        hub.push_action(
+                            "self-update: the chaperone container disappeared — health flag cleared",
+                        );
+                        state.end_self_update(&chaperone);
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        state.end_self_update(&chaperone);
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// POST /api/stacks/{name}/{action} — start a stack action as a background
@@ -1548,15 +1952,32 @@ pub async fn stack_action(
             .into_response();
     };
 
-    let job = spawn_action_job(
-        state,
-        stack,
-        action_name,
-        None,
-        compose,
-        JobWork::Stack(action),
-    );
+    // An Update that would recreate the container dockrs is running in
+    // takes the self-update path: the compose CLI subprocess lives inside
+    // that container, so the in-process `up -d` would die before the
+    // replacement is created. Everything else behaves like any stack's
+    // action.
+    let work = if matches!(action, stacks::Action::Update) {
+        match self_update_target(&state, &stack).await {
+            Some(self_id) => JobWork::SelfUpdate(self_id),
+            None => JobWork::Stack(action),
+        }
+    } else {
+        JobWork::Stack(action)
+    };
+
+    let job = spawn_action_job(state, stack, action_name, None, compose, work);
     (StatusCode::ACCEPTED, Json(job)).into_response()
+}
+
+/// When an Update on `stack` would recreate the container dockrs is running
+/// in, the id of that container — the self-update path. `None` when dockrs
+/// runs outside a container, the engine cannot be reached (or is too slow
+/// to answer within [`SELF_LOOKUP_TIMEOUT`]), or no container of this stack
+/// is dockrs: the update then behaves like any other stack's.
+async fn self_update_target(state: &Arc<AppState>, stack: &stacks::Stack) -> Option<String> {
+    let own = find_own_bounded(state).await?;
+    (own.project.as_deref() == Some(stack.name.as_str())).then_some(own.id)
 }
 
 /// POST /api/stacks/{name}/services/{service}/{action} — start an action on
@@ -3415,6 +3836,38 @@ esac
     #[tokio::test]
     async fn health_reports_the_compose_version() {
         let h = Harness::new();
+        let (status, _, body) = h.send(request(Method::GET, "/api/health", "", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["compose"], "Docker Compose version v9.9.9-fake");
+        // The self-awareness fields are always part of the payload — null
+        // when dockrs's own container can't be resolved (as here: the fake
+        // daemon's fixture containers don't match this machine's identity).
+        assert!(v.get("self_stack").is_some_and(Value::is_null));
+        assert!(v.get("self_service").is_some_and(Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn health_is_503_while_a_self_update_is_in_flight() {
+        let h = Harness::new();
+        // The window: once a handoff happened, this instance is the one
+        // about to be replaced — clients waiting for dockrs must ignore it.
+        h.state
+            .begin_self_update("dockrs-selfupdate-test".to_string());
+        let (status, _, body) = h.send(request(Method::GET, "/api/health", "", &[])).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "self-update in progress");
+
+        // Ending it for a *different* chaperone changes nothing (a stale
+        // watcher must not clear a newer update's flag).
+        h.state.end_self_update("some-other-chaperone");
+        let (status, _, _) = h.send(request(Method::GET, "/api/health", "", &[])).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // The matching chaperone finishes (the no-op case): the flag
+        // clears and health answers normally again.
+        h.state.end_self_update("dockrs-selfupdate-test");
         let (status, _, body) = h.send(request(Method::GET, "/api/health", "", &[])).await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
