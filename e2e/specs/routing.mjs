@@ -129,6 +129,22 @@ export async function run({ browser, base, suite }) {
   await page.keyboard.press("Escape");
   await page.waitForTimeout(400);
   suite.check("Esc guards a dirty editor", await dialogUp(page));
+  // On a phone the dialogs are bottom sheets: full width, flush with
+  // the bottom edge, rounded on top — the guard's confirm included.
+  suite.check(
+    "mobile: dialogs are bottom sheets",
+    await page.evaluate(() => {
+      const panel = document.querySelector("#confirm-overlay .confirm-panel");
+      const r = panel.getBoundingClientRect();
+      const cs = getComputedStyle(panel);
+      return (
+        Math.round(r.width) === window.innerWidth &&
+        Math.round(r.bottom) === window.innerHeight &&
+        parseFloat(cs.borderTopLeftRadius) >= 8 &&
+        parseFloat(cs.borderBottomLeftRadius) < 1
+      );
+    })
+  );
   await page.tap("#confirm-ok");
   await page.waitForTimeout(650);
   suite.check(
@@ -194,6 +210,13 @@ export async function run({ browser, base, suite }) {
   suite.check(
     "desktop back intercepted too",
     (await dialogUp(dp)) && (await currentHash(dp)) === "#/stack/example"
+  );
+  suite.check(
+    "desktop: dialogs stay centered cards",
+    await dp.evaluate(() => {
+      const r = document.querySelector("#confirm-overlay .confirm-panel").getBoundingClientRect();
+      return r.width < window.innerWidth - 100 && r.bottom < window.innerHeight - 1;
+    })
   );
   await dp.click("#confirm-cancel");
   await dp.waitForTimeout(300);
