@@ -137,6 +137,33 @@ pub fn router(state: Arc<AppState>) -> Router {
                 serve_asset(&headers, "highlight.js", "text/javascript; charset=utf-8")
             }),
         )
+        // PWA surface: the web app manifest the head links to, and the icons
+        // the manifest and the home screen use. Same explicit-route rule as
+        // every other asset — the router has no static catch-all.
+        .route(
+            "/manifest.webmanifest",
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "manifest.webmanifest", "application/manifest+json")
+            }),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "apple-touch-icon.png", "image/png")
+            }),
+        )
+        .route(
+            "/icon-192.png",
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "icon-192.png", "image/png")
+            }),
+        )
+        .route(
+            "/icon-512.png",
+            get(|headers: HeaderMap| async move {
+                serve_asset(&headers, "icon-512.png", "image/png")
+            }),
+        )
         // Vendored xterm.js and its fit addon (see static/vendor/VENDOR.md
         // for provenance). The client lazy-loads these when the terminal
         // dialog first opens; like every other asset they need an explicit
@@ -3472,6 +3499,41 @@ esac
                 String::from_utf8_lossy(&body).contains(marker),
                 "{path}: unexpected content"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn pwa_assets_serve_with_their_types() {
+        // The head links the manifest and the icons; a missing route or a
+        // wrong content type would make the browser ignore them silently,
+        // so pin them down here (PNGs by signature, the manifest by name).
+        let h = Harness::new();
+        for (path, mime) in [
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/icon-192.png", "image/png"),
+            ("/icon-512.png", "image/png"),
+        ] {
+            let (status, headers, body) = h.send(request(Method::GET, path, "", &[])).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.starts_with(mime)),
+                "{path}: wrong content type"
+            );
+            if path.ends_with(".png") {
+                assert!(
+                    body.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+                    "{path}: missing the PNG signature"
+                );
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&body).contains("\"dockrs\""),
+                    "{path}: unexpected content"
+                );
+            }
         }
     }
 

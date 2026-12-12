@@ -3080,6 +3080,15 @@ function currentTheme() {
 
 function applyTheme(theme, persist) {
   document.documentElement.dataset.theme = theme;
+  // Keep the browser UI's tint (the mobile address bar) in step with the
+  // page background — the --bg token is the single source of truth.
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    const bg = getComputedStyle(document.documentElement)
+      .getPropertyValue("--bg")
+      .trim();
+    if (bg) meta.content = bg;
+  }
   const btn = $("theme-toggle");
   // Show the icon of the theme you'd switch *to*.
   const toDark = theme === "light";
