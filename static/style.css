@@ -1844,6 +1844,20 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 .editor-ta::selection { background: var(--selection); color: transparent; }
 .editor-ta:focus-visible { outline: none; }
 
+/* Wrap: the two code layers flip pre → pre-wrap together (they must
+   stay pixel-identical), so long lines fold instead of forcing a
+   horizontal scroll. The gutter's numbers sit one per logical line and
+   can't track wrapped visual lines, so it steps aside and the code
+   layers reclaim its width. */
+.editor-host.wrap .editor-hl,
+.editor-host.wrap .editor-ta {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  padding-left: 16px;
+}
+
+.editor-host.wrap .editor-gutter { display: none; }
+
 .files-notice {
   position: absolute;
   inset: 0;

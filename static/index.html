@@ -259,6 +259,15 @@
                 <button class="btn danger" id="files-delete" title="Delete this file" aria-label="Delete this file" disabled>
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
                 </button>
+                <!-- Copy the file's text out (view mode copies the file on
+                     disk, edit mode the editor's buffer). -->
+                <button class="btn" id="files-copy" title="Copy file contents" aria-label="Copy file contents" disabled>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+                <!-- Line wrap for the editor: a preference like the log
+                     pane's Wrap, kept in localStorage (cramped screens
+                     default to on — long compose lines never fit). -->
+                <button class="btn" id="editor-wrap" title="Toggle line wrap in the editor" aria-pressed="false">Wrap</button>
                 <button class="btn" id="files-edit" title="Edit this file" disabled>
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
                   Edit

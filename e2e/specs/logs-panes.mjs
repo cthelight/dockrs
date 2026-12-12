@@ -8,7 +8,8 @@
  * Clear or a stream reset), the accordion's exclusive toggling and ARIA
  * sync, the collapsible head/service sections (including edit mode
  * folding them to make room for the on-screen keyboard), the chip
- * strip's log filter (tap a chip, the stream narrows to it), and Edit
+ * strip's log filter (tap a chip, the stream narrows to it), the editor's
+ * QoL (wrap preference, Enter auto-indent, copy-to-clipboard), and Edit
  * opening the editor (the collapsed pane head stays slim — its toolbar
  * steps aside).
  *
@@ -256,6 +257,70 @@ export async function run({ browser, base, suite }) {
     )
   );
 
+  // --- editor QoL: wrap, auto-indent, copy --------------------------------
+  // A fresh context has no stored preference: the phone starts wrapped
+  // (a long compose line never fits), the gutter steps aside, and the
+  // toggle both flips the layers and persists the choice.
+  suite.check(
+    "editor wraps by default on phones",
+    await page.evaluate(() => {
+      const host = document.getElementById("editor-host");
+      return (
+        host.classList.contains("wrap") &&
+        document.getElementById("editor-wrap").getAttribute("aria-pressed") === "true" &&
+        getComputedStyle(document.getElementById("editor-gutter")).display === "none"
+      );
+    })
+  );
+  await page.tap("#editor-wrap");
+  await page.waitForTimeout(250);
+  suite.check(
+    "wrap toggle flips off and persists",
+    await page.evaluate(() => {
+      const host = document.getElementById("editor-host");
+      return (
+        !host.classList.contains("wrap") &&
+        getComputedStyle(document.getElementById("editor-gutter")).display !== "none" &&
+        localStorage.getItem("dockrs-editor-wrap") === "0"
+      );
+    })
+  );
+  await page.tap("#editor-wrap"); // back on — the checks below don't care
+  await page.waitForTimeout(250);
+
+  // Auto-indent: Enter opens the next line at the current indent, and a
+  // mapping line ("…:") opens one more level. Typed into the real
+  // textarea, then discarded through the dirty-edit prompt.
+  await page.tap("#files-edit");
+  await page.waitForTimeout(400);
+  await page.evaluate(() => {
+    const ta = document.getElementById("editor-ta");
+    ta.value = "services:\n  hello:";
+    ta.dispatchEvent(new Event("input"));
+    ta.selectionStart = ta.selectionEnd = ta.value.length;
+  });
+  await page.keyboard.press("Enter");
+  await page.type("#editor-ta", "x");
+  suite.check(
+    "Enter auto-indents (a mapping opens a level)",
+    (await page.inputValue("#editor-ta")).includes("hello:\n    x")
+  );
+  await page.tap("#files-cancel"); // dirty now — the discard prompt shows
+  await page.waitForTimeout(300);
+  if (
+    await page.evaluate(() => !document.getElementById("confirm-overlay").classList.contains("hidden"))
+  ) {
+    await page.tap("#confirm-ok");
+    await page.waitForTimeout(300);
+  }
+
+  // Copy: view mode puts the file's text on the clipboard.
+  await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
+  await page.tap("#files-copy");
+  await page.waitForTimeout(400);
+  const clip = await page.evaluate(() => navigator.clipboard.readText().catch(() => null));
+  suite.check("copy puts the file on the clipboard", (clip || "").includes("services:"));
+
   // --- reading position across a collapse (paused reader) -----------------
   // The edit test left the files pane open; the scroll checks need logs.
   if (await collapsed("logs-pane")) {
@@ -334,6 +399,10 @@ export async function run({ browser, base, suite }) {
   });
   const dp = await dctx.newPage();
   await openDetail(dp, base);
+  suite.check(
+    "desktop: editor starts unwrapped",
+    await dp.evaluate(() => !document.getElementById("editor-host").classList.contains("wrap"))
+  );
   await dp.click('.svc-chip-hit[data-svc="hello"]');
   await dp.waitForTimeout(500);
   suite.check(

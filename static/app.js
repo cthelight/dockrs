@@ -3200,6 +3200,7 @@ async function selectFile(path) {
     currentFile = { path, isText: false, size: d.size, content: null };
     $("files-meta").textContent = fmtSize(d.size);
     $("files-edit").disabled = true;
+    $("files-copy").disabled = true;
     // Rename and delete work on any entry — the editor just can't
     // render binaries.
     $("files-rename").disabled = false;
@@ -3210,6 +3211,7 @@ async function selectFile(path) {
   currentFile = { path, isText: true, size: d.size, mtimeMs: d.mtime_ms, content: d.content };
   $("files-meta").textContent = fmtSize(d.size);
   $("files-edit").disabled = false;
+  $("files-copy").disabled = false;
   $("files-rename").disabled = false;
   $("files-delete").disabled = false;
   hideNotice();
@@ -3292,6 +3294,7 @@ function setViewMode() {
   $("files-save").classList.add("hidden");
   $("files-cancel").classList.add("hidden");
   $("files-edit").disabled = !currentFile || !currentFile.isText;
+  $("files-copy").disabled = !currentFile || !currentFile.isText;
   updateCurrentLine();
 }
 
@@ -3400,6 +3403,25 @@ async function saveCurrent() {
       const { selectionStart: s, selectionEnd: en, value } = ta;
       ta.value = value.slice(0, s) + "  " + value.slice(en);
       ta.selectionStart = ta.selectionEnd = s + 2;
+      ta.dispatchEvent(new Event("input"));
+    } else if (
+      e.key === "Enter" &&
+      !e.isComposing &&
+      !e.metaKey && !e.ctrlKey && !e.altKey
+    ) {
+      // Auto-indent: the new line opens at the current line's indent,
+      // and a line ending in ":" (a mapping key — YAML is most of what
+      // lives in a stack directory) opens one more level. Same manual
+      // insert as Tab: rewrite the value, then fire input so the dirty
+      // dot and the highlight stay in step.
+      e.preventDefault();
+      const { selectionStart: s, selectionEnd: en, value } = ta;
+      const lineStart = value.lastIndexOf("\n", s - 1) + 1;
+      const line = value.slice(lineStart, s);
+      const indent = (line.match(/^[ \t]*/) || [""])[0];
+      const insert = "\n" + indent + (/:[ \t]*$/.test(line) ? "  " : "");
+      ta.value = value.slice(0, s) + insert + value.slice(en);
+      ta.selectionStart = ta.selectionEnd = s + insert.length;
       ta.dispatchEvent(new Event("input"));
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
@@ -4575,6 +4597,28 @@ $("rename-path").addEventListener("keydown", (e) => {
 
 $("files-delete").addEventListener("click", deleteCurrentFile);
 
+/* Copy the open file's text to the clipboard. In edit mode the textarea
+   holds the truth (it may carry unsaved edits); in view mode it's the
+   content as loaded. The Clipboard API only exists in secure contexts
+   (HTTPS or localhost) — say so instead of throwing into the void,
+   the same contract as the log pane's Copy. */
+$("files-copy").addEventListener("click", () => {
+  if (!currentFile || !currentFile.isText) return;
+  const text = editing ? $("editor-ta").value : currentFile.content;
+  if (!text) {
+    toast("Nothing to copy", "ok");
+    return;
+  }
+  if (!navigator.clipboard) {
+    toast("Copy unavailable", "error", "The browser only allows clipboard access over HTTPS or localhost.");
+    return;
+  }
+  navigator.clipboard
+    .writeText(text)
+    .then(() => toast(`“${currentFile.path}” copied to clipboard`, "ok"))
+    .catch(() => toast("Copy failed", "error"));
+});
+
 $("help-open").addEventListener("click", openHelp);
 $("help-close").addEventListener("click", closeHelp);
 $("help-overlay").addEventListener("click", (e) => {
@@ -4702,6 +4746,39 @@ $("logs-wrap").addEventListener("click", () => {
   const btn = $("logs-wrap");
   btn.classList.toggle("on", wrapOn);
   btn.setAttribute("aria-pressed", String(wrapOn));
+});
+
+/* The editor's wrap preference — same button contract as the log pane's
+   Wrap, persisted per browser. With no stored choice the default follows
+   the room: cramped screens (the narrow/short MQ) start wrapped, because
+   a long compose line never fits a phone and the horizontal scroll is
+   the friction; roomy screens keep the classic no-wrap editor. The wrap
+   class flips both code layers at once and steps the gutter aside (see
+   style.css) — no re-render needed, it's pure CSS. */
+const EDITOR_WRAP_KEY = "dockrs-editor-wrap";
+
+function applyEditorWrap(on, persist) {
+  $("editor-host").classList.toggle("wrap", on);
+  const btn = $("editor-wrap");
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", String(on));
+  if (persist) {
+    try { localStorage.setItem(EDITOR_WRAP_KEY, on ? "1" : "0"); } catch {}
+  }
+}
+
+(function initEditorWrap() {
+  let stored = null;
+  try {
+    const v = localStorage.getItem(EDITOR_WRAP_KEY);
+    if (v === "1") stored = true;
+    if (v === "0") stored = false;
+  } catch {}
+  applyEditorWrap(stored === null ? PANE_MQ.matches : stored, false);
+})();
+
+$("editor-wrap").addEventListener("click", () => {
+  applyEditorWrap(!$("editor-host").classList.contains("wrap"), true);
 });
 $("logs-jump").addEventListener("click", resumeLogFollow);
 // Scrolling to the bottom resumes following; scrolling away pauses it (and
