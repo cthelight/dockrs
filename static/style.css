@@ -2222,6 +2222,14 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .search-wrap { flex: 1; }
   #search, #search:focus { width: 100%; }
   .card-actions .down-btn { margin-left: 0; }
+
+  /* Sub-12 px type is hard to read at arm's length: the meta spans
+     around cards, the files/logs/disk chrome, and the terminal service
+     picker all land on 12 px. */
+  .file-size, .copy-btn, .disk-table th, .disk-badge, .chart-title,
+  .files-label, .live, .svc-state, .term-svc-image, .disk-card-title {
+    font-size: 12px;
+  }
 }
 
 /* Narrow OR short — a landscape phone is wide but only ~390 px tall, and
@@ -2358,6 +2366,24 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .svc-act svg { width: 13px; height: 13px; }
   .services { --svc-row: 34px; }
   .svc-hit { align-self: stretch; }
+
+  /* Text fields: 16 px is the line below which iOS zooms into a focused
+     input — every field here is under it. */
+  #search, .toolbar-input, .add-input, select, textarea { font-size: 16px; }
+
+  /* The editor layers stay coupled: code at 16 px on 26 px rows, the
+     gutter's line-height matched so numbers stay on their lines (the
+     base rule couples them at 12.5 px / 20 px). */
+  .editor-hl, .editor-ta { font-size: 16px; line-height: 26px; }
+  .editor-gutter { font-size: 13px; line-height: 26px; }
+
+  /* Tap targets: 40 px for buttons and icon buttons, 32-38 px for the
+     row-ish controls (tabs, file rows, stack rows). */
+  .btn { min-height: 40px; }
+  .icon-btn { min-width: 40px; padding: 0 11px; justify-content: center; }
+  .tab { min-height: 32px; }
+  .file-item { min-height: 36px; }
+  .stack-item { min-height: 38px; }
 }
 
 /* ---------- reduced motion ---------- */
