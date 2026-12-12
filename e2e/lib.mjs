@@ -112,6 +112,21 @@ export async function framesSince(page, mark) {
 
 export const sentMark = (page) => page.evaluate(() => window.__sent.length);
 
+/* The terminal button's selector for the current layout: the head's bar
+   on desktop, the thumb bar on phones (the same action, at thumb
+   height). Picks whichever is actually on screen. */
+async function termButtonSelector(page) {
+  return page.evaluate(() => {
+    const head = document.querySelector('#detail-actions [data-act="term"]');
+    if (head && head.offsetParent !== null) return '#detail-actions [data-act="term"]';
+    return '#thumb-actions [data-act="term"]';
+  });
+}
+
+export async function clickTermButton(page) {
+  await page.click(await termButtonSelector(page));
+}
+
 /* The example stack's detail page, settled. */
 export async function openDetail(page, base) {
   await page.goto(`${base}/#/stack/example`);
@@ -123,7 +138,7 @@ export async function openDetail(page, base) {
    when the example stack is not running — callers turn that into a skip. */
 export async function openRunningTerminal(page, base, shell = "/bin/sh") {
   await openDetail(page, base);
-  await page.click('#detail-actions [data-act="term"]');
+  await clickTermButton(page);
   await page.waitForTimeout(400);
   if (
     await page.evaluate(() => !document.getElementById("term-svc-overlay").classList.contains("hidden"))

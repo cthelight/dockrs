@@ -15,6 +15,7 @@ import {
   sentMark,
   openDetail,
   openRunningTerminal,
+  clickTermButton,
 } from "../lib.mjs";
 
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -31,7 +32,7 @@ export async function run({ browser, base, suite }) {
     });
     try {
       await openDetail(page, base);
-      await page.click('#detail-actions [data-act="term"]');
+      await clickTermButton(page);
       await page.waitForTimeout(400);
       if (
         await page.evaluate(() => !document.getElementById("term-svc-overlay").classList.contains("hidden"))
@@ -44,7 +45,7 @@ export async function run({ browser, base, suite }) {
       await page.waitForTimeout(300);
       await page.click("#term-close"); // close mid-load → the token bumps
       await page.waitForTimeout(200);
-      await page.click('#detail-actions [data-act="term"]'); // reopen
+      await clickTermButton(page); // reopen
       await page.waitForTimeout(400);
       if (
         await page.evaluate(() => !document.getElementById("term-svc-overlay").classList.contains("hidden"))

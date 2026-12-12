@@ -85,7 +85,7 @@ export async function run({ browser, base, suite }) {
     await openDetail(page, base);
     const state = () =>
       page.evaluate(() => {
-        const r = document.getElementById("detail-actions");
+        const r = document.getElementById("thumb-actions");
         return {
           cls: r.classList.contains("fade-end"),
           over: r.scrollWidth - r.clientWidth - r.scrollLeft,
@@ -93,7 +93,7 @@ export async function run({ browser, base, suite }) {
       });
     const s1 = await state();
     await page.evaluate(() => {
-      const r = document.getElementById("detail-actions");
+      const r = document.getElementById("thumb-actions");
       r.scrollLeft = r.scrollWidth;
       r.dispatchEvent(new Event("scroll"));
     });

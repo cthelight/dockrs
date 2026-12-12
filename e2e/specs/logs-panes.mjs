@@ -6,11 +6,13 @@
  * filter note (phones hide the head's match count, so a filter that
  * matches nothing must say so in the pane — and keep saying so across a
  * Clear or a stream reset), the accordion's exclusive toggling and ARIA
- * sync, the collapsible head/service sections, the chip strip's log
- * filter (tap a chip, the stream narrows to it), the editor's QoL
- * (wrap preference, Enter auto-indent, copy-to-clipboard), the phone's
- * fullscreen edit takeover, and Edit opening the editor (the collapsed
- * pane head stays slim — its toolbar steps aside).
+ * sync, the thumb bar (the phone's bottom bar: the Logs/Files switcher
+ * and the stack actions at thumb height), the collapsible service
+ * section, the chip strip's log filter (tap a chip, the stream narrows
+ * to it), the editor's QoL (wrap preference, Enter auto-indent,
+ * copy-to-clipboard), the phone's fullscreen edit takeover, and Edit
+ * opening the editor (the collapsed pane head stays slim — its toolbar
+ * steps aside).
  *
  * Needs the example stack on disk; the scroll-position checks additionally
  * need a scrollable log buffer (a running container for a while) and skip
@@ -21,6 +23,15 @@ import { newContext, openDetail } from "../lib.mjs";
 export async function run({ browser, base, suite }) {
   const ctx = await newContext(browser, suite);
   const page = await ctx.newPage();
+  // The thumb bar is detail-page-only: hidden on the overview…
+  await page.goto(`${base}/#/`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(900);
+  suite.check(
+    "thumb bar hidden outside the detail page",
+    await page.evaluate(
+      () => getComputedStyle(document.getElementById("thumb-bar")).display === "none"
+    )
+  );
   await openDetail(page, base);
 
   const body = () => page.evaluate(() => document.getElementById("logs-body"));
@@ -100,31 +111,66 @@ export async function run({ browser, base, suite }) {
     !(await collapsed("logs-pane")) && (await collapsed("files-pane"))
   );
 
-  // --- collapsible head + service sections ---------------------------------
-  // The detail head's action bar and the service chip row collapse the
-  // same way the panes do: a chevron, a class, and ARIA in sync.
-  await page.tap("#head-toggle");
-  await page.waitForTimeout(300);
+  // --- the thumb bar --------------------------------------------------------
+  // Phones move the stack's controls to the bottom: a fixed bar with the
+  // Logs/Files switcher (a mirror of the pane accordion) and the same
+  // action buttons as the desktop head's bar, icon-only.
+  const barState = () =>
+    page.evaluate(() => {
+      const bar = document.getElementById("thumb-bar");
+      const r = bar.getBoundingClientRect();
+      return {
+        visible: getComputedStyle(bar).display !== "none",
+        atBottom: Math.round(r.bottom) === window.innerHeight,
+        topBarHidden: document.getElementById("detail-actions").offsetParent === null,
+        segs: [...document.querySelectorAll(".thumb-seg")].map((s) => ({
+          pane: s.dataset.pane,
+          on: s.classList.contains("on"),
+          pressed: s.getAttribute("aria-pressed"),
+        })),
+        actionCount: document.querySelectorAll("#thumb-actions [data-act]").length,
+        labelsHidden: [...document.querySelectorAll("#thumb-actions .btn-label")].every(
+          (el) => getComputedStyle(el).display === "none"
+        ),
+      };
+    });
+  let bar = await barState();
   suite.check(
-    "head toggle collapses the action bar",
-    await page.evaluate(() => {
-      const head = document.getElementById("detail-head");
-      return (
-        head.classList.contains("head-collapsed") &&
-        document.getElementById("detail-actions").offsetParent === null &&
-        document.getElementById("head-toggle").getAttribute("aria-expanded") === "false"
-      );
-    })
+    "thumb bar owns the controls on phones",
+    bar.visible && bar.atBottom && bar.topBarHidden && bar.actionCount > 0 && bar.labelsHidden,
+    JSON.stringify(bar)
   );
-  await page.tap("#head-toggle");
-  await page.waitForTimeout(300);
+  // The segments mirror the accordion: logs open → its segment is on.
   suite.check(
-    "head toggle re-expands the action bar",
-    await page.evaluate(
-      () => !document.getElementById("detail-head").classList.contains("head-collapsed")
-    )
+    "switcher mirrors the accordion",
+    bar.segs.find((s) => s.pane === "logs-pane").on &&
+      !bar.segs.find((s) => s.pane === "files-pane").on &&
+      bar.segs.find((s) => s.pane === "files-pane").pressed === "false",
+    JSON.stringify(bar.segs)
   );
+  // Tapping Files runs the files pane's own toggle: the pane opens and
+  // the segment follows.
+  await page.tap('.thumb-seg[data-pane="files-pane"]');
+  await page.waitForTimeout(400);
+  suite.check(
+    "switcher tap switches pane (and mirrors back)",
+    !(await collapsed("files-pane")) &&
+      (await collapsed("logs-pane")) &&
+      (await barState()).segs.find((s) => s.pane === "files-pane").on
+  );
+  // Tapping the active segment shuts that pane — the accordion's
+  // collapse-both stays reachable from the bar.
+  await page.tap('.thumb-seg[data-pane="files-pane"]');
+  await page.waitForTimeout(400);
+  bar = await barState();
+  suite.check(
+    "active segment collapses its pane",
+    (await collapsed("files-pane")) && bar.segs.every((s) => !s.on)
+  );
+  await page.tap('.thumb-seg[data-pane="logs-pane"]'); // reopen logs for the checks below
+  await page.waitForTimeout(400);
 
+  // --- collapsible service section ------------------------------------------
   await page.tap("#svc-toggle");
   await page.waitForTimeout(300);
   suite.check(
@@ -252,6 +298,12 @@ export async function run({ browser, base, suite }) {
         !!document.getElementById("files-cancel").offsetParent
       );
     })
+  );
+  suite.check(
+    "thumb bar steps aside while editing",
+    await page.evaluate(
+      () => getComputedStyle(document.getElementById("thumb-bar")).display === "none"
+    )
   );
   await page.tap("#files-cancel"); // nothing typed — exits without a prompt
   await page.waitForTimeout(300);
@@ -409,6 +461,12 @@ export async function run({ browser, base, suite }) {
   suite.check(
     "desktop: editor starts unwrapped",
     await dp.evaluate(() => !document.getElementById("editor-host").classList.contains("wrap"))
+  );
+  suite.check(
+    "desktop: thumb bar stays hidden",
+    await dp.evaluate(
+      () => getComputedStyle(document.getElementById("thumb-bar")).display === "none"
+    )
   );
   // Desktop keeps the side-by-side layout: Edit opens the editor in
   // place — no takeover, the file list stays put.

@@ -1149,6 +1149,12 @@ body.detail-mode main {
 
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
+/* Thumb bar (phones): the stack's controls at thumb height, fixed to the
+   bottom of the detail page. Hidden everywhere else — the mobile media
+   query shows it on the detail page only (the fullscreen editor covers
+   it while editing). */
+#thumb-bar { display: none; }
+
 /* Service chips: the card's service rows condensed into pills. The
    .svc-bar wrapper (index.html) carries the mobile collapse toggle; on
    desktop it is display:contents, so the strip lays out exactly as a
@@ -2373,23 +2379,96 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .stack-list { flex-direction: row; overflow-y: visible; }
   .stack-item { width: auto; flex-shrink: 0; }
 
-  /* Detail actions: one swipeable row instead of a wrapped three-row
-     block — all seven buttons stay reachable by scrolling the bar, and
-     the head keeps a sane height on a phone. */
+  /* The head's action bar moved to the thumb bar below — the top of a
+     phone is the least reachable place for controls, and with the
+     actions gone the head is the stack's identity alone (name + pill). */
   .detail-head { padding: 12px 16px 8px; }
-  .detail-actions {
-    flex-wrap: nowrap;
+  .detail-actions { display: none; }
+
+  /* ---- thumb bar ----
+     Fixed at the bottom of the detail page: the Logs/Files switcher on
+     the left (a thumb-reach mirror of the pane accordion — tapping a
+     segment runs that pane's own toggle, so the state can't drift),
+     the stack actions on the right (the same state-aware buttons as
+     the desktop head's bar, icon-only here, scrolling sideways when a
+     stack has many). Layered like the service menu: above the page,
+     below dialogs (50) and toasts (100); the fullscreen editor covers
+     the bar while editing — and hides it. */
+  body.detail-mode #thumb-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 44;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+    background: var(--header-bg);
+    backdrop-filter: blur(14px) saturate(1.5);
+    -webkit-backdrop-filter: blur(14px) saturate(1.5);
+    border-top: 1px solid var(--border);
+  }
+  body.mobile-editing #thumb-bar { display: none; }
+
+  .thumb-switch {
+    display: flex;
+    flex: none;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    background: var(--bg-soft);
+  }
+  .thumb-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: color 0.12s, background-color 0.12s;
+  }
+  .thumb-seg svg { flex-shrink: 0; }
+  .thumb-seg.on { background: var(--panel); color: var(--text); }
+
+  .thumb-actions {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    gap: 6px;
     overflow-x: auto;
     scrollbar-width: none;
   }
-  .detail-actions::-webkit-scrollbar { display: none; }
+  /* Right-aligned when the actions fit — but with margin-left:auto, not
+     justify-content:flex-end: that would push the overflow off the LEFT
+     (start) edge, where LTR scrolling can't reach it (scrollWidth doesn't
+     count start-side overflow), clipping the first buttons. The auto
+     margin collapses to zero under overflow, so the row scrolls from
+     its first button instead. */
+  .thumb-actions > :first-child { margin-left: auto; }
+  .thumb-actions::-webkit-scrollbar { display: none; }
+  /* Icon-only: the label span steps aside, the icon centers in a
+     tap-friendly 40px square. */
+  .thumb-actions .btn {
+    flex: none;
+    justify-content: center;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+  .thumb-actions .btn-label { display: none; }
 
-  /* The head's toggle (wired in app.js) collapses the action bar,
-     keeping the name and status pill: while reading logs or editing a
-     file the bar is dead weight, and the stack actions live one tap
-     away when needed. */
-  .detail-head.head-collapsed #detail-actions { display: none; }
-  .detail-head.head-collapsed #head-toggle svg { transform: rotate(0deg); }
+  /* The panes clear the bar: its height (plus a breath of air and the
+     home indicator) comes off the bottom of the pane area, in the
+     locked layout and the short-screen page-scroll one alike. */
+  .panes { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 
   /* Services: ONE swipeable row of chips. Wrapped, a five-service
      stack spent a quarter of the screen on the strip alone (a chip per
@@ -2417,12 +2496,12 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .svc-strip::-webkit-scrollbar { display: none; }
   .svc-chip { flex-shrink: 0; }
 
-  /* Swipeable rows (.detail-actions, .logs-actions, .svc-strip,
+  /* Swipeable rows (.thumb-actions, .logs-actions, .svc-strip,
      .files-list): fade the trailing edge while buttons or chips hide
      off-screen, so the scroll is discoverable. The class is toggled by
      updateSwipeFades (app.js) against the real overflow — a static mask
      would fade the last button even at the row's end. */
-  .detail-actions.fade-end,
+  .thumb-actions.fade-end,
   .logs-actions.fade-end,
   .svc-strip.fade-end,
   .files-list.fade-end {
@@ -2515,7 +2594,7 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .files-head { padding: 8px 12px; gap: 8px; }
 
   /* Logs toolbar: pack it down. The controls become one swipeable row
-     (mirroring .detail-actions) instead of wrapping across two or three
+     (mirroring .thumb-actions) instead of wrapping across two or three
      40 px rows and eating a third of the pane; the filter absorbs the
      row's leftover width, and the line count — the least actionable of
      the meta spans — steps aside. */

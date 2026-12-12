@@ -146,15 +146,12 @@
       <div id="detail-content" class="detail-content hidden">
         <div class="detail-head" id="detail-head">
           <div class="detail-title">
-            <!-- Mobile-only collapse toggle (see .pane-toggle): hides the
-                 action bar below, keeping the name and status pill — the
-                 head's chrome steps aside while reading or editing. -->
-            <button class="pane-toggle" id="head-toggle" aria-expanded="true" aria-controls="detail-actions" title="Collapse or expand the stack actions">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
             <h2 id="detail-name" class="detail-name"></h2>
             <span id="detail-pill" class="pill pill-unknown"></span>
           </div>
+          <!-- The stack actions: the desktop home. On phones the same
+               buttons ride the thumb bar at the bottom of the screen
+               (this bar hides there — see the mobile media query). -->
           <div id="detail-actions" class="detail-actions"></div>
         </div>
 
@@ -375,6 +372,25 @@
     </section>
   </div>
 </main>
+
+<!-- Thumb bar (phones only — see the mobile media query): the stack's
+     controls at thumb height on the detail page. The Logs/Files segments
+     mirror the pane accordion (tapping one runs that pane's own toggle);
+     the actions are the same state-aware buttons as the desktop head's
+     bar, rendered icon-only, dispatched through the same handler. -->
+<div id="thumb-bar">
+  <div class="thumb-switch" role="group" aria-label="Switch pane">
+    <button type="button" class="thumb-seg on" data-pane="logs-pane" data-toggle="logs-toggle" aria-pressed="true" title="Show the logs pane">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      Logs
+    </button>
+    <button type="button" class="thumb-seg" data-pane="files-pane" data-toggle="files-toggle" aria-pressed="false" title="Show the files pane">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+      Files
+    </button>
+  </div>
+  <div class="thumb-actions" id="thumb-actions"></div>
+</div>
 
 <div id="confirm-overlay" class="overlay hidden">
   <div class="confirm-panel" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body" tabindex="-1">

@@ -38,6 +38,7 @@ function probe(kind) {
     out.logsPane = r(q("#logs-pane"));
     out.filesPane = r(q(".files-pane"));
     out.actions = r(q("#detail-actions"));
+    out.thumbBar = r(q("#thumb-bar"));
   } else {
     out.table = r(q(".disk-table"));
     out.header = r(q("header"));

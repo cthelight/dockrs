@@ -633,7 +633,7 @@ function actionBtn(s, act) {
   if (act === "logs" || act === "files") {
     // Both panes live on the detail page now; the card buttons open it.
     const title = act === "logs" ? "Open the detail page (live logs)" : "Open the detail page (files)";
-    return `<button class="btn" data-act="${act}" title="${title}">${icon}${ACTION_LABELS[act]}</button>`;
+    return `<button class="btn" data-act="${act}" title="${title}">${icon}<span class="btn-label">${ACTION_LABELS[act]}</span></button>`;
   }
   const key = s.name + "|" + act;
   let disabled = false;
@@ -652,7 +652,9 @@ function actionBtn(s, act) {
   if (composeAvailable === false || apiFailed) disabled = true;
   const cls = act === "start" ? "btn primary" : act === "down" ? "btn danger down-btn" : "btn";
   const spin = busy.has(key) ? '<span class="spin"></span>' : "";
-  return `<button class="${cls}" data-act="${act}" ${disabled ? "disabled" : ""} title="${esc(ACTION_TITLES[act] || act)}">${spin}${icon}${ACTION_LABELS[act]}</button>`;
+  // The label rides in a span so the phone's thumb bar can render the
+  // same button icon-only (see .thumb-actions .btn-label).
+  return `<button class="${cls}" data-act="${act}" ${disabled ? "disabled" : ""} title="${esc(ACTION_TITLES[act] || act)}">${spin}${icon}<span class="btn-label">${ACTION_LABELS[act]}</span></button>`;
 }
 
 /* Shared gating for the per-service action buttons — the detail page's
@@ -711,7 +713,7 @@ function detailTermBtn(s) {
       : svc.length > 1
         ? "open a terminal in a running container"
         : "no running containers";
-  return `<button class="btn" data-act="term" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}${ACTION_LABELS.term}</button>`;
+  return `<button class="btn" data-act="term" ${disabled ? "disabled" : ""} title="${esc(title)}">${TERM_ICON}<span class="btn-label">${ACTION_LABELS.term}</span></button>`;
 }
 
 /* Status word colors for single-state services. */
@@ -950,6 +952,7 @@ function renderSidebar() {
 
 const DETAIL_ACTIONS = ["start", "stop", "restart", "update", "build", "down"];
 let actionsSig = null; // last markup of the detail action buttons
+let thumbActionsSig = null; // …and of the thumb bar's copy (phones)
 
 function renderDetail() {
   renderSidebar();
@@ -985,6 +988,15 @@ function renderDetail() {
       actionsSig = actionsHtml;
       keepingFocus(actions, () => { actions.innerHTML = actionsHtml; });
     }
+    // The phone's thumb bar carries the same buttons down at thumb
+    // height (the head's bar hides there): same markup, same sig-gated
+    // rewrite, same delegation — one render, two surfaces.
+    const thumb = $("thumb-actions");
+    thumb.dataset.stack = s.name;
+    if (thumbActionsSig !== actionsHtml) {
+      thumbActionsSig = actionsHtml;
+      keepingFocus(thumb, () => { thumb.innerHTML = actionsHtml; });
+    }
     renderDetailServices(s);
     syncLogsServiceOptions(s);
     // The stream may have been waiting for this stack to show up in polls.
@@ -1007,6 +1019,10 @@ function renderDetail() {
   stopLogStream();
   logsPhase = "waiting";
   stopUsagePolling();
+  // The thumb bar rides outside #detail-content, so it needs clearing
+  // here too — no stale actions for a stack that's gone.
+  $("thumb-actions").innerHTML = "";
+  thumbActionsSig = null;
   filesPending = true;
   const waiting = !loadedOnce || apiFailed;
   $("detail-note-back").classList.toggle("hidden", waiting);
@@ -3797,6 +3813,22 @@ function setPaneCollapsed(paneId, toggleId, collapsed) {
       Math.max(0, body.scrollHeight - body.clientHeight)
     );
   }
+  syncThumbSwitcher(); // the thumb bar's segments mirror the accordion
+}
+
+/* The thumb bar's Logs/Files segments follow the accordion: the open
+   pane's segment is active. Tapping a segment runs that pane's own
+   toggle button, so all the accordion logic stays in one place. Synced
+   from setPaneCollapsed — every path (toggles, openPane, breakpoint
+   changes) lands here. Inert on desktop, where the bar is hidden. */
+function syncThumbSwitcher() {
+  for (const { pane } of PANE_TOGGLES) {
+    const seg = document.querySelector(`.thumb-seg[data-pane="${pane}"]`);
+    if (!seg) continue;
+    const open = !$(pane).classList.contains("pane-collapsed");
+    seg.classList.toggle("on", open);
+    seg.setAttribute("aria-pressed", String(open));
+  }
 }
 
 /* Opens one pane and collapses the other (the accordion's exclusive
@@ -3859,18 +3891,16 @@ applyPaneMode();
 
 /* ---------- mobile collapsible sections ----------
 
-   The detail page's two remaining always-on blocks — the action bar
-   under the stack name, and the service chip row — get the same
-   collapse treatment as the panes: a chevron in a stable spot (the
-   title row, and beside the strip's scroller) hides the block while
-   the header itself stays. Unlike the panes these are independent of
-   each other and of the accordion, and their state is the user's to
-   keep: crossing the breakpoint neither resets nor hides it (the
-   classes are inert on desktop, where the toggles are display:none
-   and the guards below keep the state clean). */
+   The service chip row gets the collapse treatment the panes have: a
+   chevron in a stable spot (pinned beside the strip's scroller) hides
+   the band while the header itself stays. Unlike the panes it is
+   independent of the accordion, and its state is the user's to keep:
+   crossing the breakpoint neither resets nor hides it (the class is
+   inert on desktop, where the toggle is display:none and the guard
+   below keeps the state clean). The stack actions no longer need one —
+   they moved to the thumb bar at the bottom of the screen. */
 
 const SECTION_TOGGLES = [
-  { toggle: "head-toggle", box: "detail-head", cls: "head-collapsed" },
   { toggle: "svc-toggle", box: "svc-bar", cls: "svc-collapsed" },
 ];
 
@@ -3900,10 +3930,10 @@ function ensureFilesPaneOpen() {
    hide off-screen, so the row's scroll is discoverable. The class tracks
    the real overflow — a static mask would fade the last button even when
    the row is scrolled to its end. Scroll, viewport resize, and every
-   render (the detail bar and the service chips are rewritten when they
-   change) re-measure; on desktop the rows wrap or list vertically
-   instead of scrolling, so the class stays off. */
-const SWIPE_ROWS = ["detail-actions", "logs-actions", "detail-services", "files-list"];
+   render (the thumb bar's actions and the service chips are rewritten
+   when they change) re-measure; on desktop the rows wrap or list
+   vertically instead of scrolling, so the class stays off. */
+const SWIPE_ROWS = ["thumb-actions", "logs-actions", "detail-services", "files-list"];
 
 function updateSwipeFades() {
   for (const id of SWIPE_ROWS) {
@@ -4468,6 +4498,18 @@ $("detail-actions").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
   if (!btn) return;
   dispatchAction(route.stack, btn.dataset.act, null);
+});
+/* The thumb bar (phones): the Logs/Files segments delegate to the pane
+   toggles — the accordion's logic stays in one place — and the action
+   buttons dispatch exactly like the head's bar. */
+$("thumb-bar").addEventListener("click", (e) => {
+  const seg = e.target.closest(".thumb-seg");
+  if (seg) {
+    $(seg.dataset.toggle).click();
+    return;
+  }
+  const btn = e.target.closest("[data-act]");
+  if (btn) dispatchAction(route.stack, btn.dataset.act, null);
 });
 /* Per-service action buttons live in the detail page's service chips,
    and the chip's name/state area doubles as the log filter's shortcut:
