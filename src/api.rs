@@ -1606,6 +1606,20 @@ fn spawn_action_job(
         // (or vice versa): they touch the same containers.
         let _guard = lock.lock().await;
         jobs_state.set_job_running(id);
+        // A self-update is in flight: this process is about to be replaced by
+        // the chaperone's recreate. Any job started now runs its compose
+        // subprocess as a *child of this process*, so the recreate kills it
+        // mid-flight — possibly leaving its stack half-applied — and on the
+        // self stack it would also race the chaperone's own compose command.
+        // Refuse until dockrs is back; the client retries. (The self-update
+        // job itself is exempt — it is the one setting this state.)
+        if !matches!(work, JobWork::SelfUpdate(_)) && jobs_state.self_update_active() {
+            let msg = "dockrs is restarting to apply an update — this action was not \
+                       started; try again once it is back";
+            hub.push_action(msg);
+            jobs_state.finish_job(id, false, msg.to_string());
+            return;
+        }
         // The engine answers the restart/update container probes natively
         // when there is one (see `stacks::probe_all`); bound so the borrow
         // outlives the call.
@@ -4099,6 +4113,77 @@ esac
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert!(v["output"].as_str().unwrap().contains("unknown action"));
+    }
+
+    /// A self-update in flight replaces this very process, so any action
+    /// dispatched during that window would have its compose subprocess — a
+    /// child of this process — killed mid-flight by the recreate, possibly
+    /// leaving its stack half-applied. The job guard refuses it instead of
+    /// letting it die half-done; once the update settles (the flag clears),
+    /// the same action goes through.
+    #[tokio::test]
+    async fn actions_are_refused_while_a_self_update_is_in_flight() {
+        let h = Harness::new();
+        // Mark a self-update as in flight (its chaperone is running).
+        h.state
+            .begin_self_update("dockrs-selfupdate-test".to_string());
+
+        // Dispatch a regular action; the job is still created...
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+
+        // ...but it ends `failed` with an explanatory message...
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(status_value, "failed", "the guard should refuse the job");
+        assert!(
+            final_job["output"]
+                .as_str()
+                .unwrap()
+                .contains("restarting to apply an update"),
+            "unexpected output: {final_job}"
+        );
+
+        // ...and compose is never invoked — the action did not run at all.
+        assert!(
+            h.invocations().is_empty(),
+            "the guarded action must not reach compose, got {:?}",
+            h.invocations()
+        );
+
+        // Once the self-update settles and the flag clears, the same action
+        // runs normally.
+        h.state.end_self_update("dockrs-selfupdate-test");
+        let (status, _, body) = h
+            .send(request(
+                Method::POST,
+                "/api/stacks/faketest/start",
+                "",
+                CSRF,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let (status_value, final_job) = wait_for_job(&h, id).await;
+        assert_eq!(
+            status_value, "ok",
+            "the action should run once the flag clears: {final_job}"
+        );
+        assert!(
+            h.invocations()
+                .iter()
+                .any(|i| i.contains("--project-name faketest")),
+            "expected the action to reach compose after the flag cleared"
+        );
     }
 
     /// `docker compose restart` exits 0 doing nothing when the project has
