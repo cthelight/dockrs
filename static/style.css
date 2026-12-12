@@ -2186,7 +2186,16 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
 /* ---------- responsive ---------- */
 
 @media (max-width: 720px) {
-  header { padding: 12px 16px; flex-wrap: wrap; }
+  /* Compact header: no tagline, a smaller brand, and icon-only
+     Refresh/Cleanup — the sticky header otherwise wraps to three or four
+     rows and eats a fifth of the screen. The buttons' title attributes
+     carry their accessible names once the labels are gone. */
+  header { padding: 10px 14px; gap: 10px; flex-wrap: wrap; }
+  .tagline { display: none; }
+  .logo { width: 32px; height: 32px; border-radius: 9px; }
+  h1 { font-size: 16px; }
+  .header-right { gap: 8px; }
+  .btn-label { display: none; }
   .grid { padding: 16px 16px 40px; grid-template-columns: 1fr; }
   .banner { margin: 12px 16px 0; }
   .meta, .chip { display: none; }
