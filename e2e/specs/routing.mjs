@@ -25,9 +25,18 @@ export async function run({ browser, base, suite }) {
   // Leave any dirty detail page the way a user would — through the
   // guard's Discard. Navigating away unasked is exactly what the guard
   // intercepts, so a setup that does so would hang on the dialog.
+  // The tap goes through the DOM, not the viewport: on a phone the dirty
+  // editor is the fullscreen takeover, and the sidebar's back link sits
+  // behind it (the user's exits there are Cancel, the keys, and the
+  // browser gesture — each covered by its own phase). The guard hangs
+  // off the anchor's click event, so a synthetic click exercises the
+  // same path.
+  const clickSideBack = (page) =>
+    page.evaluate(() => document.querySelector(".side-back").click());
+
   const cleanup = async () => {
     if (await isDirty(page)) {
-      await page.tap(".side-back");
+      await clickSideBack(page);
       await page.waitForTimeout(350);
       await page.tap("#confirm-ok");
       await page.waitForTimeout(500);
@@ -140,7 +149,9 @@ export async function run({ browser, base, suite }) {
   );
 
   // --- phase D: anchor path — exactly one prompt, then through -----------
-  await page.tap(".side-back");
+  // (Synthetic click — on a phone the anchor sits behind the fullscreen
+  // editor; the guard is what's under test, and it owns the click event.)
+  await clickSideBack(page);
   await page.waitForTimeout(400);
   suite.check("anchor guards (single prompt)", await dialogUp(page));
   await page.tap("#confirm-ok");

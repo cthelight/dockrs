@@ -2486,6 +2486,31 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .pane-collapsed .logs-count,
   .pane-collapsed .files-actions { display: none; }
 
+  /* ---- fullscreen editor ----
+      Editing on a phone takes over the viewport: the files pane goes
+      fixed over everything, its head becomes the slim bar (file name,
+      dirty dot, wrap/copy/save/cancel), and the editor owns the rest —
+      the on-screen keyboard then competes with the textarea alone
+      instead of a stack of chrome. z-index matches the service menu's
+      layer: above the app header (40), below dialogs (50 — the discard
+      confirm must rise over it) and toasts (100 — save feedback stays
+      visible). Desktop never sets the class (syncMobileEditing guards
+      on the same media query). */
+  body.mobile-editing .files-pane {
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    min-height: 0; /* the short-screen .pane floor doesn't apply */
+    border-radius: 0;
+    background: var(--bg);
+  }
+  body.mobile-editing .files-side,
+  body.mobile-editing #files-toggle,
+  body.mobile-editing .files-label,
+  body.mobile-editing .files-meta,
+  body.mobile-editing #files-rename,
+  body.mobile-editing #files-delete { display: none; }
+
   /* Files toolbar: pack it down like the logs head's. */
   .files-head { padding: 8px 12px; gap: 8px; }
 

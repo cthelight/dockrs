@@ -6,12 +6,11 @@
  * filter note (phones hide the head's match count, so a filter that
  * matches nothing must say so in the pane — and keep saying so across a
  * Clear or a stream reset), the accordion's exclusive toggling and ARIA
- * sync, the collapsible head/service sections (including edit mode
- * folding them to make room for the on-screen keyboard), the chip
- * strip's log filter (tap a chip, the stream narrows to it), the editor's
- * QoL (wrap preference, Enter auto-indent, copy-to-clipboard), and Edit
- * opening the editor (the collapsed pane head stays slim — its toolbar
- * steps aside).
+ * sync, the collapsible head/service sections, the chip strip's log
+ * filter (tap a chip, the stream narrows to it), the editor's QoL
+ * (wrap preference, Enter auto-indent, copy-to-clipboard), the phone's
+ * fullscreen edit takeover, and Edit opening the editor (the collapsed
+ * pane head stays slim — its toolbar steps aside).
  *
  * Needs the example stack on disk; the scroll-position checks additionally
  * need a scrollable log buffer (a running container for a while) and skip
@@ -237,23 +236,31 @@ export async function run({ browser, base, suite }) {
       (await collapsed("logs-pane")) &&
       (await page.evaluate(() => !!document.getElementById("editor-ta").offsetParent))
   );
-  // The on-screen keyboard shrinks the viewport, so edit mode folds the
-  // action bar and service chips away — the files head (Save/Cancel) stays.
-  const folded = () =>
-    page.evaluate(
-      () =>
-        document.getElementById("detail-head").classList.contains("head-collapsed") &&
-        document.getElementById("svc-bar").classList.contains("svc-collapsed")
-    );
-  suite.check("edit mode folds the head + services", await folded());
+  // On a phone, editing takes over the whole viewport: the files pane
+  // becomes a fullscreen editor — a slim bar (name, dirty dot,
+  // wrap/copy/save/cancel) over an editor that owns the screen.
+  suite.check(
+    "edit takes over the screen on phones",
+    await page.evaluate(() => {
+      const pane = document.getElementById("files-pane").getBoundingClientRect();
+      return (
+        document.body.classList.contains("mobile-editing") &&
+        pane.width >= window.innerWidth - 1 &&
+        pane.height >= window.innerHeight - 1 &&
+        document.querySelector(".files-side").offsetParent === null &&
+        !!document.getElementById("files-save").offsetParent &&
+        !!document.getElementById("files-cancel").offsetParent
+      );
+    })
+  );
   await page.tap("#files-cancel"); // nothing typed — exits without a prompt
   await page.waitForTimeout(300);
   suite.check(
-    "leaving edit restores the sections",
+    "leaving edit gives the page back",
     await page.evaluate(
       () =>
-        !document.getElementById("detail-head").classList.contains("head-collapsed") &&
-        !document.getElementById("svc-bar").classList.contains("svc-collapsed")
+        !document.body.classList.contains("mobile-editing") &&
+        document.querySelector(".files-side").offsetParent !== null
     )
   );
 
@@ -403,6 +410,29 @@ export async function run({ browser, base, suite }) {
     "desktop: editor starts unwrapped",
     await dp.evaluate(() => !document.getElementById("editor-host").classList.contains("wrap"))
   );
+  // Desktop keeps the side-by-side layout: Edit opens the editor in
+  // place — no takeover, the file list stays put.
+  await dp.evaluate(() => {
+    const fi = [...document.querySelectorAll(".file-item")].find((x) => /compose/.test(x.textContent));
+    if (fi) fi.click();
+  });
+  await dp.waitForTimeout(500);
+  await dp.click("#files-edit");
+  await dp.waitForTimeout(400);
+  suite.check(
+    "desktop: edit stays inline",
+    await dp.evaluate(() => {
+      const pane = document.getElementById("files-pane").getBoundingClientRect();
+      return (
+        !document.body.classList.contains("mobile-editing") &&
+        pane.width < window.innerWidth - 1 &&
+        document.querySelector(".files-side").offsetParent !== null &&
+        !!document.getElementById("editor-ta").offsetParent
+      );
+    })
+  );
+  await dp.click("#files-cancel");
+  await dp.waitForTimeout(300);
   await dp.click('.svc-chip-hit[data-svc="hello"]');
   await dp.waitForTimeout(500);
   suite.check(
