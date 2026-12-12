@@ -570,7 +570,10 @@ a.stack-name:hover { color: var(--accent); }
 }
 
 /* Revealed on hover, and on keyboard focus anywhere in the row (the hit
-   button itself, or the icons once they are revealed). */
+   button itself, or the icons once they are revealed). On touch devices
+   there is no hover, so see the (hover: none) rule in the responsive
+   section below — otherwise the icons stay invisible and a tap in their
+   reserved space falls through to the card and navigates away. */
 .svc:hover .svc-hover-acts,
 .svc:focus-within .svc-hover-acts {
   opacity: 1;
@@ -2215,6 +2218,33 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .panes-resizer { display: none; }
   .usage-charts { flex-direction: column; }
   .usage-name { max-width: 160px; }
+}
+
+/* Touch devices have no hover: the overview rows' reveal-on-hover action
+   icons would stay invisible, and a tap in their reserved (but hidden)
+   space falls through to the card and navigates away. Show them outright
+   when there is no hover. */
+@media (hover: none) {
+  .svc-hover-acts {
+    opacity: 1;
+    visibility: visible;
+  }
+}
+
+/* Coarse pointers (fingers): the small chip action buttons get a
+   tap-friendly size — 20 px fails even the 24 px WCAG minimum — and the
+   card's service rows grow to match. The taller icons make taller rows:
+   keep the card's fixed 3-row service list in sync (--svc-row drives its
+   height) and let the row's hit button fill the row, so a tap anywhere on
+   it opens the menu instead of falling through to the card. */
+@media (pointer: coarse) {
+  .svc-act {
+    width: 28px;
+    height: 28px;
+  }
+  .svc-act svg { width: 13px; height: 13px; }
+  .services { --svc-row: 34px; }
+  .svc-hit { align-self: stretch; }
 }
 
 /* ---------- reduced motion ---------- */
