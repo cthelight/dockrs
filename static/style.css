@@ -1458,6 +1458,13 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   color: var(--text-dim);
 }
 
+/* The filter-matched-nothing note (see rerenderLogs): dim, so it reads
+   as a state of the stream rather than stream content. */
+.log-none {
+  color: var(--text-faint);
+  font-style: italic;
+}
+
 .logs-jump {
   position: absolute;
   bottom: 14px;
@@ -2284,7 +2291,7 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
 
 /* Narrow OR short — a landscape phone is wide but only ~390 px tall, and
    a squashed desktop window has the same problem. The compact header (no
-   tagline, icon-only Refresh/Cleanup — their title attributes carry the
+   tagline, icon-only Refresh/Cleanup — their aria-labels carry the
    accessible names once the labels are gone) and the detail-page reflow
    apply to both: the viewport-locked split collapses, the sidebar becomes
    a horizontal strip, the panes stack, and the drag resizer is replaced
@@ -2324,6 +2331,17 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
     scrollbar-width: none;
   }
   .detail-actions::-webkit-scrollbar { display: none; }
+
+  /* Swipeable rows (.detail-actions, .logs-actions): fade the trailing
+     edge while buttons hide off-screen, so the scroll is discoverable.
+     The class is toggled by updateSwipeFades (app.js) against the real
+     overflow — a static mask would fade the last button even at the
+     row's end. */
+  .detail-actions.fade-end,
+  .logs-actions.fade-end {
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
 
   /* Files pane: stack the list above the editor. Side by side, the fixed
      260 px sidebar would leave the editor — the point of the pane — a
@@ -2372,7 +2390,6 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .logs-actions > * { flex-shrink: 0; }
   .logs-count { display: none; }
   #logs-filter { flex: 1 0 100px; width: auto; min-width: 0; }
-  #logs-filter:focus { width: auto; }
 
   /* Terminal: fill the screen while running. The floating panel's margins
      and rounded corners waste the little room a phone has, and the

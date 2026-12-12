@@ -182,7 +182,41 @@ function applyRoute() {
   render();
 }
 
-window.addEventListener("hashchange", applyRoute);
+/* The browser's own back/forward — and a phone's swipe-back gesture —
+   changes the hash without passing guardNav, and a same-document hash
+   change never fires beforeunload: unsaved editor edits would vanish
+   without a word. This is the guard's second line of defence. When the
+   hash moves away from a dirty detail page without an authorized discard,
+   the hash goes back where the edits live and the discard dialog asks;
+   the re-push holds the gesture until the dialog is answered. Every
+   confirmed exit from the detail page sets navAuthorized just before it
+   navigates, so those pass through untouched. */
+let navAuthorized = false;
+
+window.addEventListener("hashchange", () => {
+  const authorized = navAuthorized;
+  navAuthorized = false;
+  const next = parseHash();
+  // Navigating within the dirty stack's detail (a ?svc= deep link) never
+  // touches the editor — only leaving the page does (applyRoute's own
+  // reset conditions: leaveDetail, or enterDetail on a stack change).
+  const stays =
+    route.view === "detail" && next.view === "detail" && route.stack === next.stack;
+  if (editing && dirty && !authorized && !stays) {
+    const dest = location.hash;
+    location.hash = route.svc
+      ? stackLogsHref(route.stack, route.svc)
+      : stackHref(route.stack);
+    confirmLeaveDetail().then((ok) => {
+      if (ok) {
+        navAuthorized = true;
+        location.hash = dest;
+      }
+    });
+    return; // the route must not move until the dialog is answered
+  }
+  applyRoute();
+});
 
 /* Entering the detail page (re)targets every pane at the new stack. `svc`
    is the optional "?svc=" deep link: the log filter starts on that one
@@ -339,6 +373,7 @@ function ago(date) {
   updateBanner();
   updateChip();
   updateMeta();
+  updateSwipeFades();
 }
 
 function renderOverview() {
@@ -1233,6 +1268,7 @@ async function submitAddStack() {
     // editor like every other navigation. Cancelling keeps the user
     // where they are; the new stack is in the list either way.
     if (!(await confirmLeaveDetail())) return;
+    navAuthorized = true; // the hashchange guard lets this through
     navigateStack(res.data.name);
     return;
   }
@@ -1543,11 +1579,13 @@ let termFit = null;         // its FitAddon
 let termWs = null;          // the exec bridge's WebSocket
 let termRO = null;          // keeps the terminal fitted to its host
 let termVV = null;          // visualViewport refit handler (on-screen keyboard)
+let termVVPending = false;  // its refit is scheduled (one rAF in flight)
 let termAccCtrl = false;    // sticky Ctrl: applies to the next key typed (touch accessory row)
 let termAccAlt = false;     // sticky Alt: ESC-prefixes the next key typed
 let termAccKey = null;      // capture-phase keydown filter on the terminal host
 let termExited = false;     // exit seen → stdin is dead, scrollback stays
 let termConnecting = false; // session start in flight (assets loading)
+let termSessionSeq = 0;     // connect generation: closes invalidate in-flight starts
 
 function termOpen() {
   return !$("term-overlay").classList.contains("hidden");
@@ -1777,7 +1815,9 @@ function openTermDialog(stack, svc) {
 function closeTerm() {
   if (!termOpen()) return;
   // An in-flight session start must not resurrect a closed dialog: the
-  // asset-load continuation checks termOpen() before building anything.
+  // asset-load continuation checks its generation token below — bumped
+  // here, so a close (and any reopen) retires every pending start.
+  termSessionSeq++;
   termConnecting = false;
   teardownTermSession();
   $("term-overlay").classList.add("hidden");
@@ -1871,6 +1911,11 @@ async function connectTerm() {
   }
   clearTermPickError();
   termConnecting = true;
+  // Generation token for this start: any close (or a newer connect) bumps
+  // termSessionSeq, and the continuation below retires on a mismatch —
+  // otherwise closing mid-load and reopening could start a session whose
+  // pick stage the user already left (or cross two sessions' wiring).
+  const gen = termSessionSeq;
   // Switch to the run stage right away: the terminal assets load into it,
   // and Close is already there if the user changes their mind.
   $("term-stage-pick").classList.add("hidden");
@@ -1880,6 +1925,7 @@ async function connectTerm() {
   try {
     await loadTermAssets();
   } catch (e) {
+    if (gen !== termSessionSeq) return; // superseded or closed — stay out
     termConnecting = false;
     // Back to the pick stage with the error inline — Connect retries.
     $("term-stage-run").classList.add("hidden");
@@ -1890,7 +1936,9 @@ async function connectTerm() {
     );
     return;
   }
-  // Close may have been hit while the assets were loading.
+  // Close may have been hit while the assets were loading; a newer connect
+  // owns the state entirely. Neither may this start continue into.
+  if (gen !== termSessionSeq) return;
   if (!termOpen()) {
     termConnecting = false;
     return;
@@ -1919,11 +1967,19 @@ function startTermSession(shell) {
   if (!termRO) termRO = new ResizeObserver(fitTerm);
   termRO.observe(host);
   // The on-screen keyboard changes the visual viewport without every
-  // browser firing a window resize — refit when it does (rAF coalesces
-  // the burst). interactive-widget=resizes-content handles the layout
+  // browser firing a window resize — refit when it does. One rAF at a
+  // time coalesces the keyboard's burst of resize events into a single
+  // fit per frame. interactive-widget=resizes-content handles the layout
   // side; this catches the rest.
   if (!termVV && window.visualViewport) {
-    termVV = () => requestAnimationFrame(fitTerm);
+    termVV = () => {
+      if (termVVPending) return;
+      termVVPending = true;
+      requestAnimationFrame(() => {
+        termVVPending = false;
+        fitTerm();
+      });
+    };
     window.visualViewport.addEventListener("resize", termVV);
   }
 
@@ -1937,16 +1993,20 @@ function startTermSession(shell) {
       if (!termAccCtrl && !termAccAlt) return;
       // Native modifier combos are the hardware keyboard's business.
       if (e.ctrlKey || e.altKey || e.metaKey) return;
+      // The sticky modifiers behave like holding the key down: they are
+      // consumed by the keystroke they actually combine with. Named keys
+      // (Enter, Backspace, arrows) and characters with no Ctrl mapping
+      // (digits) pass through untouched and leave the arm in place.
+      if (e.key.length !== 1) return; // xterm's business
       const ctrl = termAccCtrl;
       const alt = termAccAlt;
-      setTermAccMods(false, false); // one keystroke each — the sticky clears itself
-      if (e.key.length !== 1) return; // named key (Enter, Backspace…): xterm's business
       let out = e.key;
       if (ctrl) {
         out = termAccCtrlByte(e.key);
         if (out === null) return; // no standard Ctrl mapping: let it through
       }
       if (alt) out = "\x1b" + out;
+      setTermAccMods(false, false); // this keystroke used the arm
       e.preventDefault();
       e.stopPropagation();
       sendTermInput(out);
@@ -2044,6 +2104,22 @@ const TERM_ACC_SEQUENCES = {
   down: "\x1b[B",
 };
 
+// The arrow keys' CSI final bytes, for the modifier combos below.
+const TERM_ACC_ARROW = { left: "D", up: "A", right: "C", down: "B" };
+
+/* What an accessory tap sends. Armed sticky modifiers combine with the
+   arrows the way xterm encodes them (CSI 1 ; mod, mod = 1 + 2·Alt + 4·Ctrl),
+   so vim/tmux/fzf read a tapped Ctrl+← like a hardware one — and the
+   combo is then consumed, like every applied keystroke. Esc/Tab have no
+   modifier forms worth sending: they ignore the arm (and keep it) rather
+   than silently dropping it. */
+function termAccSeq(name) {
+  const mod = (termAccCtrl ? 4 : 0) | (termAccAlt ? 2 : 0);
+  if (!mod || !TERM_ACC_ARROW[name]) return TERM_ACC_SEQUENCES[name];
+  setTermAccMods(false, false);
+  return `\x1b[1;${1 + mod}${TERM_ACC_ARROW[name]}`;
+}
+
 // Terminal stdin: one path for everything the terminal emits — xterm's
 // own key events and the accessory row alike. stdin is a BINARY frame;
 // text frames are control-only (see sendTermControl).
@@ -2101,6 +2177,7 @@ function teardownTermSession() {
   if (termVV && window.visualViewport) {
     window.visualViewport.removeEventListener("resize", termVV);
     termVV = null;
+    termVVPending = false;
   }
   if (termAccKey) {
     $("term-host").removeEventListener("keydown", termAccKey, true);
@@ -2281,6 +2358,10 @@ function flushLogs() {
       rendered++;
     }
     if (rendered) {
+      // A matching line just landed: an empty-filter note in the pane, if
+      // any, is stale — the filter does match something now.
+      const note = body.querySelector(".log-none");
+      if (note) note.remove();
       if (logDomLines > MAX_LOG_LINES + 500) {
         rerenderLogs(); // bound the DOM: rebuild from the trimmed buffer
       } else {
@@ -2335,9 +2416,20 @@ function rerenderLogs() {
   body.textContent = "";
   logDomText = null;
   logDomLines = 0;
+  let shown = 0;
   for (const en of logEntries) {
     if (!matchesLogEntry(en)) continue;
     renderLogEntry(body, en);
+    shown++;
+  }
+  if (logFilterText && !shown) {
+    // A filter that matches nothing must not read as a dead stream. The
+    // head's match count says so — but phones hide the count (see the
+    // responsive section), so the pane says it too.
+    const note = document.createElement("div");
+    note.className = "log-none";
+    note.textContent = `no lines match “${logFilterText}”`;
+    body.appendChild(note);
   }
   if (logFollow) body.scrollTop = body.scrollHeight;
   updateLogsCount();
@@ -3330,7 +3422,10 @@ document.addEventListener("keydown", (e) => {
     } else if (route.view === "detail" && !isTyping()) {
       // Back to the overview — after the discard guard if edits are pending.
       confirmLeaveDetail().then((ok) => {
-        if (ok) location.hash = "#/";
+        if (ok) {
+          navAuthorized = true;
+          location.hash = "#/";
+        }
       });
     } else if (route.view === "disk" && !isTyping()) {
       // The disk page has nothing to guard: straight back.
@@ -3358,7 +3453,10 @@ document.addEventListener("keydown", (e) => {
     // guard, so this is instant on the other two views).
     if (location.hash !== "#/disk") {
       confirmLeaveDetail().then((ok) => {
-        if (ok) location.hash = "#/disk";
+        if (ok) {
+          navAuthorized = true;
+          location.hash = "#/disk";
+        }
       });
     }
   } else if (e.key.toLowerCase() === "n") {
@@ -3462,9 +3560,29 @@ const PANE_TOGGLES = [
   { pane: "files-pane", toggle: "files-toggle" },
 ];
 
+let logsScrollSaved = 0; // a paused reader's place in the logs, across a collapse
+
 function setPaneCollapsed(paneId, toggleId, collapsed) {
-  $(paneId).classList.toggle("pane-collapsed", collapsed);
+  const pane = $(paneId);
+  const wasCollapsed = pane.classList.contains("pane-collapsed");
+  if (paneId === "logs-pane" && !wasCollapsed && collapsed) {
+    // Collapsing hides the scroller (display:none), which resets it —
+    // remember a paused reader's place while it is still alive. (Following
+    // readers don't need it: the toggle handler re-pins them to the newest
+    // line on the way back out.)
+    logsScrollSaved = $("logs-body").scrollTop;
+  }
+  pane.classList.toggle("pane-collapsed", collapsed);
   $(toggleId).setAttribute("aria-expanded", String(!collapsed));
+  if (paneId === "logs-pane" && wasCollapsed && !collapsed && !logFollow) {
+    // A paused reader gets their reading position back (clamped: the pane
+    // may come back smaller than they left it).
+    const body = $("logs-body");
+    body.scrollTop = Math.min(
+      logsScrollSaved,
+      Math.max(0, body.scrollHeight - body.clientHeight)
+    );
+  }
 }
 
 for (const { pane, toggle } of PANE_TOGGLES) {
@@ -3513,6 +3631,29 @@ function ensureFilesPaneOpen() {
   setPaneCollapsed("files-pane", "files-toggle", false);
   setPaneCollapsed("logs-pane", "logs-toggle", true);
 }
+
+/* Swipeable rows (mobile): a trailing-edge fade while buttons hide
+   off-screen, so the row's scroll is discoverable. The class tracks the
+   real overflow — a static mask would fade the last button even when the
+   row is scrolled to its end. Scroll, viewport resize, and every render
+   (the detail bar is rewritten when its buttons change) re-measure; on
+   desktop the rows wrap instead of scrolling, so the class stays off. */
+const SWIPE_ROWS = ["detail-actions", "logs-actions"];
+
+function updateSwipeFades() {
+  for (const id of SWIPE_ROWS) {
+    const row = $(id);
+    row.classList.toggle(
+      "fade-end",
+      row.scrollWidth - row.clientWidth - row.scrollLeft > 4
+    );
+  }
+}
+
+for (const id of SWIPE_ROWS) {
+  $(id).addEventListener("scroll", updateSwipeFades, { passive: true });
+}
+window.addEventListener("resize", updateSwipeFades);
 
 /* ---------- cleanup page (#/disk) ----------
 
@@ -4054,6 +4195,7 @@ $("stack-list").addEventListener("click", async (e) => {
   const name = item.dataset.stack;
   if (name === route.stack) return;
   if (!(await confirmLeaveDetail())) return;
+  navAuthorized = true; // the hashchange guard lets this through
   navigateStack(name);
 });
 
@@ -4099,7 +4241,10 @@ function guardNav(hash) {
     if (!editing || !dirty) return;
     e.preventDefault();
     confirmLeaveDetail().then((ok) => {
-      if (ok) location.hash = hash;
+      if (ok) {
+        navAuthorized = true; // the hashchange guard lets this through
+        location.hash = hash;
+      }
     });
   };
 }
@@ -4178,9 +4323,10 @@ $("term-pick-connect").addEventListener("click", connectTerm);
 $("term-close").addEventListener("click", closeTerm);
 
 // Terminal accessory keys (touch only — see .term-acc): plain keys send
-// their sequence; Ctrl/Alt arm until the next key typed, or tap again to
-// cancel. Taps must not steal focus from the terminal (that would drop
-// the on-screen keyboard), so the pointerdown is preempted.
+// their sequence; Ctrl/Alt arm until they combine with a key (typed or an
+// arrow tap), or another tap cancels. Taps must not steal focus from the
+// terminal (that would drop the on-screen keyboard), so the pointerdown
+// is preempted.
 $("term-acc").addEventListener("pointerdown", (e) => {
   if (e.target.closest("button")) e.preventDefault();
 });
@@ -4190,7 +4336,12 @@ $("term-acc").addEventListener("click", (e) => {
   const name = btn.dataset.acc;
   if (name === "ctrl") setTermAccMods(!termAccCtrl, termAccAlt);
   else if (name === "alt") setTermAccMods(termAccCtrl, !termAccAlt);
-  else sendTermInput(TERM_ACC_SEQUENCES[name]);
+  else {
+    sendTermInput(termAccSeq(name));
+    // Keyboard activation (Enter/Space) leaves focus on the button — hand
+    // it back to the terminal so typing keeps reaching the shell.
+    if (e.detail === 0 && term) term.focus();
+  }
 });
 $("term-overlay").addEventListener("click", (e) => {
   // Only the pick stage closes on an overlay click — a stray click must
