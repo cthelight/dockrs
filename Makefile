@@ -9,6 +9,7 @@
 #                        (reuses the `docker login` credential; needs curl + jq)
 #   make dev             build for this machine's arch only, load into docker
 #   make check           verify locally: fmt, clippy, tests, release build
+#   make e2e             UI end-to-end tests (needs node + a Chromium; see below)
 #   make login           docker login (needed once before `make push`)
 #   make clean           remove dist/
 #
@@ -166,6 +167,16 @@ check:
 	cargo clippy --all-targets -- -D warnings
 	cargo test
 	cargo check --release
+
+# UI end-to-end tests (e2e/): a real server against the repo's stacks/,
+# driven in a real Chromium. First run needs `npm install` in e2e/; see
+# the README's Tests section for the browser setup. `make e2e SPEC=routing`
+# runs a single spec; no SPEC runs them all.
+SPEC ?=
+.PHONY: e2e
+e2e:
+	cargo build
+	cd e2e && { [ -d node_modules ] || npm install --no-audit --no-fund; } && node run.mjs $(SPEC)
 
 .PHONY: login
 login:

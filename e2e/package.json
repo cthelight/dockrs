@@ -1,0 +1,13 @@
+{
+  "name": "dockrs-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "End-to-end UI tests for dockrs (playwright-core against a real server)",
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.0"
+  }
+}

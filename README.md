@@ -33,6 +33,28 @@ cargo run
 `static/` on disk — edit those files and reload, no recompile needed. Release
 builds (`cargo build --release`) embed them into the binary instead.
 
+## Tests
+
+Two layers:
+
+- **Rust** — `cargo test`: API routing (driven in-process), the terminal
+  bridge (over a real WebSocket listener), stacks/compose parsing, ANSI
+  handling. `make check` runs it together with fmt and clippy.
+- **UI end-to-end** — `make e2e`: starts a real server against the repo's
+  `stacks/` and drives the UI in a real Chromium (plain
+  [playwright-core](https://playwright.dev/docs/browsers) scripts, no test
+  runner). It guards the things a unit test cannot see: the unsaved-editor
+  routing guard (every exit path, browser back included), the terminal's
+  byte-exact stdin and the connect race, the logs pane (filter note, reading
+  position across a collapse), the responsive layout matrix, and the app
+  chrome. Needs node 18+ and a Chromium: run `npm install` once in `e2e/`,
+  then either `npx playwright install chromium` from there or point
+  `E2E_CHROME` at a system Chrome. Specs that need a running example stack
+  (`docker compose up -d` inside `stacks/example`) skip themselves when
+  there is none, so the suite is useful without Docker too. `make e2e
+  SPEC=routing` runs one spec (`routing`, `chrome`, `logs-panes`, `layout`,
+  `terminal`).
+
 ## Configuration (env vars)
 
 | Variable          | Default | Meaning                                          |

@@ -1,0 +1,189 @@
+/* The logs pane and the mobile pane accordion.
+ *
+ * Covers the reading position surviving a collapse/re-expand (the scroller
+ * is display:none'd while collapsed — a paused reader's place must come
+ * back, a follower must be re-pinned to the newest line), the zero-match
+ * filter note (phones hide the head's match count, so a filter that
+ * matches nothing must say so in the pane — and keep saying so across a
+ * Clear or a stream reset), the accordion's exclusive toggling and ARIA
+ * sync, and Edit expanding a collapsed files pane.
+ *
+ * Needs the example stack on disk; the scroll-position checks additionally
+ * need a scrollable log buffer (a running container for a while) and skip
+ * themselves when it is too short.
+ */
+import { newContext, openDetail } from "../lib.mjs";
+
+export async function run({ browser, base, suite }) {
+  const ctx = await newContext(browser, suite);
+  const page = await ctx.newPage();
+  await openDetail(page, base);
+
+  const body = () => page.evaluate(() => document.getElementById("logs-body"));
+  const scrollMetrics = () =>
+    page.evaluate(() => {
+      const b = document.getElementById("logs-body");
+      return { top: b.scrollTop, room: b.scrollHeight - b.clientHeight };
+    });
+  const collapsed = (id) =>
+    page.evaluate((i) => document.getElementById(i).classList.contains("pane-collapsed"), id);
+  const expanded = (id) =>
+    page.evaluate((i) => document.getElementById(i).getAttribute("aria-expanded") === "true", id);
+
+  // --- zero-match note ----------------------------------------------------
+  // Let the stream seed (a running container prints within seconds; the
+  // example also echoes once at startup).
+  let haveContent = true;
+  try {
+    await page.waitForFunction(
+      () => document.getElementById("logs-body").textContent.trim().length > 0,
+      { timeout: 8000 }
+    );
+  } catch {
+    haveContent = false;
+  }
+
+  await page.fill("#logs-filter", "zzznope");
+  await page.waitForTimeout(300);
+  const note = await page.evaluate(() => document.querySelector("#logs-body .log-none")?.textContent || null);
+  suite.check("zero-match note in the pane", note === "no lines match “zzznope”", String(note));
+
+  if (haveContent) {
+    await page.fill("#logs-filter", "dockrs"); // matches the example's lines
+    await page.waitForTimeout(300);
+    suite.check(
+      "note clears when the filter matches",
+      await page.evaluate(() => !document.querySelector("#logs-body .log-none"))
+    );
+    await page.fill("#logs-filter", "zzznope");
+    await page.waitForTimeout(300);
+    suite.check(
+      "note returns on a 0-match filter",
+      await page.evaluate(() => !!document.querySelector("#logs-body .log-none"))
+    );
+    await page.fill("#logs-filter", "");
+    await page.waitForTimeout(300);
+  } else {
+    suite.skip("note clears when the filter matches", "no log content yet");
+    suite.skip("note returns on a 0-match filter", "no log content yet");
+  }
+
+  // --- accordion: exclusive toggling + ARIA sync --------------------------
+  // Mobile default: logs open, files collapsed.
+  suite.check(
+    "mobile default: logs open, files collapsed",
+    (await expanded("logs-toggle")) && !(await collapsed("logs-pane")) && (await collapsed("files-pane"))
+  );
+  await page.tap("#files-toggle");
+  await page.waitForTimeout(350);
+  suite.check(
+    "opening files collapses logs (and ARIA follows)",
+    !(await collapsed("files-pane")) &&
+      (await collapsed("logs-pane")) &&
+      (await expanded("files-toggle")) &&
+      !(await expanded("logs-toggle"))
+  );
+  await page.tap("#files-toggle"); // collapse the open pane too
+  await page.waitForTimeout(350);
+  suite.check(
+    "both panes can collapse",
+    (await collapsed("files-pane")) && (await collapsed("logs-pane"))
+  );
+  await page.tap("#logs-toggle");
+  await page.waitForTimeout(350);
+  suite.check(
+    "reopen logs, files stay collapsed",
+    !(await collapsed("logs-pane")) && (await collapsed("files-pane"))
+  );
+
+  // --- Edit expands a collapsed files pane --------------------------------
+  await page.tap("#files-toggle"); // open files (collapses logs)
+  await page.waitForTimeout(350);
+  await page.evaluate(() => {
+    const fi = [...document.querySelectorAll(".file-item")].find((x) => /compose/.test(x.textContent));
+    if (fi) fi.click();
+  });
+  await page.waitForTimeout(500);
+  await page.tap("#files-toggle"); // collapse files again — the head stays
+  await page.waitForTimeout(350);
+  await page.tap("#files-edit"); // Edit from the collapsed head
+  await page.waitForTimeout(400);
+  suite.check(
+    "edit from the collapsed head expands the pane",
+    !(await collapsed("files-pane")) &&
+      (await collapsed("logs-pane")) &&
+      (await page.evaluate(() => !!document.getElementById("editor-ta").offsetParent))
+  );
+  await page.tap("#files-cancel"); // nothing typed — exits without a prompt
+  await page.waitForTimeout(300);
+
+  // --- reading position across a collapse (paused reader) -----------------
+  // The edit test left the files pane open; the scroll checks need logs.
+  if (await collapsed("logs-pane")) {
+    await page.tap("#logs-toggle");
+    await page.waitForTimeout(350);
+  }
+  const { room } = await scrollMetrics();
+  if (room < 160) {
+    suite.skip("logs scroll restored across collapse", `log buffer too short (${room}px of scroll)`);
+    suite.skip("follower re-pinned across collapse", "log buffer too short");
+  } else {
+    // scroll up → follow pauses → jump button appears
+    await page.evaluate(() => {
+      const b = document.getElementById("logs-body");
+      b.scrollTop = 120;
+      b.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForTimeout(300);
+    const paused = await page.evaluate(
+      () => !document.getElementById("logs-jump").classList.contains("hidden")
+    );
+    const saved = (await scrollMetrics()).top;
+    await page.tap("#logs-toggle"); // collapse
+    await page.waitForTimeout(350);
+    await page.tap("#logs-toggle"); // expand
+    await page.waitForTimeout(350);
+    const restored = (await scrollMetrics()).top;
+    suite.check(
+      "logs scroll restored across collapse",
+      paused && saved > 0 && Math.abs(restored - saved) <= 2,
+      `paused=${paused} saved=${saved} restored=${restored}`
+    );
+
+    // follower: jump to the bottom, collapse, expand → re-pinned
+    await page.tap("#logs-jump");
+    await page.waitForTimeout(400);
+    await page.tap("#logs-toggle");
+    await page.waitForTimeout(350);
+    await page.tap("#logs-toggle");
+    await page.waitForTimeout(350);
+    const m = await scrollMetrics();
+    suite.check(
+      "follower re-pinned to the newest line",
+      m.room - m.top < 100,
+      `fromBottom=${m.room - m.top}`
+    );
+  }
+
+  // --- the note survives a Clear while filtering --------------------------
+  // LAST: Clear wipes the buffer, which the scroll checks above need.
+  // A cleared pane under an active filter must still say why it is blank —
+  // the reset-frame path (ring wrap) goes through the same rebuild.
+  await page.fill("#logs-filter", "zzznope");
+  await page.waitForTimeout(300);
+  await page.tap("#logs-clear");
+  await page.waitForTimeout(300);
+  suite.check(
+    "zero-match note survives Clear while filtering",
+    (await page.evaluate(() => document.querySelector("#logs-body .log-none")?.textContent || null)) ===
+      "no lines match “zzznope”"
+  );
+  await page.fill("#logs-filter", "");
+  await page.waitForTimeout(300);
+  suite.check(
+    "note gone when the filter clears",
+    await page.evaluate(() => !document.querySelector("#logs-body .log-none"))
+  );
+
+  await ctx.close();
+}
