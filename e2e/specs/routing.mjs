@@ -152,6 +152,24 @@ export async function run({ browser, base, suite }) {
     (await currentHash(page)) === "#/" && (await onOverview(page))
   );
 
+  // A panel taller than the viewport (help on a short screen) must open
+  // at its top: the close button sits at the panel's end, and focusing
+  // it would otherwise scroll the overlay down and clip the title.
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.tap("#help-open");
+  await page.waitForTimeout(350);
+  suite.check(
+    "tall sheet opens at its top (landscape)",
+    await page.evaluate(() => {
+      const r = document.querySelector("#help-overlay .confirm-panel").getBoundingClientRect();
+      return r.top >= -1 && document.getElementById("help-overlay").scrollTop === 0;
+    })
+  );
+  await page.tap("#help-close");
+  await page.waitForTimeout(250);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(300);
+
   await setup();
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("d");

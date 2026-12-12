@@ -2393,8 +2393,10 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
      the desktop head's bar, icon-only here, scrolling sideways when a
      stack has many). Layered like the service menu: above the page,
      below dialogs (50) and toasts (100); the fullscreen editor covers
-     the bar while editing — and hides it. */
-  body.detail-mode #thumb-bar {
+     the bar while editing — and hides it. detail-has-content gates it
+     on the stack's detail actually being there: the not-found/waiting
+     note stands alone, and an empty bar over it would be dead chrome. */
+  body.detail-mode.detail-has-content #thumb-bar {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -2409,7 +2411,9 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
     -webkit-backdrop-filter: blur(14px) saturate(1.5);
     border-top: 1px solid var(--border);
   }
-  body.mobile-editing #thumb-bar { display: none; }
+  /* Same specificity as the show rule above (and later in the file), so
+     the takeover really wins: editing hides the bar. */
+  body.detail-mode.mobile-editing #thumb-bar { display: none; }
 
   .thumb-switch {
     display: flex;
@@ -2742,6 +2746,12 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .card,
   .confirm-panel,
   .toast { animation: none; }
-  .card, .btn, #search, .toolbar-input, .panes-resizer::before, .pane-toggle svg { transition: none; }
+  .card, .btn, #search, .toolbar-input, .panes-resizer::before, .pane-toggle svg,
+  .thumb-seg { transition: none; }
+  /* The phone sheets' slide-up rides a selector with an id inside
+     :not() — its specificity outranks the .confirm-panel kill switch
+     above, so repeat it at matching specificity (later in the file,
+     so it wins). */
+  .overlay:not(#term-overlay) > .confirm-panel { animation: none; }
   .card:hover { transform: none; }
 }

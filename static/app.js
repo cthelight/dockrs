@@ -960,6 +960,10 @@ function renderDetail() {
   const s = stacks.find((x) => x.name === name);
   const note = $("detail-note");
   const content = $("detail-content");
+  // The thumb bar belongs to the detail content: with the stack missing
+  // (or the server unreachable) the note stands alone and an empty bar
+  // over it would be dead chrome (see the CSS gate on this class).
+  document.body.classList.toggle("detail-has-content", Boolean(s));
 
   if (s) {
     note.classList.add("hidden");
@@ -1740,7 +1744,11 @@ function openHelp() {
   rememberFocus();
   focusDialog("help-overlay");
   // Focus lands on Close — the panel's only control and its safe exit.
+  // It sits at the panel's end, though: on a short screen that scrolls
+  // the overlay down and clips the title, so the view goes back to the
+  // top (the trap still starts from Close).
   $("help-close").focus();
+  $("help-overlay").scrollTop = 0;
 }
 
 function closeHelp() {
@@ -3575,8 +3583,13 @@ function dialogPanel(overlay) {
 }
 
 function focusDialog(overlayId) {
-  const panel = dialogPanel($(overlayId));
+  const overlay = $(overlayId);
+  const panel = dialogPanel(overlay);
   if (panel) panel.focus();
+  // A panel taller than the viewport (help on a short screen) opens at
+  // its top: focusing any control near its end would scroll the overlay
+  // down and clip the title away.
+  overlay.scrollTop = 0;
 }
 
 /* ---------- dialog registry ---------- */

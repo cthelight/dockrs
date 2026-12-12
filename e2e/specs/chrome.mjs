@@ -78,6 +78,25 @@ export async function run({ browser, base, suite }) {
     await ctx.close();
   }
 
+  // --- reduced motion: sheets open without sliding ---------------------------
+  {
+    const ctx = await newContext(browser, suite, { reducedMotion: "reduce" });
+    const page = await ctx.newPage();
+    await page.goto(`${base}/#/`, { waitUntil: "networkidle" });
+    await page.waitForTimeout(900);
+    await page.tap("#help-open");
+    await page.waitForTimeout(300);
+    suite.check(
+      "reduced motion: sheets don't slide",
+      await page.evaluate(
+        () =>
+          getComputedStyle(document.querySelector("#help-overlay .confirm-panel"))
+            .animationName === "none"
+      )
+    );
+    await ctx.close();
+  }
+
   // --- swipe-row fade tracks the real overflow -----------------------------
   {
     const ctx = await newContext(browser, suite);
