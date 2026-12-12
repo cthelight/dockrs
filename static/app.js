@@ -3341,6 +3341,63 @@ function setPaneSplit(frac, persist) {
   });
 })();
 
+/* ---------- mobile pane accordion ----------
+
+   On narrow or short screens the drag resizer is gone (see the responsive
+   section) and the panes instead take turns owning the page: the chevron
+   in a pane head collapses that pane to its head, and opening one
+   collapses the other — the survivor then simply takes the room the
+   closed pane leaves (plain flexbox, no magic sizes). Desktop keeps both
+   panes — the toggles are display:none there and the guard below keeps
+   the state clean either way. The media query mirrors the CSS. */
+
+const PANE_MQ = matchMedia("(max-width: 720px), (max-height: 560px)");
+const PANE_TOGGLES = [
+  { pane: "logs-pane", toggle: "logs-toggle" },
+  { pane: "files-pane", toggle: "files-toggle" },
+];
+
+function setPaneCollapsed(paneId, toggleId, collapsed) {
+  $(paneId).classList.toggle("pane-collapsed", collapsed);
+  $(toggleId).setAttribute("aria-expanded", String(!collapsed));
+}
+
+for (const { pane, toggle } of PANE_TOGGLES) {
+  $(toggle).addEventListener("click", () => {
+    if (!PANE_MQ.matches) return;
+    const wasCollapsed = $(pane).classList.contains("pane-collapsed");
+    setPaneCollapsed(pane, toggle, !wasCollapsed);
+    if (wasCollapsed) {
+      // Opening a pane gives it the room the other one leaves.
+      for (const other of PANE_TOGGLES) {
+        if (other.pane !== pane) setPaneCollapsed(other.pane, other.toggle, true);
+      }
+      if (pane === "logs-pane" && logFollow) {
+        // While collapsed the pane is display:none, which resets the
+        // scroller — re-pin to the newest line when following.
+        const body = $("logs-body");
+        body.scrollTop = body.scrollHeight;
+      }
+    }
+    redrawUsage(); // the charts' box just changed size (usage tab)
+  });
+}
+
+/* Entering the mobile layout defaults to the logs pane open and the files
+   pane collapsed; leaving it restores both. Rotating a phone doesn't
+   cross the media query (narrow OR short — both orientations match), so
+   the user's choice survives rotation. */
+function applyPaneMode() {
+  if (PANE_MQ.matches) {
+    setPaneCollapsed("files-pane", "files-toggle", true);
+    setPaneCollapsed("logs-pane", "logs-toggle", false);
+  } else {
+    for (const { pane, toggle } of PANE_TOGGLES) setPaneCollapsed(pane, toggle, false);
+  }
+}
+PANE_MQ.addEventListener("change", applyPaneMode);
+applyPaneMode();
+
 /* ---------- cleanup page (#/disk) ----------
 
    Docker-wide disk usage and cleanup. The data is one /system/df pass

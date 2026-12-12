@@ -146,6 +146,11 @@
           <div class="pane logs-pane" id="logs-pane">
             <div class="logs-head">
               <div class="logs-title-wrap">
+                <!-- Mobile-only collapse toggle (see .pane-toggle): the
+                     panes take turns owning the page on narrow screens. -->
+                <button class="pane-toggle" id="logs-toggle" aria-expanded="true" aria-controls="logs-pane" title="Collapse or expand the logs pane">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
                 <div class="tabs" role="tablist" aria-label="Logs or usage">
                   <button class="tab on" id="tab-logs" role="tab" aria-selected="true" aria-controls="logs-view">Logs</button>
                   <button class="tab" id="tab-usage" role="tab" aria-selected="false" aria-controls="usage-view">Usage</button>
@@ -203,9 +208,13 @@
                title="Drag to resize · double-click to reset"></div>
 
           <!-- Stack files: list + read-only editor (Edit to unlock) -->
-          <div class="pane files-pane">
+          <div class="pane files-pane" id="files-pane">
             <div class="files-head">
               <div class="files-title-wrap">
+                <!-- Mobile-only collapse toggle, mirroring the logs pane's. -->
+                <button class="pane-toggle" id="files-toggle" aria-expanded="true" aria-controls="files-pane" title="Collapse or expand the files pane">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
                 <span class="files-label">files</span>
                 <span class="files-title" id="files-title"></span>
                 <span class="dirty-dot hidden" id="files-dirty" title="Unsaved changes">●</span>

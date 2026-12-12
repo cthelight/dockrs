@@ -1238,6 +1238,30 @@ body.detail-mode main {
   overflow: hidden;
 }
 
+/* Collapse toggle for the pane heads. Hidden on desktop, which shows both
+   panes and sizes them with the drag handle; on narrow/short screens the
+   responsive section shows it and the panes take turns owning the page
+   (see the accordion rules there and the wiring in app.js). */
+.pane-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color 0.12s, border-color 0.12s;
+}
+
+.pane-toggle:hover { color: var(--text); border-color: var(--btn-hover-border); }
+
+.pane-toggle svg { transition: transform 0.15s ease; }
+
 .logs-pane { flex: calc(var(--split) * 100) 1 0; }
 .files-pane { flex: calc((1 - var(--split)) * 100) 1 0; }
 
@@ -2185,42 +2209,35 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
 
 /* ---------- responsive ---------- */
 
+/* Phones: the overview chrome. The grid goes single-column, the meta and
+   chips step aside, and the search field takes the room the buttons
+   leave. */
 @media (max-width: 720px) {
-  /* Compact header: no tagline, a smaller brand, and icon-only
-     Refresh/Cleanup — the sticky header otherwise wraps to three or four
-     rows and eats a fifth of the screen. The buttons' title attributes
-     carry their accessible names once the labels are gone. */
-  header { padding: 10px 14px; gap: 10px; flex-wrap: wrap; }
-  .tagline { display: none; }
-  .logo { width: 32px; height: 32px; border-radius: 9px; }
-  h1 { font-size: 16px; }
-  .header-right { gap: 8px; }
-  .btn-label { display: none; }
   .grid { padding: 16px 16px 40px; grid-template-columns: 1fr; }
   .banner { margin: 12px 16px 0; }
   .meta, .chip { display: none; }
   .search-wrap { flex: 1; }
   #search, #search:focus { width: 100%; }
   .card-actions .down-btn { margin-left: 0; }
+}
 
-  /* Detail page: fall back to normal page scrolling, the sidebar becomes a
-     horizontal strip, and the panes stack with a fixed minimum height. */
-  body.detail-mode { height: auto; min-height: 100vh; overflow: auto; }
-  body.detail-mode main { overflow: visible; }
+/* Narrow OR short — a landscape phone is wide but only ~390 px tall, and
+   a squashed desktop window has the same problem. The compact header (no
+   tagline, icon-only Refresh/Cleanup — their title attributes carry the
+   accessible names once the labels are gone) and the detail-page reflow
+   apply to both: the viewport-locked split collapses, the sidebar becomes
+   a horizontal strip, the panes stack, and the drag resizer is replaced
+   by the collapse toggles in the pane heads (the accordion wired in
+   app.js). */
+@media (max-width: 720px), (max-height: 560px) {
+  header { padding: 10px 14px; gap: 10px; flex-wrap: wrap; }
+  .tagline { display: none; }
+  .logo { width: 32px; height: 32px; border-radius: 9px; }
+  h1 { font-size: 16px; }
+  .header-right { gap: 8px; }
+  .btn-label { display: none; }
+
   .detail { flex-direction: column; }
-
-  /* Files pane: stack the list above the editor. Side by side, the fixed
-     260 px sidebar would leave the editor — the point of the pane — a
-     ~130 px sliver on a phone. The capped list scrolls; the editor takes
-     the rest of the pane's width. */
-  .files-main { flex-direction: column; }
-  .files-side {
-    width: auto;
-    max-height: 40%;
-    border-right: none;
-    border-bottom: 1px solid var(--border);
-  }
-
   .detail-side {
     width: auto;
     border-right: none;
@@ -2235,11 +2252,70 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .side-label { display: none; }
   .stack-list { flex-direction: row; overflow-y: visible; }
   .stack-item { width: auto; flex-shrink: 0; }
-  .panes { flex: none; }
-  .pane { min-height: 340px; }
+
+  /* Detail actions: one swipeable row instead of a wrapped three-row
+     block — all seven buttons stay reachable by scrolling the bar, and
+     the head keeps a sane height on a phone. */
+  .detail-head { padding: 12px 16px 8px; }
+  .detail-actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .detail-actions::-webkit-scrollbar { display: none; }
+
+  /* Files pane: stack the list above the editor. Side by side, the fixed
+     260 px sidebar would leave the editor — the point of the pane — a
+     ~130 px sliver on a phone. The capped list scrolls; the editor takes
+     the rest of the pane's width. */
+  .files-main { flex-direction: column; }
+  .files-side {
+    width: auto;
+    max-height: 40%;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
   .panes-resizer { display: none; }
   .usage-charts { flex-direction: column; }
   .usage-name { max-width: 160px; }
+
+  /* ---- pane accordion ----
+     The chevron toggle in a pane head collapses that pane to its head;
+     opening one collapses the other (app.js). In the locked layout the
+     open pane simply takes the room the closed one leaves; on short
+     screens the panes stack instead (next block). Collapsing both is
+     allowed and reversible. */
+  .pane-toggle { display: inline-flex; }
+  .pane-toggle svg { transform: rotate(180deg); } /* open: chevron up */
+  .pane-collapsed { flex: 0 0 auto; min-height: 0; }
+  .pane-collapsed .pane-toggle svg { transform: rotate(0deg); } /* shut: chevron down */
+  .pane-collapsed .logs-scroll,
+  .pane-collapsed .usage-view,
+  .pane-collapsed .files-main { display: none; }
+
+  /* Logs toolbar: pack it down — a tighter head, the filter absorbs the
+     leftover width of its row instead of forcing wraps, and the line
+     count (the least actionable of the meta spans) steps aside. */
+  .logs-head { padding: 8px 12px; gap: 8px; }
+  .logs-title-wrap { flex-wrap: wrap; gap: 8px; }
+  .logs-actions { gap: 6px; }
+  .logs-count { display: none; }
+  #logs-filter { flex: 1 1 80px; width: auto; min-width: 0; }
+  #logs-filter:focus { width: auto; }
+}
+
+/* Short screens can't lock the detail page to the viewport: even one
+   pane's minimum height doesn't fit above the fold. Fall back to normal
+   page scrolling with the panes stacked at a fixed minimum height — the
+   accordion still works, it just trims the page instead of resizing
+   within it. */
+@media (max-height: 560px) {
+  body.detail-mode { height: auto; min-height: 100vh; overflow: auto; }
+  body.detail-mode main { overflow: visible; }
+  .panes { flex: none; }
+  .pane { min-height: 340px; }
+  .pane-collapsed { flex: 0 0 auto; min-height: 0; } /* after .pane: wins */
 }
 
 /* Touch devices have no hover: the overview rows' reveal-on-hover action
@@ -2282,6 +2358,6 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .card,
   .confirm-panel,
   .toast { animation: none; }
-  .card, .btn, #search, .toolbar-input, .panes-resizer::before { transition: none; }
+  .card, .btn, #search, .toolbar-input, .panes-resizer::before, .pane-toggle svg { transition: none; }
   .card:hover { transform: none; }
 }
