@@ -62,6 +62,12 @@ let stacks = [];
 let lastUpdated = null;
 let composeAvailable = null; // null = unknown yet
 let composeVersion = null;   // full version string from /api/health
+// Where dockrs itself runs (from /api/health): the stack and service of the
+// container dockrs is running in, null when it runs outside a container or
+// that can't be resolved. Drives the "this takes dockrs offline" warnings
+// and the self-update flow (see onAction).
+let selfStack = null;
+let selfService = null;
 let apiFailed = false;       // last refresh could not reach the server at all
 let statusUnavailable = false; // server reachable but the status list is a 503: the Docker daemon or compose is down
 let loadedOnce = false;      // first refresh finished → drop the skeletons
@@ -349,9 +355,22 @@ async function refresh() {
    already reported by the stack poll's apiFailed. */
 async function refreshHealth() {
   try {
-    const h = await api("/api/health");
-    composeAvailable = Boolean(h.data && h.data.compose);
-    composeVersion = (h.data && h.data.compose) || null;
+    const r = await api("/api/health");
+    // Only a 200 answers the question this timer asks. The one non-200 that
+    // matters: 503 while a self-update is in flight — the instance serving
+    // it is the one about to be replaced, and its "compose" field says
+    // nothing yet. Keep the last known state (waitForDockrsReturn drives
+    // the wait itself).
+    if (r.status !== 200) return;
+    const h = r.data || {};
+    composeAvailable = Boolean(h.compose);
+    composeVersion = h.compose || null;
+    // Where dockrs runs is fixed for the process's lifetime, so a null here
+    // means "couldn't resolve right now" (an engine blip), not "not in a
+    // container" — keep the last known placement instead of flashing the
+    // offline-action warnings off until the next successful poll.
+    if (h.self_stack) selfStack = h.self_stack;
+    if (h.self_service) selfService = h.self_service;
   } catch (e) {
     // keep the last known state
   }
@@ -988,12 +1007,43 @@ async function onAction(name, act, svc) {
   // a per-service action on the same stack spin independently.
   const key = svc ? `${name}|${svc}|${act}` : `${name}|${act}`;
   if (busy.has(key)) return;
+  // dockrs running inside this stack (the health poll reports where it
+  // runs): actions that take it offline confirm first — a stray click
+  // shouldn't be able to switch dockrs off. Update is deliberately not
+  // one of them: it restarts dockrs on purpose, through the handoff flow
+  // below, which survives the restart.
+  const isSelf = selfStack === name;
+  const selfSvcHit = Boolean(isSelf && svc && svc === selfService);
+  // Stack-level actions on the self stack take dockrs offline; per-service
+  // ones only when they name the service dockrs runs in (stopping another
+  // service of the same stack leaves dockrs alone).
+  if ((act === "stop" || act === "restart") && (svc ? selfSvcHit : isSelf)) {
+    const what = selfSvcHit ? `“${svc}”` : `“${name}”`;
+    const body = selfSvcHit
+      ? `dockrs is running in this service's container — ${
+          act === "stop"
+            ? "stopping it takes dockrs offline until the service is started again"
+            : "it will go offline for a few seconds while the container restarts"
+        }.`
+      : act === "stop"
+        ? "dockrs is running inside this stack — stopping it takes dockrs offline until the stack is started again."
+        : "dockrs is running inside this stack — it will go offline for a few seconds while it restarts.";
+    const ok = await askConfirm({
+      title: `${act === "stop" ? "Stop" : "Restart"} ${what}?`,
+      body,
+      okLabel: act === "stop" ? "Stop it" : "Restart it",
+      focus: { stack: name, act },
+    });
+    if (!ok) return;
+  }
   // Down removes containers: never do that on a single stray click.
   // (Down is stack-only; per-service actions never confirm.)
   if (act === "down") {
     const ok = await askConfirm({
       title: `Take down “${name}”?`,
-      body: "Stops and removes the containers. Named volumes and data are kept.",
+      body: isSelf
+        ? "Stops and removes the containers — including dockrs itself. Named volumes and data are kept, but dockrs stays offline until the stack is started again."
+        : "Stops and removes the containers. Named volumes and data are kept.",
       okLabel: "Take it down",
       focus: { stack: name, act: "down" },
     });
@@ -1013,6 +1063,25 @@ async function onAction(name, act, svc) {
     const d = r.data || {};
     if (r.status !== 202 || !d.id) {
       throw new Error(d.output || d.error || `HTTP ${r.status}`);
+    }
+    // Updates always take the detach-aware path — even when this page
+    // believes dockrs runs elsewhere: the server decides the self-update
+    // path from its own detection, which may differ from this page's
+    // (stale or failed) health info. When the backend hands the recreate
+    // to a chaperone the job goes "detached" and dockrs restarts itself;
+    // when it ran a regular update the job ends ok/failed like any other.
+    if (act === "update") {
+      const res = await watchDetach(d.id);
+      if (res.handedOff) {
+        await waitForDockrsReturn();
+        return;
+      }
+      if (res.job.status === "ok") {
+        toast(`${label} “${subject}” — ok`, "ok");
+      } else {
+        toast(`${label} “${subject}” failed`, "error");
+      }
+      return;
     }
     // The action's output streamed into the log pane as it ran — the toast
     // only reports the outcome (a failure's detail is a couple of clicks
@@ -1043,13 +1112,96 @@ async function waitForJob(id) {
     const r = await api(`/api/jobs/${id}`);
     const j = r.data;
     if (!j || !j.id) throw new Error(`job ${id} not found`);
-    if (j.status === "ok" || j.status === "failed") return j;
+    // "detached" is terminal (a self-update handed its work to a chaperone);
+    // updates route through watchDetach instead, but returning here keeps
+    // this helper honest for any caller.
+    if (j.status === "ok" || j.status === "failed" || j.status === "detached") return j;
     if (Date.now() > deadline) {
       throw new Error(
         `no result after ${Math.round(JOB_TIMEOUT_MS / 60000)} min — the action may still be running`
       );
     }
     await new Promise((res) => setTimeout(res, JOB_POLL_MS));
+  }
+}
+
+/* Watches a self-update job until it hands off. The job goes "detached"
+   once the chaperone is running — from that moment dockrs lives on the
+   chaperone's schedule: it may vanish while we poll (the chaperone is
+   about to recreate it), so a vanished job or an unreachable server also
+   counts as a handoff. Resolves { handedOff: true }, or
+   { handedOff: false, job } when the backend ran a regular update after
+   all (self detection raced with a change on the server) — the job object
+   carries the result either way. */
+async function watchDetach(id) {
+  const deadline = Date.now() + JOB_TIMEOUT_MS;
+  let misses = 0;
+  for (;;) {
+    let r;
+    try {
+      r = await api(`/api/jobs/${id}`);
+      misses = 0;
+    } catch {
+      // Transport failure: a blip, or dockrs restarting right now. Three
+      // consecutive misses (~2 s of polling) mean the latter.
+      if (++misses >= 3) return { handedOff: true };
+      await new Promise((res) => setTimeout(res, JOB_POLL_MS));
+      continue;
+    }
+    if (r.status === 404) return { handedOff: true }; // job died with the old instance
+    const j = r.data || {};
+    if (j.status === "detached") return { handedOff: true };
+    if (j.status === "ok" || j.status === "failed") return { handedOff: false, job: j };
+    if (Date.now() > deadline) {
+      // The server is alive but the job never moved — it is queued behind
+      // another long action on this stack. Not a handoff (nothing left the
+      // process); report it like any other stalled job.
+      throw new Error(
+        `no result after ${Math.round(JOB_TIMEOUT_MS / 60000)} min — the update may still be queued or running`
+      );
+    }
+    await new Promise((res) => setTimeout(res, JOB_POLL_MS));
+  }
+}
+
+/* After a self-update handoff: wait for dockrs to come back. The old
+   instance answers /api/health with 503 while the update is in flight (a
+   client must not mistake it for the post-update one), the recreating
+   daemon refuses connections for a moment, and the fresh instance answers
+   200. Everything else keeps us waiting; the cap only reports. */
+const SELF_RETURN_TIMEOUT_MS = 5 * 60 * 1000;
+
+async function waitForDockrsReturn() {
+  toast("updating dockrs — waiting for it to come back…", "info");
+  const deadline = Date.now() + SELF_RETURN_TIMEOUT_MS;
+  for (;;) {
+    let up = false;
+    try {
+      const r = await api("/api/health");
+      up = r.status === 200;
+    } catch {
+      up = false; // restarting, or the old instance is already gone
+    }
+    if (up) {
+      // Deliberately not "update finished": dockrs answering again only
+      // proves the container is back — the chaperone may still be
+      // health-gating the new version, and a rollback would follow. The
+      // definitive outcome lives in the chaperone's own logs
+      // (`docker logs dockrs-selfupdate-*`); the log pane carries the
+      // no-op/failure verdicts when dockrs never went away.
+      toast("dockrs is back", "ok");
+      refreshHealth();
+      refresh();
+      return;
+    }
+    if (Date.now() > deadline) {
+      toast(
+        "dockrs hasn't come back after 5 minutes — it may still be building or starting, or the update may have rolled back to the previous image. Check `docker ps` and the logs of the `dockrs-selfupdate-*` container.",
+        "error"
+      );
+      return;
+    }
+    await new Promise((res) => setTimeout(res, 1000));
   }
 }
 
@@ -1085,8 +1237,10 @@ function outputCopyButton(text) {
 function toast(title, kind, details) {
   const box = $("toasts");
   // A toast with output is meant to be read (and maybe copied), so it
-  // stays longer; a bare ok-flash keeps the quick 5 s.
-  const dur = kind === "error" ? 14000 : details ? 12000 : 5000;
+  // stays longer; a bare ok-flash keeps the quick 5 s. "info" (the
+  // self-update's "waiting for dockrs to come back") also lingers — the
+  // wait it announces can outlast a flash.
+  const dur = kind === "error" ? 14000 : details || kind === "info" ? 12000 : 5000;
   const t = document.createElement("div");
   t.className = `toast ${kind}`;
   const head = document.createElement("div");
