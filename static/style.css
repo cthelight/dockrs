@@ -2042,6 +2042,50 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
   padding-top: 10px;
 }
 
+/* Accessory keys for the on-screen keyboard: Esc/Tab/sticky modifiers/
+   arrows, the keys phones' keyboards lack. Hidden by default — the
+   coarse-pointer rule shows them on touch devices, where a hardware
+   keyboard is the exception. They sit below the status bar, closest to
+   the keyboard, and never take focus away from the terminal (app.js
+   preempts the pointerdown). */
+.term-acc {
+  display: none;
+  gap: 5px;
+  padding-top: 8px;
+  flex-shrink: 0;
+}
+
+.term-acc button {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 0.12s, border-color 0.12s, background 0.12s;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.term-acc button:active {
+  color: var(--text);
+  border-color: var(--btn-hover-border);
+  background: var(--btn-hover);
+}
+
+/* Sticky modifiers light up while armed. */
+.term-acc button.on {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
 .term-status {
   font-family: var(--mono);
   font-size: 12.5px;
@@ -2400,6 +2444,9 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
   .file-item { min-height: 36px; }
   .stack-item { min-height: 38px; }
   .logs-jump { min-height: 36px; }
+
+  /* The terminal's accessory keys exist for touch devices only. */
+  .term-acc { display: flex; }
 
   /* Tap polish: these are controls, not text to inspect — no grey flash
      on tap (buttons already give :active feedback), and no double-tap

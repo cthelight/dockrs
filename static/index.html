@@ -475,6 +475,20 @@
         <span id="term-status" class="term-status" aria-live="polite"></span>
         <button class="btn" id="term-close">Close</button>
       </div>
+      <!-- Accessory keys: what the on-screen keyboard lacks. Shown on
+           touch devices only (see .term-acc) — with a real keyboard they
+           would be redundant. Ctrl/Alt are sticky: they apply to the next
+           key typed, or tap again to cancel (wired in app.js). -->
+      <div class="term-acc" id="term-acc" role="group" aria-label="Keys the on-screen keyboard lacks">
+        <button type="button" data-acc="esc">Esc</button>
+        <button type="button" data-acc="tab">Tab</button>
+        <button type="button" data-acc="ctrl" aria-pressed="false">Ctrl</button>
+        <button type="button" data-acc="alt" aria-pressed="false">Alt</button>
+        <button type="button" data-acc="left" aria-label="Left arrow">←</button>
+        <button type="button" data-acc="up" aria-label="Up arrow">↑</button>
+        <button type="button" data-acc="down" aria-label="Down arrow">↓</button>
+        <button type="button" data-acc="right" aria-label="Right arrow">→</button>
+      </div>
     </div>
   </div>
 </div>

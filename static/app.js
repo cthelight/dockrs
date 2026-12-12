@@ -1543,6 +1543,9 @@ let termFit = null;         // its FitAddon
 let termWs = null;          // the exec bridge's WebSocket
 let termRO = null;          // keeps the terminal fitted to its host
 let termVV = null;          // visualViewport refit handler (on-screen keyboard)
+let termAccCtrl = false;    // sticky Ctrl: applies to the next key typed (touch accessory row)
+let termAccAlt = false;     // sticky Alt: ESC-prefixes the next key typed
+let termAccKey = null;      // capture-phase keydown filter on the terminal host
 let termExited = false;     // exit seen → stdin is dead, scrollback stays
 let termConnecting = false; // session start in flight (assets loading)
 
@@ -1924,13 +1927,34 @@ function startTermSession(shell) {
     window.visualViewport.addEventListener("resize", termVV);
   }
 
-  const enc = new TextEncoder();
-  term.onData((d) => {
-    // stdin is a BINARY frame; text frames are control-only.
-    if (termWs && termWs.readyState === WebSocket.OPEN && !termExited) {
-      termWs.send(enc.encode(d));
-    }
-  });
+  // Accessory keys (touch devices only): the on-screen keyboard has no
+  // Esc/Tab/modifiers/arrows. The row's buttons send their sequences
+  // down the stdin path; this capture-phase filter applies the sticky
+  // Ctrl/Alt to whatever gets typed next. The host element survives
+  // across sessions, so the listener is attached once.
+  if (!termAccKey) {
+    termAccKey = (e) => {
+      if (!termAccCtrl && !termAccAlt) return;
+      // Native modifier combos are the hardware keyboard's business.
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const ctrl = termAccCtrl;
+      const alt = termAccAlt;
+      setTermAccMods(false, false); // one keystroke each — the sticky clears itself
+      if (e.key.length !== 1) return; // named key (Enter, Backspace…): xterm's business
+      let out = e.key;
+      if (ctrl) {
+        out = termAccCtrlByte(e.key);
+        if (out === null) return; // no standard Ctrl mapping: let it through
+      }
+      if (alt) out = "\x1b" + out;
+      e.preventDefault();
+      e.stopPropagation();
+      sendTermInput(out);
+    };
+    host.addEventListener("keydown", termAccKey, true);
+  }
+
+  term.onData(sendTermInput);
   term.onResize(({ cols, rows }) => {
     sendTermControl({ type: "resize", cols, rows });
   });
@@ -2002,6 +2026,59 @@ function sendTermControl(obj) {
   }
 }
 
+/* ---------- terminal accessory keys (touch) ----------
+
+   Phones' on-screen keyboards lack Esc/Tab/modifiers/arrows — without
+   them vim, top, and Ctrl+C are out of reach. The row below the terminal
+   (see .term-acc) fills the gaps: plain keys send their escape sequence
+   straight down the stdin path; Ctrl/Alt stay armed until the next key
+   typed (or another tap cancels), and a capture-phase keydown filter
+   folds them into what xterm would otherwise receive. */
+
+const TERM_ACC_SEQUENCES = {
+  esc: "\x1b",
+  tab: "\t",
+  left: "\x1b[D",
+  up: "\x1b[A",
+  right: "\x1b[C",
+  down: "\x1b[B",
+};
+
+// Terminal stdin: one path for everything the terminal emits — xterm's
+// own key events and the accessory row alike. stdin is a BINARY frame;
+// text frames are control-only (see sendTermControl).
+function sendTermInput(data) {
+  if (termWs && termWs.readyState === WebSocket.OPEN && !termExited) {
+    termWs.send(new TextEncoder().encode(data));
+  }
+}
+
+// Ctrl+key → the C0 control byte terminals use for the combination;
+// null where there is no standard mapping (digits and the like pass
+// through untouched).
+function termAccCtrlByte(key) {
+  const c = key.toUpperCase();
+  if (c >= "A" && c <= "Z") return String.fromCharCode(c.charCodeAt(0) - 64);
+  if (c === "@" || c === "`" || c === " ") return "\x00";
+  if (c === "[") return "\x1b";
+  if (c === "\\") return "\x1c";
+  if (c === "]") return "\x1d";
+  if (c === "^") return "\x1e";
+  if (c === "_") return "\x1f";
+  return null;
+}
+
+function setTermAccMods(ctrl, alt) {
+  termAccCtrl = ctrl;
+  termAccAlt = alt;
+  const acc = $("term-acc");
+  for (const [name, on] of [["ctrl", ctrl], ["alt", alt]]) {
+    const btn = acc.querySelector(`[data-acc="${name}"]`);
+    btn.setAttribute("aria-pressed", String(on));
+    btn.classList.toggle("on", on);
+  }
+}
+
 // Refit the terminal to its host. A zero-size host (stage hidden) must
 // never drive a resize to 0×0, so the measurement gates the fit.
 function fitTerm() {
@@ -2025,6 +2102,11 @@ function teardownTermSession() {
     window.visualViewport.removeEventListener("resize", termVV);
     termVV = null;
   }
+  if (termAccKey) {
+    $("term-host").removeEventListener("keydown", termAccKey, true);
+    termAccKey = null;
+  }
+  setTermAccMods(false, false);
   if (termWs) {
     // Detach the handlers first: a deliberate close must not report
     // "disconnected" over an exit the user already saw.
@@ -4094,6 +4176,22 @@ $("term-svc-list").addEventListener("click", (e) => {
 $("term-pick-cancel").addEventListener("click", closeTerm);
 $("term-pick-connect").addEventListener("click", connectTerm);
 $("term-close").addEventListener("click", closeTerm);
+
+// Terminal accessory keys (touch only — see .term-acc): plain keys send
+// their sequence; Ctrl/Alt arm until the next key typed, or tap again to
+// cancel. Taps must not steal focus from the terminal (that would drop
+// the on-screen keyboard), so the pointerdown is preempted.
+$("term-acc").addEventListener("pointerdown", (e) => {
+  if (e.target.closest("button")) e.preventDefault();
+});
+$("term-acc").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-acc]");
+  if (!btn) return;
+  const name = btn.dataset.acc;
+  if (name === "ctrl") setTermAccMods(!termAccCtrl, termAccAlt);
+  else if (name === "alt") setTermAccMods(termAccCtrl, !termAccAlt);
+  else sendTermInput(TERM_ACC_SEQUENCES[name]);
+});
 $("term-overlay").addEventListener("click", (e) => {
   // Only the pick stage closes on an overlay click — a stray click must
   // not kill a running session; the run stage has its own Close button.
