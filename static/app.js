@@ -2122,10 +2122,12 @@ function termAccSeq(name) {
 
 // Terminal stdin: one path for everything the terminal emits — xterm's
 // own key events and the accessory row alike. stdin is a BINARY frame;
-// text frames are control-only (see sendTermControl).
+// text frames are control-only (see sendTermControl). The encoder is
+// stateless and reused: one allocation per page, not one per keystroke.
+const TERM_ENC = new TextEncoder();
 function sendTermInput(data) {
   if (termWs && termWs.readyState === WebSocket.OPEN && !termExited) {
-    termWs.send(new TextEncoder().encode(data));
+    termWs.send(TERM_ENC.encode(data));
   }
 }
 
@@ -2245,8 +2247,10 @@ function startLogStream() {
     if (logsEs !== es) return; // superseded stream; ignore its late frames
     logEntries = [];
     logPendingNew = 0;
-    clearLogsDom();
-    updateLogsCount();
+    // Rebuild rather than just clear: an active filter that matches nothing
+    // in the reseeded pane gets its zero-match note back — a blank pane
+    // under a filter otherwise reads as a dead stream.
+    rerenderLogs();
   });
   // Container stdout: a bare `data:` frame.
   es.onmessage = (e) => appendLog(e.data);
@@ -4336,12 +4340,12 @@ $("term-acc").addEventListener("click", (e) => {
   const name = btn.dataset.acc;
   if (name === "ctrl") setTermAccMods(!termAccCtrl, termAccAlt);
   else if (name === "alt") setTermAccMods(termAccCtrl, !termAccAlt);
-  else {
-    sendTermInput(termAccSeq(name));
-    // Keyboard activation (Enter/Space) leaves focus on the button — hand
-    // it back to the terminal so typing keeps reaching the shell.
-    if (e.detail === 0 && term) term.focus();
-  }
+  else sendTermInput(termAccSeq(name));
+  // Keyboard activation (Enter/Space) leaves focus on the button — hand
+  // it back to the terminal so typing keeps reaching the shell. The
+  // modifier toggles included: an armed Ctrl with focus stranded on the
+  // button would type into the button, not the shell.
+  if (e.detail === 0 && term) term.focus();
 });
 $("term-overlay").addEventListener("click", (e) => {
   // Only the pick stage closes on an overlay click — a stray click must
@@ -4383,8 +4387,7 @@ $("logs-clear").addEventListener("click", () => {
   logEntries = [];
   logQueue = [];
   logPendingNew = 0;
-  clearLogsDom();
-  updateLogsCount();
+  rerenderLogs(); // rebuild — keeps the zero-match note alive while filtering
   updateJumpBtn();
 });
 $("logs-copy").addEventListener("click", () => {
