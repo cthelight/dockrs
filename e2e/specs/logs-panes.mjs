@@ -170,22 +170,7 @@ export async function run({ browser, base, suite }) {
   await page.tap('.thumb-seg[data-pane="logs-pane"]'); // reopen logs for the checks below
   await page.waitForTimeout(400);
 
-  // --- collapsible service section ------------------------------------------
-  await page.tap("#svc-toggle");
-  await page.waitForTimeout(300);
-  suite.check(
-    "svc toggle hides the chip row",
-    await page.evaluate(() => {
-      const bar = document.getElementById("svc-bar");
-      return (
-        bar.classList.contains("svc-collapsed") &&
-        document.getElementById("detail-services").offsetParent === null &&
-        document.getElementById("svc-toggle").getAttribute("aria-expanded") === "false"
-      );
-    })
-  );
-  await page.tap("#svc-toggle");
-  await page.waitForTimeout(300);
+  // --- the service chip strip ------------------------------------------------
   suite.check(
     "service chips sit on one swipeable row",
     await page.evaluate(() => {
@@ -195,8 +180,7 @@ export async function run({ browser, base, suite }) {
       return (
         chips.length > 0 &&
         rows.size === 1 &&
-        getComputedStyle(strip).flexWrap === "nowrap" &&
-        !document.getElementById("svc-bar").classList.contains("svc-collapsed")
+        getComputedStyle(strip).flexWrap === "nowrap"
       );
     })
   );

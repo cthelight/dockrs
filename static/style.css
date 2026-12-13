@@ -1155,12 +1155,7 @@ body.detail-mode main {
    it while editing). */
 #thumb-bar { display: none; }
 
-/* Service chips: the card's service rows condensed into pills. The
-   .svc-bar wrapper (index.html) carries the mobile collapse toggle; on
-   desktop it is display:contents, so the strip lays out exactly as a
-   direct child of .detail-content. */
-.svc-bar { display: contents; }
-
+/* Service chips: the card's service rows condensed into pills. */
 .svc-strip {
   display: flex;
   flex-wrap: wrap;
@@ -2476,26 +2471,16 @@ a.disk-proj:hover { color: var(--accent-bright); border-color: var(--accent-bord
 
   /* Services: ONE swipeable row of chips. Wrapped, a five-service
      stack spent a quarter of the screen on the strip alone (a chip per
-     row); nowrap + horizontal scroll keeps it a single 50 px band at
-     any service count, and the toggle — pinned beside the strip, outside
-     the scroller — hides it entirely when the per-service controls are
-     not the point. Collapsing trims the band to just the toggle. */
-  .svc-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 2px 12px 12px;
-  }
-  .svc-bar.svc-collapsed { padding-bottom: 6px; }
-  .svc-bar.svc-collapsed #svc-toggle svg { transform: rotate(0deg); }
-  .svc-bar.svc-collapsed .svc-strip { display: none; }
+     row); nowrap + horizontal scroll keeps it a single ~50 px band at
+     any service count. No collapse toggle: measured, hiding the strip
+     bought back 10 px (the toggle row stays visible) while the toggle
+     itself ate ~28 px of the strip's width — a single row has no
+     wrapped-state height to reclaim. */
   .svc-strip {
-    flex: 1;
-    min-width: 0;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
-    padding: 0;
+    padding: 2px 12px 12px;
   }
   .svc-strip::-webkit-scrollbar { display: none; }
   .svc-chip { flex-shrink: 0; }

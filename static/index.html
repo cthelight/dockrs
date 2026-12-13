@@ -155,17 +155,13 @@
           <div id="detail-actions" class="detail-actions"></div>
         </div>
 
-        <!-- The service chips, wrapped with their mobile-only collapse
-             toggle. The wrapper is display:contents on desktop (the strip
-             behaves as a direct child of .detail-content); on narrow/short
-             screens it becomes a flex row: the toggle pinned beside the
-             one-row swipeable strip, so it never scrolls out of reach. -->
-        <div class="svc-bar" id="svc-bar">
-          <button class="pane-toggle" id="svc-toggle" aria-expanded="true" aria-controls="detail-services" title="Collapse or expand the services">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-          <div id="detail-services" class="svc-strip" aria-label="Services"></div>
-        </div>
+        <!-- The service chips: one swipeable row on phones (nowrap +
+             horizontal scroll), wrapping on desktop. Not collapsible —
+             measured, the collapse bought back 10 px (the toggle row
+             stays visible) while the toggle itself ate ~28 px of the
+             strip's width; a single row has no wrapped-state height to
+             reclaim. -->
+        <div id="detail-services" class="svc-strip" aria-label="Services"></div>
 
         <div class="panes" id="panes">
           <!-- Live logs / usage charts (tabbed) -->

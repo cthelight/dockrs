@@ -3902,32 +3902,6 @@ function applyPaneMode() {
 PANE_MQ.addEventListener("change", applyPaneMode);
 applyPaneMode();
 
-/* ---------- mobile collapsible sections ----------
-
-   The service chip row gets the collapse treatment the panes have: a
-   chevron in a stable spot (pinned beside the strip's scroller) hides
-   the band while the header itself stays. Unlike the panes it is
-   independent of the accordion, and its state is the user's to keep:
-   crossing the breakpoint neither resets nor hides it (the class is
-   inert on desktop, where the toggle is display:none and the guard
-   below keeps the state clean). The stack actions no longer need one —
-   they moved to the thumb bar at the bottom of the screen. */
-
-const SECTION_TOGGLES = [
-  { toggle: "svc-toggle", box: "svc-bar", cls: "svc-collapsed" },
-];
-
-for (const { toggle, box, cls } of SECTION_TOGGLES) {
-  $(toggle).addEventListener("click", () => {
-    if (!PANE_MQ.matches) return;
-    const el = $(box);
-    const collapsed = !el.classList.contains(cls);
-    el.classList.toggle(cls, collapsed);
-    $(toggle).setAttribute("aria-expanded", String(!collapsed));
-    redrawUsage(); // the panes just changed height (usage tab)
-  });
-}
-
 /* Safety net for the files editor: on narrow/short screens the pane
    starts collapsed, and the collapsed head hides its toolbar — but
    should an edit ever be triggered while the pane is shut (a future
