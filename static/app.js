@@ -3167,13 +3167,17 @@ function renderFileTree() {
   const frag = document.createDocumentFragment();
 
   // A non-file row: informational ("loading…") or a continuation button
-  // ("show more", a failed load's retry).
-  const noteRow = (depth, cls, html, onClick) => {
+  // ("show more", a failed load's retry). `text` arrives plain and
+  // unescaped: it is escaped here for the row, and the same text becomes
+  // the row's tooltip — a load error easily outgrows the row's ellipsis,
+  // and the tooltip is how its whole message gets read.
+  const noteRow = (depth, cls, text, onClick) => {
     const row = document.createElement(onClick ? "button" : "div");
     if (onClick) row.type = "button";
     row.className = `file-item ${cls}`;
     row.style.setProperty("--depth", depth);
-    row.innerHTML = `<span class="file-path">${html}</span>`;
+    row.innerHTML = `<span class="file-path">${esc(text)}</span>`;
+    row.title = text;
     if (onClick) row.addEventListener("click", onClick);
     frag.appendChild(row);
   };
@@ -3185,7 +3189,7 @@ function renderFileTree() {
       return;
     }
     if (st.error && !st.entries.length) {
-      noteRow(depth, "file-error", `couldn't load: ${esc(st.error)} — retry`, () =>
+      noteRow(depth, "file-error", `couldn't load: ${st.error} — retry`, () =>
         fetchDirListing(dirPath, 0)
       );
       return;
@@ -3225,7 +3229,7 @@ function renderFileTree() {
     if (st.loading) {
       noteRow(depth, "file-loading", "loading…");
     } else if (st.error) {
-      noteRow(depth, "file-error", `couldn't load more: ${esc(st.error)} — retry`, () =>
+      noteRow(depth, "file-error", `couldn't load more: ${st.error} — retry`, () =>
         fetchDirListing(dirPath, st.entries.length)
       );
     } else {

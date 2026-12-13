@@ -23,7 +23,7 @@ import { findChrome, makeSuite } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
-const ALL_SPECS = ["routing", "chrome", "logs-panes", "layout", "terminal"];
+const ALL_SPECS = ["routing", "chrome", "logs-panes", "files", "layout", "terminal"];
 
 function freePort() {
   return new Promise((resolve, reject) => {
