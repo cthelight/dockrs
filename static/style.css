@@ -1724,13 +1724,21 @@ body.panes-dragging { cursor: row-resize; user-select: none; }
 
 .file-item.binary { color: var(--text-faint); font-style: italic; }
 
-/* The "listing truncated" note: informational, not a row to click. */
-.file-item.file-truncated {
+/* Lazy-directory rows: "loading…" is informational; "show more" and a
+   failed load's retry are continuation buttons. None are file rows. */
+.file-item.file-loading {
   color: var(--text-faint);
   font-style: italic;
   cursor: default;
 }
-.file-item.file-truncated:hover { background: none; color: var(--text-faint); }
+.file-item.file-loading:hover { background: none; color: var(--text-faint); }
+
+.file-item.file-more { color: var(--accent); }
+
+.file-item.file-error {
+  color: var(--text-faint);
+  font-style: italic;
+}
 
 .ficon {
   display: inline-flex;

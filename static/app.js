@@ -281,8 +281,8 @@ function resetEditor() {
   currentFile = null;
   fileLoadSeq++;
   expandedDirs.clear();
-  fileListData = null;
-  fileListTruncated = false;
+  fileListSeq++; // drop any in-flight directory fetches from the old pane
+  dirListings.clear();
   setEditing(false);
   setDirty(false);
   $("files-rename").disabled = true;
@@ -3037,8 +3037,17 @@ function fileIconHtml(name, isText) {
    this set is what stays open across re-renders (a refresh doesn't pop
    anything shut or open), and clears on pane reset. */
 const expandedDirs = new Set();
-let fileListData = null; // last fetched entries (tree re-renders reuse it)
-let fileListTruncated = false; // the server's walk hit a cap; tree shows a note
+
+/* Per-directory listings, keyed by directory path ("" = the stack root):
+   { entries, total, loading, error }. `entries` holds every
+   entry loaded so far for that directory — "show more" appends the next
+   page. Directories load lazily (on expand) and paginate, so a huge stack
+   directory never truncates the tree: the server caps one page, never the
+   whole listing. */
+const dirListings = new Map();
+// Listing generation: in-flight directory fetches from an older generation
+// (pane reset, stack switch, list reload) are dropped when they land.
+let fileListSeq = 0;
 
 const DIR_CHEVRON_SVG =
   '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
@@ -3047,20 +3056,25 @@ const DIR_FOLDER_SVG =
 
 async function loadFileList() {
   const stack = filesStack;
+  const seq = ++fileListSeq; // supersedes any in-flight directory fetch
   const listEl = $("files-list");
   listEl.innerHTML = '<div class="file-item"><span class="file-path">loading…</span></div>';
   const r = await api(`/api/stacks/${encodeURIComponent(stack)}/files`);
-  if (stack !== filesStack) return; // navigated to another stack mid-request
+  if (stack !== filesStack || seq !== fileListSeq) return; // navigated away mid-request
   const d = r.data || {};
   if (!r.data || !d.ok || !Array.isArray(d.files)) {
-    fileListData = null;
-    fileListTruncated = false;
+    dirListings.clear();
     listEl.innerHTML = "";
     showNotice(d.error || `could not list files (HTTP ${r.status})`);
     return;
   }
-  fileListData = d.files;
-  fileListTruncated = Boolean(d.truncated);
+  dirListings.clear();
+  dirListings.set("", {
+    entries: d.files,
+    total: typeof d.total === "number" ? d.total : d.files.length,
+    loading: false,
+    error: null,
+  });
   if (!d.files.length) {
     listEl.innerHTML = "";
     showNotice("This stack directory is empty.");
@@ -3068,115 +3082,185 @@ async function loadFileList() {
   }
   // Only pick a default selection when nothing is open (fresh open); after
   // e.g. a save the list is refreshed but the current file stays selected.
-  // Default: the stack's compose file, else the first text file. The tree
-  // starts collapsed, so a pick nested in a directory expands its
-  // ancestors first — the file opens in the editor, so its row shows.
-  const freshOpen = !currentFile || !d.files.some((f) => f.path === currentFile.path);
+  // Default: the stack's compose file, else the first top-level text file —
+  // stack discovery only ever sees compose files at the root, so the root
+  // page is the whole story for picking one.
+  const freshOpen = !currentFile;
   let target = null;
   if (freshOpen) {
     const compose = d.files.find(
       (f) => !f.is_dir && COMPOSE_NAMES.has(f.path.split("/").pop().toLowerCase())
     );
-    target = compose || d.files.find((f) => f.is_text);
-    if (target) expandAncestors(target.path);
+    target = compose || d.files.find((f) => !f.is_dir && f.is_text);
   }
   renderFileTree();
-  markActiveFile();
+  // A refresh keeps whatever was expanded: re-fetch those directories in
+  // parallel (each fetch renders itself; one that vanished on disk answers
+  // with a 404 and drops out of the tree).
+  for (const p of expandedDirs) fetchDirListing(p, 0);
   if (target) await selectFile(target.path);
-  else if (freshOpen) showNotice("No text files in this stack directory.");
-}
-
-/* Adds every ancestor directory of `path` to expandedDirs, so a nested
-   entry can be revealed in the (collapsed-by-default) tree. */
-function expandAncestors(path) {
-  const parts = path.split("/");
-  for (let i = 1; i < parts.length; i++) expandedDirs.add(parts.slice(0, i).join("/"));
-}
-
-/* The flat entry list becomes a tree: directories first, then files, each
-   alphabetical, nested by path. The server lists every directory ahead of
-   its contents, so a parent lookup never misses (root is the fallback). */
-function buildFileTree(files) {
-  const root = { children: [] };
-  const byPath = new Map([["", root]]);
-  const sorted = files.slice().sort((a, b) =>
-    a.is_dir === b.is_dir ? a.path.localeCompare(b.path) : a.is_dir ? -1 : 1
-  );
-  for (const f of sorted) {
-    const cut = f.path.lastIndexOf("/");
-    const parent = byPath.get(cut === -1 ? "" : f.path.slice(0, cut)) || root;
-    const node = {
-      name: cut === -1 ? f.path : f.path.slice(cut + 1),
-      path: f.path,
-      isDir: f.is_dir,
-      isText: f.is_text,
-      size: f.size,
-      children: [],
-    };
-    parent.children.push(node);
-    if (f.is_dir) byPath.set(f.path, node);
+  else if (freshOpen && !d.files.some((f) => !f.is_dir && f.is_text)) {
+    showNotice("No text files in this stack directory.");
   }
-  return root;
 }
 
+/* Fetches one page of a directory's listing into dirListings: `offset` 0
+   replaces whatever was cached (a first expand, a refresh), beyond that it
+   appends the next page ("show more"). Renders as it goes, so the tree
+   shows a loading row while the request is in flight. Fetches from a
+   superseded generation (pane reset, stack switch, list reload) are
+   dropped; a directory that vanished mid-flight (renamed or deleted while
+   collapsed) is forgotten instead of erroring. */
+async function fetchDirListing(dirPath, offset) {
+  const stack = filesStack;
+  const seq = fileListSeq;
+  const current = () => stack === filesStack && seq === fileListSeq;
+  let st = dirListings.get(dirPath);
+  if (!st) {
+    st = { entries: [], total: 0, loading: false, error: null };
+    dirListings.set(dirPath, st);
+  }
+  if (st.loading) return; // a page for this directory is already in flight
+  st.loading = true;
+  st.error = null;
+  renderFileTree();
+  let d;
+  try {
+    const r = await api(
+      `/api/stacks/${encodeURIComponent(stack)}/files` +
+        `?path=${encodeURIComponent(dirPath)}&offset=${offset}`
+    );
+    if (!current()) return;
+    if (r.status === 404) {
+      expandedDirs.delete(dirPath);
+      dirListings.delete(dirPath);
+      renderFileTree();
+      return;
+    }
+    d = r.data || {};
+    if (!r.data || !d.ok || !Array.isArray(d.files)) {
+      st.error = (r.data && r.data.error) || `HTTP ${r.status}`;
+      st.loading = false;
+      renderFileTree();
+      return;
+    }
+    st.entries = offset === 0 ? d.files : st.entries.concat(d.files);
+    st.total = typeof d.total === "number" ? d.total : st.entries.length;
+    st.loading = false;
+  } catch (e) {
+    if (!current()) return;
+    st.error = String((e && e.message) || e);
+    st.loading = false;
+  }
+  renderFileTree();
+}
+
+/* Renders the tree from the loaded directory listings: the root page, then
+   every expanded directory's page(s), fetched lazily on expand. The rows a
+   directory's state calls for — loading, a failed load, a "show more"
+   continuation — are part of the tree, so a partial view always says so. */
 function renderFileTree() {
-  if (!fileListData) return;
+  const root = dirListings.get("");
+  if (!root) return;
   const listEl = $("files-list");
   listEl.innerHTML = "";
   const frag = document.createDocumentFragment();
-  const append = (nodes, depth) => {
-    for (const n of nodes) {
+
+  // A non-file row: informational ("loading…") or a continuation button
+  // ("show more", a failed load's retry).
+  const noteRow = (depth, cls, html, onClick) => {
+    const row = document.createElement(onClick ? "button" : "div");
+    if (onClick) row.type = "button";
+    row.className = `file-item ${cls}`;
+    row.style.setProperty("--depth", depth);
+    row.innerHTML = `<span class="file-path">${html}</span>`;
+    if (onClick) row.addEventListener("click", onClick);
+    frag.appendChild(row);
+  };
+
+  const append = (dirPath, depth) => {
+    const st = dirListings.get(dirPath);
+    if (!st || (st.loading && !st.entries.length)) {
+      noteRow(depth, "file-loading", "loading…");
+      return;
+    }
+    if (st.error && !st.entries.length) {
+      noteRow(depth, "file-error", `couldn't load: ${esc(st.error)} — retry`, () =>
+        fetchDirListing(dirPath, 0)
+      );
+      return;
+    }
+    for (const f of st.entries) {
+      const name = f.path.slice(f.path.lastIndexOf("/") + 1);
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "file-item";
       btn.style.setProperty("--depth", depth);
-      if (n.isDir) {
-        const open = expandedDirs.has(n.path);
+      if (f.is_dir) {
+        const open = expandedDirs.has(f.path);
         btn.classList.add("file-dir");
-        btn.dataset.dirPath = n.path;
+        btn.dataset.dirPath = f.path;
         btn.setAttribute("aria-expanded", String(open));
-        btn.title = n.path;
+        btn.title = f.path;
         btn.innerHTML =
           `<span class="fchev" aria-hidden="true">${DIR_CHEVRON_SVG}</span>` +
           `<span class="ficon" aria-hidden="true">${DIR_FOLDER_SVG}</span>` +
-          `<span class="file-path">${esc(n.name)}</span>`;
-        btn.addEventListener("click", () => toggleDir(n.path));
+          `<span class="file-path">${esc(name)}</span>`;
+        btn.addEventListener("click", () => toggleDir(f.path));
         frag.appendChild(btn);
-        if (open) append(n.children, depth + 1);
+        if (open) append(f.path, depth + 1);
       } else {
-        btn.classList.toggle("binary", !n.isText);
-        btn.dataset.path = n.path;
-        btn.title = n.isText ? n.path : `${n.path} — does not look like a text file`;
+        btn.classList.toggle("binary", !f.is_text);
+        btn.dataset.path = f.path;
+        btn.title = f.is_text ? f.path : `${f.path} — does not look like a text file`;
         btn.innerHTML =
-          fileIconHtml(n.name, n.isText) +
-          `<span class="file-path">${esc(n.name)}</span>` +
-          `<span class="file-size">${n.isText ? fmtSize(n.size) : "binary"}</span>`;
-        btn.addEventListener("click", () => selectFile(n.path));
+          fileIconHtml(name, f.is_text) +
+          `<span class="file-path">${esc(name)}</span>` +
+          `<span class="file-size">${f.is_text ? fmtSize(f.size) : "binary"}</span>`;
+        btn.addEventListener("click", () => selectFile(f.path));
         frag.appendChild(btn);
       }
     }
+    // Status / continuation rows under the directory's own entries.
+    if (st.loading) {
+      noteRow(depth, "file-loading", "loading…");
+    } else if (st.error) {
+      noteRow(depth, "file-error", `couldn't load more: ${esc(st.error)} — retry`, () =>
+        fetchDirListing(dirPath, st.entries.length)
+      );
+    } else {
+      const remaining = st.total - st.entries.length;
+      if (remaining > 0) {
+        noteRow(depth, "file-more", `… show ${remaining} more`, () =>
+          fetchDirListing(dirPath, st.entries.length)
+        );
+      }
+    }
   };
-  append(buildFileTree(fileListData).children, 0);
+
+  append("", 0);
   listEl.appendChild(frag);
-  // A walk cut short by the server's depth/entry caps says so, so a
-  // partial tree is never read as the whole directory.
-  if (fileListTruncated) {
-    const note = document.createElement("div");
-    note.className = "file-item file-truncated";
-    note.innerHTML =
-      '<span class="file-path">… listing truncated (limit reached)</span>';
-    listEl.appendChild(note);
-  }
+  // Rows are rebuilt from scratch on every render — including the ones a
+  // lazy directory fetch lands later — so the open file's tint is
+  // re-applied here, never left to the caller to remember.
+  markActiveFile();
 }
 
 function toggleDir(path) {
   // Keep focus on the row when the toggle came from the keyboard.
   const refocus =
     document.activeElement && document.activeElement.dataset.dirPath === path;
-  if (expandedDirs.has(path)) expandedDirs.delete(path);
-  else expandedDirs.add(path);
+  if (expandedDirs.has(path)) {
+    expandedDirs.delete(path);
+  } else {
+    expandedDirs.add(path);
+    // First expand (or a retry after the directory failed to load with
+    // nothing cached): fetch its listing. A loaded directory just
+    // re-renders from the cache.
+    const st = dirListings.get(path);
+    if (!st || (st.error && !st.entries.length)) fetchDirListing(path, 0);
+  }
   renderFileTree();
-  markActiveFile();
   if (refocus) {
     const el = $("files-list").querySelector(`[data-dir-path="${CSS.escape(path)}"]`);
     if (el) el.focus();

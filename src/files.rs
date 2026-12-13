@@ -33,9 +33,11 @@ const ORPHAN_TMP_AGE_SECS: u64 = 60;
 const TMP_NAME_TAIL: usize = 48;
 /// Prefix of save temp files; also the sweep pattern for orphans.
 const TMP_PREFIX: &str = ".dockrs-tmp-";
-/// Guards against pathological trees.
-const MAX_LIST_DEPTH: usize = 6;
-const MAX_LIST_ENTRIES: usize = 500;
+/// Largest page a single directory listing may return. One page bounds the
+/// per-entry work (stat + text sniff) a request can trigger, so the server
+/// stays responsive even on a pathological directory; anything past a page
+/// is reached by paginating (`offset`), not by truncating the listing.
+pub const MAX_LIST_PAGE: usize = 2000;
 
 /* ----- marker errors -----
  * Wrapped in `anyhow::Error` so the API layer can map failures to precise
@@ -130,68 +132,53 @@ pub enum FileRead {
     },
 }
 
-/// Result of [`list_files`]: the entries plus whether the walk was cut
-/// short by the depth or entry caps. The UI surfaces `truncated` so a
-/// partial tree is never read as the whole directory.
+/// Result of [`list_dir`]: one page of a single directory's entries, plus
+/// how many listable entries the directory holds in total. `files.len() <
+/// total` means the page is partial: the next page starts at `offset +
+/// files.len()` (the client's "show more"). `truncated` is that comparison,
+/// spelled out for the JSON API.
 #[derive(Debug)]
 pub struct FileList {
     pub files: Vec<FileEntry>,
+    /// Every listable entry in the directory (same filter as the page),
+    /// not just the ones on this page.
+    pub total: usize,
     pub truncated: bool,
 }
 
-/// Lists all files and directories under `stack_dir` (recursively, sorted
-/// by path; a directory always precedes its contents). Hidden entries are
-/// skipped except `.env` / `.env.*` files, which compose reads for
-/// interpolation and users need to edit. Binary files are flagged, not
-/// omitted. Empty directories are included — the UI shows them as tree
-/// nodes. Bounded by [`MAX_LIST_DEPTH`] and [`MAX_LIST_ENTRIES`]; when a
-/// bound cuts the walk short with more on disk, the result says so
-/// instead of failing silently.
-pub fn list_files(stack_dir: &Path) -> Result<FileList> {
+/// Lists one directory inside `stack_dir`: its immediate entries as a page
+/// of at most `limit`, starting at entry `offset`, sorted directories-first
+/// then by name — the order the tree renders in, and a stable basis for
+/// offset pagination. `rel_dir` is the directory's stack-relative path;
+/// empty (or `.`) means the stack root itself.
+///
+/// Hidden entries are skipped except `.env` / `.env.*` files, which compose
+/// reads for interpolation and users need to edit. Binary files are flagged,
+/// not omitted. Directories are listed too — the UI shows them as tree nodes.
+/// The whole directory is counted (cheap: names and kinds only, no stat or
+/// sniff beyond the returned page), so a huge directory paginates instead of
+/// being cut short.
+pub fn list_dir(stack_dir: &Path, rel_dir: &str, offset: usize, limit: usize) -> Result<FileList> {
     let root = stack_dir
         .canonicalize()
         .with_context(|| format!("stack directory {}", stack_dir.display()))?;
-    let mut out = Vec::new();
-    let mut truncated = false;
-    walk(&root, &root, 0, &mut out, &mut truncated)?;
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(FileList {
-        files: out,
-        truncated,
-    })
-}
-
-fn walk(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<FileEntry>,
-    truncated: &mut bool,
-) -> Result<()> {
-    if depth > MAX_LIST_DEPTH || out.len() >= MAX_LIST_ENTRIES {
-        // A bound stopped the walk here. Flag truncation only when there is
-        // actually something on disk being skipped — an empty directory at
-        // the limit is a complete listing, not a partial one.
-        if let Ok(mut entries) = fs::read_dir(dir)
-            && entries.next().is_some()
-        {
-            *truncated = true;
-        }
-        return Ok(());
+    let dir = resolve_dir(&root, rel_dir)?;
+    let shown = rel_dir.trim();
+    if !dir.is_dir() {
+        let what = if shown.is_empty() {
+            stack_dir.display().to_string()
+        } else {
+            shown.to_string()
+        };
+        return Err(BadRequest(format!("`{what}` is not a directory")).into());
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
-    };
-    let mut subdirs = Vec::new();
+    let entries =
+        fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?;
+    // Names and kinds only for the whole directory; the page's metadata and
+    // text sniffing happen after slicing, so a huge directory costs one
+    // readdir here, not thousands of stats.
+    let mut visible: Vec<(String, std::fs::DirEntry, bool)> = Vec::new();
     for entry in entries.flatten() {
-        // Entry cap: stop mid-directory rather than only at walk
-        // boundaries, so the flag is deterministic regardless of how the
-        // entries are spread across directories.
-        if out.len() >= MAX_LIST_ENTRIES {
-            *truncated = true;
-            break;
-        }
         let name = entry.file_name().to_string_lossy().to_string();
         // Skip hidden entries, except dotenv files (compose reads `.env` for
         // interpolation and the editor offers an `env` highlighting mode).
@@ -199,33 +186,72 @@ fn walk(
         if name.starts_with('.') && !is_dotenv {
             continue;
         }
-        let path = entry.path();
-        let ft = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
+        // Symlinks are not listed: `file_type` does not follow them, so
+        // neither a symlinked file nor a symlinked directory appears (and no
+        // symlink loop can hang the walk).
+        let is_dir = match entry.file_type() {
+            Ok(t) if t.is_dir() => true,
+            Ok(t) if t.is_file() => false,
+            _ => continue,
         };
-        if ft.is_dir() {
-            out.push(FileEntry {
-                path: rel_path(root, &path),
-                is_dir: true,
-                size: 0,
-                is_text: false,
-            });
-            subdirs.push(path);
-        } else if ft.is_file() {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(FileEntry {
-                path: rel_path(root, &path),
-                is_dir: false,
-                size,
-                is_text: sniff_text(&path),
-            });
+        visible.push((name, entry, is_dir));
+    }
+    // Directories first, then alphabetical — see the doc comment.
+    visible.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let total = visible.len();
+    let mut files = Vec::new();
+    for (_name, entry, is_dir) in visible.into_iter().skip(offset).take(limit) {
+        let path = entry.path();
+        let size = if is_dir {
+            0
+        } else {
+            entry.metadata().map(|m| m.len()).unwrap_or(0)
+        };
+        files.push(FileEntry {
+            path: rel_path(&root, &path),
+            is_dir,
+            size,
+            is_text: !is_dir && sniff_text(&path),
+        });
+    }
+    let truncated = offset.saturating_add(files.len()) < total;
+    Ok(FileList {
+        files,
+        total,
+        truncated,
+    })
+}
+
+/// Resolves a stack-relative directory path inside the canonicalized stack
+/// directory, rejecting traversal and symlink escapes exactly like
+/// [`safe_join`] — except that empty (or `.`) is allowed and means the stack
+/// root itself.
+fn resolve_dir(root: &Path, rel_dir: &str) -> Result<PathBuf> {
+    let rel_dir = rel_dir.trim();
+    if rel_dir.is_empty() || rel_dir == "." {
+        return Ok(root.to_path_buf());
+    }
+    let p = Path::new(rel_dir);
+    if p.is_absolute() {
+        return Err(BadRequest("absolute paths are not allowed".into()).into());
+    }
+    for c in p.components() {
+        if !matches!(c, Component::Normal(_)) {
+            return Err(BadRequest(format!("invalid path `{rel_dir}`")).into());
         }
     }
-    for s in subdirs {
-        walk(root, &s, depth + 1, out, truncated)?;
+    // canonicalize resolves symlinks, so the prefix check below also
+    // rejects symlinks pointing outside the stack directory.
+    let canon = match root.join(p).canonicalize() {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(FileNotFound(format!("`{rel_dir}` not found in this stack")).into());
+        }
+    };
+    if !canon.starts_with(root) {
+        return Err(BadRequest(format!("`{rel_dir}` escapes the stack directory")).into());
     }
-    Ok(())
+    Ok(canon)
 }
 
 fn rel_path(root: &Path, p: &Path) -> String {
@@ -708,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_files_with_text_flags() {
+    fn lists_directory_entries_with_text_flags() {
         let dir = tmpdir("list");
         fs::write(dir.join("compose.yml"), "services:\n").unwrap();
         fs::write(dir.join(".env"), "FOO=1\n").unwrap();
@@ -719,78 +745,96 @@ mod tests {
         fs::write(dir.join(".hidden"), "x").unwrap();
         fs::write(dir.join(".gitignore"), "x").unwrap();
 
-        let listing = list_files(&dir).unwrap();
-        assert!(!listing.truncated, "a small tree is a complete listing");
-        let files = listing.files;
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        // The root page: directories first, then files alphabetically.
         // `.env`/`.env.local` are listed; `.hidden`/`.gitignore` are not.
-        // Directories are listed too — including the empty ones
-        // (`conf/deep/nested`) — each ahead of its contents.
+        // Deeper entries belong to their own directory's listing.
+        let listing = list_dir(&dir, "", 0, MAX_LIST_PAGE).unwrap();
+        assert!(!listing.truncated, "a small directory is a complete page");
+        assert_eq!(listing.total, 5);
+        let paths: Vec<&str> = listing.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             paths,
-            [
-                ".env",
-                ".env.local",
-                "blob.bin",
-                "compose.yml",
-                "conf",
-                "conf/app.conf",
-                "conf/deep",
-                "conf/deep/nested",
-            ]
+            ["conf", ".env", ".env.local", "blob.bin", "compose.yml"]
         );
-        assert!(!files[2].is_text);
-        assert!(files[1].is_text && files[3].is_text && files[5].is_text);
-        assert!(files[4].is_dir && files[6].is_dir && files[7].is_dir);
-        assert!(!files[0].is_dir && !files[2].is_dir && !files[3].is_dir);
+        assert!(listing.files[0].is_dir);
+        assert!(!listing.files[1].is_dir && listing.files[1].is_text);
+        assert!(!listing.files[3].is_text, "blob.bin is flagged binary");
+        assert!(listing.files[4].is_text);
+
+        // One level down: same shape, paths stay stack-relative.
+        let listing = list_dir(&dir, "conf", 0, MAX_LIST_PAGE).unwrap();
+        assert!(!listing.truncated);
+        let paths: Vec<&str> = listing.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["conf/deep", "conf/app.conf"]);
+        assert!(listing.files[0].is_dir);
+        assert!(listing.files[1].is_text);
+
+        // Traversal, escapes, and non-directories are rejected; a missing
+        // directory is a 404-style error, never an empty listing.
+        for bad in ["../escape", "conf/../../escape", "/absolute"] {
+            let e = list_dir(&dir, bad, 0, MAX_LIST_PAGE).unwrap_err();
+            assert!(
+                e.downcast_ref::<BadRequest>().is_some(),
+                "`{bad}` must be a bad request, got {e:?}"
+            );
+        }
+        let e = list_dir(&dir, "compose.yml", 0, MAX_LIST_PAGE).unwrap_err();
+        assert!(
+            e.downcast_ref::<BadRequest>().is_some(),
+            "a file is not a directory"
+        );
+        let e = list_dir(&dir, "nope", 0, MAX_LIST_PAGE).unwrap_err();
+        assert!(
+            e.downcast_ref::<FileNotFound>().is_some(),
+            "missing dir is 404"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A walk cut short by the depth or entry caps says so — the UI must be
-    /// able to tell "this is everything" from "this is all we list".
+    /// A directory too big for one page paginates: every listable entry is
+    /// counted, the pages are contiguous slices of the directories-first
+    /// order, and the client can tell a partial page from a complete one.
     #[test]
-    fn lists_flag_truncation_at_the_caps() {
-        // Depth: MAX_LIST_DEPTH levels of directories list fully; one more
-        // level with content in it trips the cap.
-        let dir = tmpdir("list-depth");
-        let mut p = dir.clone();
-        for i in 0..MAX_LIST_DEPTH {
-            p = p.join(format!("d{i}"));
+    fn lists_paginate_large_directories() {
+        let dir = tmpdir("list-page");
+        for n in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            fs::write(dir.join(n), "x").unwrap();
         }
-        fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("f.txt"), "x").unwrap();
-        let listing = list_files(&dir).unwrap();
-        assert!(
-            !listing.truncated,
-            "depth {MAX_LIST_DEPTH} is within the cap"
-        );
+        fs::create_dir_all(dir.join("zdir")).unwrap();
+        let order =
+            |l: &FileList| -> Vec<String> { l.files.iter().map(|f| f.path.clone()).collect() };
 
-        p = p.join("one-too-deep");
-        fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("f.txt"), "x").unwrap();
-        let listing = list_files(&dir).unwrap();
-        assert!(listing.truncated, "a level past the cap must flag");
-        let _ = fs::remove_dir_all(&dir);
+        // Pages of two over {zdir, a..e}: the directory leads, then the
+        // files in name order, and only the last page says it's complete.
+        let p1 = list_dir(&dir, "", 0, 2).unwrap();
+        assert_eq!(order(&p1), ["zdir", "a.txt"]);
+        assert_eq!(p1.total, 6);
+        assert!(p1.truncated);
+        let p2 = list_dir(&dir, "", 2, 2).unwrap();
+        assert_eq!(order(&p2), ["b.txt", "c.txt"]);
+        assert!(p2.truncated);
+        let p3 = list_dir(&dir, "", 4, 2).unwrap();
+        assert_eq!(order(&p3), ["d.txt", "e.txt"]);
+        assert!(!p3.truncated, "the last page fills exactly");
 
-        // Entries: one past MAX_LIST_ENTRIES, in a single directory (the
-        // cap is checked per entry, so this is deterministic).
-        let dir = tmpdir("list-entries");
-        for i in 0..=MAX_LIST_ENTRIES {
-            fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
-        }
-        let listing = list_files(&dir).unwrap();
-        assert!(listing.truncated);
-        assert_eq!(listing.files.len(), MAX_LIST_ENTRIES);
-        let _ = fs::remove_dir_all(&dir);
+        // Exactly one full page with nothing left over is complete.
+        let full = list_dir(&dir, "", 0, 6).unwrap();
+        assert_eq!(full.files.len(), 6);
+        assert!(!full.truncated);
+        assert_eq!(full.total, 6);
 
-        // Exactly at the cap, with nothing left to skip: complete listing.
-        let dir = tmpdir("list-entries-exact");
-        for i in 0..MAX_LIST_ENTRIES {
-            fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
-        }
-        let listing = list_files(&dir).unwrap();
-        assert!(!listing.truncated);
-        assert_eq!(listing.files.len(), MAX_LIST_ENTRIES);
+        // Past the end there is nothing left to show — empty, not truncated.
+        let past = list_dir(&dir, "", 6, 2).unwrap();
+        assert!(past.files.is_empty());
+        assert_eq!(past.total, 6);
+        assert!(!past.truncated);
+
+        // An empty directory is a complete (empty) listing.
+        fs::create_dir_all(dir.join("empty")).unwrap();
+        let empty = list_dir(&dir, "empty", 0, MAX_LIST_PAGE).unwrap();
+        assert!(empty.files.is_empty());
+        assert_eq!(empty.total, 0);
+        assert!(!empty.truncated);
         let _ = fs::remove_dir_all(&dir);
     }
 

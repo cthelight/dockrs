@@ -2236,16 +2236,73 @@ where
     }
 }
 
-/// GET /api/stacks/{name}/files — list files in the stack directory.
-pub async fn list_files(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+/// Query for GET /api/stacks/{name}/files. `path` selects which directory
+/// to list (absent or empty: the stack root); `offset`/`limit` page through
+/// a directory too large for one response. All strings, parsed here, so a
+/// malformed value is a clean 400 like every other files error.
+#[derive(serde::Deserialize)]
+pub struct ListFilesQuery {
+    pub path: Option<String>,
+    pub offset: Option<String>,
+    pub limit: Option<String>,
+}
+
+/// GET /api/stacks/{name}/files[?path=…&offset=…&limit=…] — list one
+/// directory inside the stack's directory (default: the stack root).
+///
+/// The tree UI loads directories lazily (a directory's entries are fetched
+/// when it is expanded) and follows up with `offset` pages when a directory
+/// holds more than `limit` entries, so no listing is ever truncated: the
+/// response carries `total` and `truncated` so the client can offer the
+/// continuation.
+pub async fn list_files(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(q): Query<ListFilesQuery>,
+) -> Response {
     let Some(stack) = state.find_stack(&name) else {
         return json_err(StatusCode::NOT_FOUND, format!("stack `{name}` not found"));
     };
+    let rel = q.path.unwrap_or_default();
+    let offset = match q.offset.as_deref().filter(|s| !s.is_empty()) {
+        None => 0,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "`offset` must be a non-negative integer".into(),
+                );
+            }
+        },
+    };
+    let limit = match q.limit.as_deref().filter(|s| !s.is_empty()) {
+        None => files::MAX_LIST_PAGE,
+        Some(s) => match s.parse::<usize>() {
+            Ok(0) => return json_err(StatusCode::BAD_REQUEST, "`limit` must be at least 1".into()),
+            Ok(n) => n.min(files::MAX_LIST_PAGE),
+            Err(_) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "`limit` must be a positive integer".into(),
+                );
+            }
+        },
+    };
     let dir = stack.dir;
-    match blocking_files(move || files::list_files(&dir)).await {
+    // The clone feeds the blocking task; `rel` stays here for the response.
+    let rel_io = rel.clone();
+    match blocking_files(move || files::list_dir(&dir, &rel_io, offset, limit)).await {
         Ok(list) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "files": list.files, "truncated": list.truncated })),
+            Json(json!({
+                "ok": true,
+                "path": rel,
+                "offset": offset,
+                "files": list.files,
+                "total": list.total,
+                "truncated": list.truncated,
+            })),
         )
             .into_response(),
         Err(e) => files_error(e),
@@ -6044,7 +6101,8 @@ esac
         let compose_path = h.stack_dir.join("compose.yml");
         let original = std::fs::read_to_string(&compose_path).unwrap();
 
-        // Listing flags the compose file as text.
+        // Listing flags the compose file as text; the root page reports
+        // itself complete (nothing left beyond it).
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
             .await;
@@ -6056,6 +6114,8 @@ esac
                 .iter()
                 .any(|f| f["path"] == "compose.yml" && f["is_text"] == true)
         );
+        assert!(v["total"].as_u64().unwrap() >= 1);
+        assert_eq!(v["truncated"], false);
 
         // Reading returns the content plus the mtime baseline.
         let (status, _, body) = h
@@ -6142,6 +6202,74 @@ esac
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// The listing endpoint pages through a directory: `limit` bounds a
+    /// page, `offset` continues it, `total` says how much is left — and a
+    /// garbage pagination parameter is a clean 400, never a 500.
+    #[tokio::test]
+    async fn files_listing_paginates() {
+        let h = Harness::new();
+        // Three entries in the root: the seeded compose.yml plus two.
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(h.stack_dir.join(name), "x").unwrap();
+        }
+
+        // A page of two: the third entry is reported as remaining.
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/files?limit=2",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["files"].as_array().unwrap().len(), 2);
+        assert_eq!(v["total"], 3);
+        assert_eq!(v["truncated"], true);
+
+        // The continuation: the last entry, now complete.
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/files?offset=2",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "compose.yml"); // directories-first, then a, b, compose
+        assert_eq!(v["truncated"], false);
+
+        // A limit past the server's page cap is clamped, not rejected.
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/files?limit=999999",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["files"].as_array().unwrap().len(), 3);
+
+        for qs in ["offset=abc", "offset=-1", "limit=0", "limit=x"] {
+            let (status, _, _) = h
+                .send(request(
+                    Method::GET,
+                    &format!("/api/stacks/faketest/files?{qs}"),
+                    "",
+                    &[],
+                ))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query `{qs}`");
+        }
+    }
+
     #[tokio::test]
     async fn create_file_entry_roundtrip() {
         let h = Harness::new();
@@ -6184,7 +6312,8 @@ esac
         assert_eq!(v["is_dir"], true);
         assert!(h.stack_dir.join("data").is_dir());
 
-        // The new file shows up in the listing.
+        // The new file shows up in its directory's listing; the root only
+        // carries the directory itself (listings are per-directory now).
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
             .await;
@@ -6195,8 +6324,27 @@ esac
                 .as_array()
                 .unwrap()
                 .iter()
+                .any(|f| f["path"] == "conf.d" && f["is_dir"] == true)
+        );
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/files?path=conf.d",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .any(|f| f["path"] == "conf.d/app.conf")
         );
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["truncated"], false);
 
         // An existing name is a 409, and an escaping path a 400 — neither
         // touches the disk.
@@ -6313,15 +6461,37 @@ esac
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!h.stack_dir.parent().unwrap().join("escape.txt").exists());
 
-        // The listing follows the rename: new path present, old one gone.
+        // The listings follow the rename: the old path is gone from the
+        // root, and the new one shows up under its directory.
         let (status, _, body) = h
             .send(request(Method::GET, "/api/stacks/faketest/files", "", &[]))
             .await;
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         let files = v["files"].as_array().unwrap();
-        assert!(files.iter().any(|f| f["path"] == "conf.d/app.conf"));
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "conf.d" && f["is_dir"] == true)
+        );
         assert!(!files.iter().any(|f| f["path"] == "app.conf"));
+        let (status, _, body) = h
+            .send(request(
+                Method::GET,
+                "/api/stacks/faketest/files?path=conf.d",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "conf.d/app.conf")
+        );
     }
 
     #[tokio::test]
